@@ -44,8 +44,9 @@
             <input id="inp-name" type="text" placeholder="Your Name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
           </div>
           <div>
-            <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant trade alerts)</label>
-            <input id="inp-tg" type="text" placeholder="e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant alerts)</label>
+            <input id="inp-tg" type="text" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
+            <p class="text-[11px] text-slate-400 mt-1">Open <b class="text-sky-300">@Alpha_Crypto_SignalBot</b> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID.</p>
           </div>
         </div>
         <div>
@@ -192,8 +193,9 @@
                 </select>
               </div>
               <div>
-                <label class="block text-slate-400 mb-1">Account Label</label>
-                <input id="ex-label" type="text" value="Shark Main" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+                <label class="block text-slate-400 mb-1">Account Label <span class="text-[10px] text-slate-500">(Display Nickname)</span></label>
+                <input id="ex-label" type="text" value="Shark Main" placeholder="e.g. Rahul Shark (Optional nickname)" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+                <p class="text-[11px] text-slate-400 mt-1">Any nickname to label this account in your portfolio &amp; logs (e.g. <i>Rahul Shark</i> or <i>Shark Main</i>). Doesn't need to match Shark login.</p>
               </div>
             </div>
             <div id="ex-shark-uid-wrap" class="hidden">
@@ -230,12 +232,25 @@
           <h2 class="font-bold text-white text-sm">🤖 Connected Accounts &amp; Controls</h2>
           <div id="connected-accounts-list" class="space-y-3 text-xs"></div>
 
-          <div class="pt-4 border-t border-slate-800 space-y-2">
-            <h3 class="font-bold text-white text-xs">📱 Link Telegram Chat ID for Instant Alerts</h3>
-            <div class="flex gap-2">
-              <input id="prof-tg-id" type="text" placeholder="Your Telegram Chat ID" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button onclick="saveTelegramId()" class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold">Link</button>
+          <div class="pt-4 border-t border-slate-800 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="font-bold text-white text-xs">📱 Link Telegram Chat ID for Instant Alerts</h3>
+              <span id="tg-link-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400">NOT LINKED</span>
             </div>
+            <div class="rounded-xl bg-slate-900/80 border border-slate-800 p-3 text-[11px] text-slate-300 space-y-1">
+              <p><b>What to enter:</b> Only your <b>numeric Telegram Chat ID</b> (digits like <code class="px-1 py-0.5 rounded bg-slate-950 text-sky-300">1010973596</code> — <b>not</b> <code>@username</code> or phone number).</p>
+              <p><b>How to get &amp; link it:</b></p>
+              <ol class="list-decimal list-inside space-y-0.5 text-slate-300 pl-0.5">
+                <li>Open <b class="text-sky-300">@Alpha_Crypto_SignalBot</b> in Telegram and tap <b>Start</b> (or send <code>/id</code> or <code>/plan</code>).</li>
+                <li>Copy the <b>Chat ID number</b> the bot replies with.</li>
+                <li>Paste that number below and click <b>Link</b> — you'll instantly receive trade entry/SL/TP updates &amp; signals in Telegram DM.</li>
+              </ol>
+            </div>
+            <div class="flex gap-2">
+              <input id="prof-tg-id" type="text" inputmode="numeric" placeholder="Numeric Chat ID only (e.g. 1010973596)" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-mono" />
+              <button type="button" onclick="saveTelegramId()" class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold">Link</button>
+            </div>
+            <div id="tg-link-feedback" class="hidden p-2 rounded-lg text-[11px]"></div>
           </div>
         </div>
       </div>
@@ -468,6 +483,16 @@
       document.getElementById('admin-tab-btn').classList.toggle('hidden', currentUser.role !== 'admin');
       document.getElementById('global-kill-banner').classList.toggle('hidden', !ov.global_trading_paused);
       document.getElementById('prof-tg-id').value = currentUser.telegram_chat_id || '';
+      const tgBadge = document.getElementById('tg-link-badge');
+      if (tgBadge) {
+        if ((currentUser.telegram_chat_id || '').trim()) {
+          tgBadge.textContent = 'LINKED';
+          tgBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300';
+        } else {
+          tgBadge.textContent = 'NOT LINKED';
+          tgBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400';
+        }
+      }
       const uidEl = document.getElementById('ex-shark-uid');
       if (uidEl && currentUser.shark_uid) uidEl.value = currentUser.shark_uid;
 
@@ -644,10 +669,32 @@
     }
 
     async function saveTelegramId() {
-      const tg = document.getElementById('prof-tg-id').value;
-      const res = await apiFetch('/api/my/profile', { method: 'PUT', body: JSON.stringify({ telegram_chat_id: tg }) });
+      const tgRaw = (document.getElementById('prof-tg-id').value || '').trim();
+      const fb = document.getElementById('tg-link-feedback');
+      if (fb) fb.classList.add('hidden');
+      if (tgRaw && !/^-?\d{5,15}$/.test(tgRaw)) {
+        if (fb) {
+          fb.className = 'p-2 rounded-lg text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          fb.textContent = 'Enter numbers only (e.g. 1010973596 — not @username). Send /start or /id to @Alpha_Crypto_SignalBot in Telegram to get it.';
+          fb.classList.remove('hidden');
+        }
+        return;
+      }
+      const res = await apiFetch('/api/my/profile', { method: 'PUT', body: JSON.stringify({ telegram_chat_id: tgRaw }) });
       const data = await res.json();
-      alert(res.ok ? 'Telegram Chat ID saved!' : (data.error || 'Update failed'));
+      if (fb) {
+        fb.classList.remove('hidden');
+        if (res.ok) {
+          fb.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+          fb.textContent = tgRaw
+            ? '✅ Telegram Chat ID linked! Trade & signal alerts will now arrive in your Telegram DM (send /plan to @Alpha_Crypto_SignalBot anytime to verify).'
+            : 'Telegram Chat ID unlinked.';
+        } else {
+          fb.className = 'p-2 rounded-lg text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          fb.textContent = data.error || 'Failed to link Telegram Chat ID';
+        }
+      }
+      if (res.ok) await bootPortal();
     }
 
     async function loadLiveStats() {

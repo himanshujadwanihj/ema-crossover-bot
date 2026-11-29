@@ -395,6 +395,36 @@ class SaaSStore:
             row = conn.execute("SELECT * FROM users WHERE telegram_chat_id = ?", (str(telegram_chat_id).strip(),)).fetchone()
             return dict(row) if row else None
 
+    def release_unlinked_telegram_placeholder(self, telegram_chat_id: str, exclude_user_id: Optional[int] = None) -> bool:
+        """
+        Safely removes an orphan email-less /start placeholder user so a paid web
+        customer can link their own Telegram Chat ID cleanly without 409 conflict.
+        Never touches real registered, paid, or exchange-connected accounts.
+        """
+        cid = str(telegram_chat_id or "").strip()
+        if not cid:
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE telegram_chat_id = ?", (cid,)).fetchone()
+            if not row:
+                return False
+            uid = int(row["id"])
+            if exclude_user_id is not None and uid == int(exclude_user_id):
+                return False
+            if (row["email"] or "").strip() or (row["password_hash"] or "").strip() or row["role"] != "customer":
+                return False
+            acc_cnt = conn.execute("SELECT COUNT(*) FROM exchange_accounts WHERE user_id = ?", (uid,)).fetchone()[0]
+            pay_cnt = conn.execute("SELECT COUNT(*) FROM payment_events WHERE user_id = ?", (uid,)).fetchone()[0]
+            chk_cnt = conn.execute("SELECT COUNT(*) FROM checkout_sessions WHERE user_id = ?", (uid,)).fetchone()[0]
+            if acc_cnt > 0 or pay_cnt > 0 or chk_cnt > 0:
+                return False
+            sub = conn.execute("SELECT plan_code FROM subscriptions WHERE user_id = ?", (uid,)).fetchone()
+            if sub and sub["plan_code"] != "free_trial":
+                return False
+            conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+            logger.info(f"Released unlinked Telegram placeholder user #{uid} for chat_id={cid}")
+            return True
+
     def update_user_profile(
         self,
         user_id: int,

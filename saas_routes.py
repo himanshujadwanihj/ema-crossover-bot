@@ -7,6 +7,7 @@ payment webhook verification, and admin RBAC.
 """
 
 import os
+import re
 import json
 import logging
 from typing import Any, Dict, Optional, Tuple
@@ -133,6 +134,18 @@ async def portal_handler(request: web.Request) -> web.Response:
     return web.Response(text="<h1>AlphaSniper SaaS Portal</h1><p>portal.html not found</p>", content_type="text/html")
 
 
+def _normalize_telegram_chat_id(raw: Any) -> Tuple[Optional[str], Optional[str]]:
+    val = str(raw or "").strip()
+    if not val:
+        return None, None
+    if not re.fullmatch(r"-?\d{5,15}", val):
+        return None, (
+            "Please enter your numeric Telegram Chat ID only (e.g. 1010973596 — not @username or phone number). "
+            "Open @Alpha_Crypto_SignalBot in Telegram and send /start or /id to get your ID."
+        )
+    return val, None
+
+
 # ── Auth Handlers ──────────────────────────────────────────────────────────────
 async def api_auth_signup(request: web.Request) -> web.Response:
     body, err = await _read_json_body(request)
@@ -142,7 +155,7 @@ async def api_auth_signup(request: web.Request) -> web.Response:
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
     full_name = (body.get("full_name") or "").strip()
-    tg_chat_id = str(body.get("telegram_chat_id") or "").strip() or None
+    tg_chat_id, tg_err = _normalize_telegram_chat_id(body.get("telegram_chat_id"))
     referred_by = str(body.get("referred_by") or "").strip()[:64]
     shark_uid = str(body.get("shark_uid") or "").strip()[:64]
 
@@ -150,12 +163,16 @@ async def api_auth_signup(request: web.Request) -> web.Response:
         return json_err("Please enter a valid email address.", status=400)
     if len(password) < 6:
         return json_err("Password must be at least 6 characters.", status=400)
+    if tg_err:
+        return json_err(tg_err, status=400)
 
     db = get_saas_db()
     if db.get_user_by_email(email):
         return json_err("An account with this email already exists.", status=409)
     if tg_chat_id and db.get_user_by_telegram(tg_chat_id):
-        return json_err("This Telegram Chat ID is already linked to another account.", status=409)
+        db.release_unlinked_telegram_placeholder(tg_chat_id)
+        if db.get_user_by_telegram(tg_chat_id):
+            return json_err("This Telegram Chat ID is already linked to another account.", status=409)
 
     trial_days = int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "7"))
     user = db.create_user(
@@ -315,10 +332,18 @@ async def api_my_profile_update(request: web.Request) -> web.Response:
 
     db = get_saas_db()
     tg_id = body.get("telegram_chat_id")
-    if tg_id is not None and str(tg_id).strip():
-        other = db.get_user_by_telegram(str(tg_id).strip())
-        if other and other["id"] != user["id"]:
-            return json_err("Telegram Chat ID is already linked to another user.", status=409)
+    if tg_id is not None:
+        norm_tg, tg_err = _normalize_telegram_chat_id(tg_id)
+        if tg_err:
+            return json_err(tg_err, status=400)
+        if norm_tg:
+            other = db.get_user_by_telegram(norm_tg)
+            if other and other["id"] != user["id"]:
+                db.release_unlinked_telegram_placeholder(norm_tg, exclude_user_id=user["id"])
+                other = db.get_user_by_telegram(norm_tg)
+            if other and other["id"] != user["id"]:
+                return json_err("Telegram Chat ID is already linked to another registered user.", status=409)
+        tg_id = norm_tg or ""
 
     updated = db.update_user_profile(
         user["id"],
@@ -327,6 +352,13 @@ async def api_my_profile_update(request: web.Request) -> web.Response:
         telegram_username=body.get("telegram_username"),
         shark_uid=body.get("shark_uid"),
     )
+    if body.get("telegram_chat_id") is not None:
+        db.log_audit(
+            user["id"],
+            "telegram",
+            "linked" if (tg_id or "").strip() else "unlinked",
+            f"Telegram Chat ID updated to {tg_id or 'none'}.",
+        )
     from executor import executor
     executor.reload_accounts()
     return json_ok({"user": _sanitize_user(updated)})

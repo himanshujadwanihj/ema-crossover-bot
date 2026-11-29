@@ -429,7 +429,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(card, reply_markup=kb, parse_mode="HTML")
     else:
         text = (
-            f"👋 <b>Welcome to AlphaCryptoSignals!</b>\n\n"
+            f"👋 <b>Welcome to AlphaCryptoSignals!</b>\n"
+            f"📋 <b>Your Telegram Chat ID:</b> <code>{chat_id}</code>\n"
+            f"<i>(Copy this number into your SaaS Portal to link trade &amp; signal alerts.)</i>\n\n"
             f"Control exactly what signals you want to receive:\n"
             f"• <b>Setups:</b> Fresh Crossovers and/or Live Retests\n"
             f"• <b>Confluence Quality:</b> 3★ & 4★ Stars or 4★ Only\n"
@@ -442,6 +444,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_filter_menu_keyboard(chat_id),
             parse_mode="HTML"
         )
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Displays the user's numeric Telegram Chat ID for SaaS Portal linking."""
+    chat_id = str(update.effective_chat.id)
+    await update.message.reply_text(
+        f"📋 <b>Your Telegram Chat ID:</b> <code>{chat_id}</code>\n\n"
+        f"Paste this numeric ID in the <b>AlphaSniper SaaS Portal → Connect Shark Exchange → Link Telegram Chat ID</b> box and click <b>Link</b>.",
+        parse_mode="HTML",
+    )
+
 
 async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Shows subscription status, auto-trade connection status, partner signup link, and SaaS Portal link."""
@@ -1048,6 +1060,7 @@ async def start_filter_bot_service():
         _filter_app_instance = Application.builder().token(FILTER_BOT_TOKEN).build()
         _filter_app_instance.add_error_handler(error_handler)
         _filter_app_instance.add_handler(CommandHandler(["start", "help", "menu", "front", "dashboard"], cmd_start))
+        _filter_app_instance.add_handler(CommandHandler(["id", "getid", "chatid"], cmd_id))
         _filter_app_instance.add_handler(CommandHandler(["plan", "subscribe", "upgrade", "connect"], cmd_plan))
         _filter_app_instance.add_handler(CommandHandler(["filter", "settings"], cmd_filter))
         _filter_app_instance.add_handler(CommandHandler(["watch", "watchlist"], cmd_watch))
