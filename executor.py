@@ -349,6 +349,7 @@ class SharkExchangeExecutor:
 
     def __init__(self, name="Main_Account", api_key=None, api_secret=None, base_url=None, telegram_chat_id=None):
         self.name = name
+        self._exec_lock = None
         self.api_key = api_key or os.getenv("SHARK_API_KEY", SHARK_API_KEY)
         self.api_secret = api_secret or os.getenv("SHARK_API_SECRET", SHARK_API_SECRET)
         self.base_url = base_url or os.getenv("SHARK_BASE_URL", SHARK_BASE_URL)
@@ -1075,14 +1076,17 @@ class SharkExchangeExecutor:
         allow_during_maintenance: bool = False,
         force_market: bool = False
     ) -> dict:
-        async with _get_execution_lock():
+        if self._exec_lock is None:
+            self._exec_lock = asyncio.Lock()
+        async with self._exec_lock:
             res = await self._execute_signal_trade_internal(
                 session, symbol, signal, entry, sl, tp1, tp2, tp3,
                 aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
+                force_market=force_market,
             )
-            # Mandatory 1.5s (1500ms) sequential execution pause between trade submissions
-            await asyncio.sleep(1.5)
+            # Short per-account cooldown between consecutive signals on the same account
+            await asyncio.sleep(0.35)
             return res
 
     async def _execute_signal_trade_internal(
@@ -3154,6 +3158,10 @@ class MultiAccountExecutor:
             acc_pos[acc.name] = p_map
             acc_orders[acc.name] = o_map
 
+        if len(self._parity_synced_pos_ids) > 1000:
+            self._parity_synced_pos_ids.clear()
+
+        sync_tasks = []
         now_utc = datetime.now(timezone.utc)
         for acc_a in configured_accs:
             for sym, pos_a in acc_pos[acc_a.name].items():
@@ -3203,26 +3211,30 @@ class MultiAccountExecutor:
                         o for o in acc_orders[acc_b.name].get(sym, [])
                         if o.get("placeType") != "POSITION" and not o.get("reduceOnly")
                     ]
-                    # Wait 60s for Account B's normal limit to fill naturally; after 60s (up to 15 min),
-                    # cancel unfilled resting limit and place a Hybrid Limit at Mark +/- 0.05%.
                     if age_sec is None or age_sec < 60 or age_sec > 900:
                         continue
 
                     self._parity_synced_pos_ids.add(sync_key)
-                    for o_ent in b_entry_orders:
-                        cid = o_ent.get("clientOrderId")
-                        if cid:
-                            await acc_b.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
-
                     hybrid_limit_px = round_price(sym, entry_a * (1.0005 if direction == "BUY" else 0.9995))
-                    logger.info(
-                        f"🔄 HYBRID LIMIT PARITY SYNC: {sym} [{direction}] open on [{acc_a.name}] (>60s) "
-                        f"but missing on [{acc_b.name}] — placing LIMIT @ {hybrid_limit_px} (Mark {entry_a} ±0.05%)"
-                    )
-                    res_sync = await acc_b.execute_signal_trade(
-                        session, sym, direction, hybrid_limit_px, sl_a, tp_a, tp2=tp_a, force_market=False
-                    )
-                    logger.info(f"🔄 HYBRID LIMIT SYNC RESULT [{acc_b.name}] {sym}: {res_sync}")
+
+                    async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_a, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name):
+                        for o_ent in ents:
+                            cid = o_ent.get("clientOrderId")
+                            if cid:
+                                await a_b.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                        logger.info(
+                            f"🔄 HYBRID LIMIT PARITY SYNC: {s_sym} [{d_dir}] open on [{a_name}] (>60s) "
+                            f"but missing on [{a_b.name}] — placing LIMIT @ {px}"
+                        )
+                        res_sync = await a_b.execute_signal_trade(
+                            session, s_sym, d_dir, px, s_sl, s_tp, tp2=s_tp, force_market=False
+                        )
+                        logger.info(f"🔄 HYBRID LIMIT SYNC RESULT [{a_b.name}] {s_sym}: {res_sync}")
+
+                    sync_tasks.append(self._run_bounded(_do_sync))
+
+        if sync_tasks:
+            await asyncio.gather(*sync_tasks, return_exceptions=True)
 
     async def get_wallet_balance_summary(self, session: aiohttp.ClientSession) -> str:
         summaries = []
