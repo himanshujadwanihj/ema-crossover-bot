@@ -1244,9 +1244,13 @@ async def main_loop():
     saas_web_only = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
     if saas_web_only:
         logger.info("🌐 Starting in SAAS_WEB_ONLY mode (Portal + Billing Verifier only; Telegram bots & scanner skipped to protect production worker).")
+        from saas_db import get_saas_db
         from web_dashboard import setup_web_app
         from aiohttp import web
         from saas_worker import signal_worker
+        admin_email = (os.getenv("ADMIN_EMAIL") or "admin@alphasniper.in").strip().lower()
+        admin_pw = (os.getenv("ADMIN_PASSWORD") or "Admin@AlphaSniper2026!").strip()
+        get_saas_db().ensure_admin_user(admin_email, admin_pw)
         port_env = int(os.getenv("PORT") or "10000")
         web_app = setup_web_app()
         runner = web.AppRunner(web_app)
