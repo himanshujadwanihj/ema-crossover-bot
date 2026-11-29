@@ -295,7 +295,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         logger.info(f"COOLDOWN: {symbol} {tf_label} scalp suppressed - already notified in last {cooldown_hours*60:.0f}m.")
                         continue
                 else:
-                    gold_cooldown_hours = 4.0 if is_gold_asset else 3.0
+                    gold_cooldown_hours = 4.0 if is_gold_asset else 1.0
                     if is_coin_on_cooldown(symbol, tf_label, max_hours=gold_cooldown_hours) or \
                        (is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0)):
                         logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified in the last {gold_cooldown_hours}h.")
