@@ -66,7 +66,7 @@
             </div>
             <div class="glass rounded-xl p-3.5 space-y-1">
               <div class="font-bold text-white">💳 Pay → Auto-Verify → Instant Setup</div>
-              <p class="text-slate-400">Razorpay UPI / Stripe payment activates automatically in seconds and opens setup wizard.</p>
+              <p class="text-slate-400">Razorpay payment (UPI / Cards / NetBanking in INR) activates automatically in seconds and opens setup wizard.</p>
             </div>
             <div class="glass rounded-xl p-3.5 space-y-1">
               <div class="font-bold text-white">🛑 Auto-Stop on Plan Expiry</div>
@@ -135,7 +135,7 @@
             <span class="text-xs font-bold uppercase tracking-wider text-sky-400">Simple Transparent Pricing</span>
             <h3 class="text-2xl font-black text-white mt-1">Choose Signals or 1-Account Shark Auto-Trading</h3>
           </div>
-          <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 2% wallet margin &amp; 1 Shark account per subscription.</p>
+          <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 2% wallet margin &amp; 1 Shark account • Paid in INR via Razorpay India (UPI / Cards / NetBanking).</p>
         </div>
         <div id="public-plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
       </div>
@@ -149,7 +149,7 @@
         <div class="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
           <div class="glass rounded-2xl p-5 space-y-2">
             <div class="text-sky-400 font-black text-sm">STEP 1 • SELECT &amp; PAY PLAN</div>
-            <p class="text-slate-300 leading-relaxed">Create your account, pick <b>Signals Only (₹1,000)</b> or <b>Auto-Trade (₹1,800/mo or ₹4,800/3mo)</b>, and pay securely via Razorpay UPI / Card or Stripe USD.</p>
+            <p class="text-slate-300 leading-relaxed">Create your account, pick <b>Signals Only (₹1,000)</b> or <b>Auto-Trade (₹1,800/mo or ₹4,800/3mo)</b>, and pay securely in INR via Razorpay India (UPI, Debit/Credit Card, or NetBanking).</p>
           </div>
           <div class="glass rounded-2xl p-5 space-y-2">
             <div class="text-emerald-400 font-black text-sm">STEP 2 • AUTO-VERIFY &amp; CONNECT KEY</div>
@@ -381,6 +381,10 @@
 
       <!-- TAB 3: BILLING & PLANS -->
       <div id="tab-billing" class="tab-panel hidden space-y-5">
+        <div class="glass rounded-xl p-3.5 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+          <div>💳 <b>Razorpay India Checkout (INR):</b> Pay securely via <b>UPI, Debit/Credit Cards, NetBanking &amp; Wallets</b>. Your plan unlocks automatically in seconds.</div>
+          <span class="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">INR Only • Razorpay India</span>
+        </div>
         <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
         <div id="billing-msg" class="hidden glass rounded-xl p-4 text-xs text-sky-300"></div>
       </div>
@@ -682,7 +686,7 @@
       renderOnboardingWizard(ov);
 
       const urlParams = new URLSearchParams(window.location.search);
-      const urlPayRef = (urlParams.get('session_id') || urlParams.get('razorpay_payment_link_id') || '').trim();
+      const urlPayRef = (urlParams.get('razorpay_payment_link_id') || urlParams.get('razorpay_payment_id') || '').trim();
       const hasPendingCheckout = Boolean((ov.latest_checkout && ov.latest_checkout.status === 'pending') || urlParams.get('payment') === 'success');
       if (urlPayRef) pendingCheckoutRef = urlPayRef;
       else if (ov.latest_checkout && ov.latest_checkout.status === 'pending') pendingCheckoutRef = ov.latest_checkout.reference_id || '';
@@ -702,7 +706,7 @@
           const msgEl = document.getElementById('billing-msg');
           if (msgEl) {
             msgEl.classList.remove('hidden');
-            msgEl.innerHTML = `👇 <b>Selected Plan: ${escHtml(pm.name)} (₹${Number(pm.price_inr).toLocaleString('en-IN')})</b> — Click <b>Pay INR (Razorpay / UPI)</b> or <b>Pay USD (Stripe)</b> on the card above to activate.`;
+            msgEl.innerHTML = `👇 <b>Selected Plan: ${escHtml(pm.name)} (₹${Number(pm.price_inr).toLocaleString('en-IN')})</b> — Click <b>Pay ₹${Number(pm.price_inr).toLocaleString('en-IN')} (Razorpay UPI / Card)</b> on the card above to activate.`;
           }
           window.__pendingSelectedPlan = '';
         } else if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
@@ -917,9 +921,10 @@
       const badgeTxt = PLAN_SAVINGS_BADGES[k];
       const savingsBadge = badgeTxt ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badgeTxt}</span>` : '';
       const actionHtml = isPublic
-        ? `<button type="button" onclick="choosePublicPlan('${k}')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${k === 'autotrade_monthly' ? 'bg-sky-500 hover:bg-sky-400 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'}">Choose ${escHtml(p.name.split(' (')[0])} →</button>`
-        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2 rounded-xl text-xs font-bold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay INR (Razorpay / UPI)'}</button>
-           <button onclick="startCheckout('${k}', 'stripe')" class="w-full py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200">Pay USD (Stripe)</button>`;
+        ? `<button type="button" onclick="choosePublicPlan('${k}')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${k === 'autotrade_monthly' ? 'bg-sky-500 hover:bg-sky-400 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'}">Choose ${escHtml(p.name.split(' (')[0])} →</button>
+           <div class="text-[11px] text-center text-slate-400">Razorpay India • UPI / Cards / NetBanking</div>`
+        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay ₹' + Number(p.price_inr).toLocaleString('en-IN') + ' (Razorpay UPI / Card)'}</button>
+           <div class="text-[11px] text-center text-slate-400">UPI • Debit/Credit Card • NetBanking (INR)</div>`;
       return `
         <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_quarterly' ? 'border-emerald-500/50' : '')}">
           <div>
@@ -928,7 +933,7 @@
               ${savingsBadge}
             </div>
             <h3 class="text-lg font-extrabold text-white mt-1">${escHtml(p.name)}</h3>
-            <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d ($${p.price_usd})</span></div>
+            <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>
             <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
               <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
               <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>

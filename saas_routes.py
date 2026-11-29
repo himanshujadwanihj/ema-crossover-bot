@@ -537,6 +537,8 @@ async def api_billing_checkout(request: web.Request) -> web.Response:
         return err
     plan_code = (body.get("plan_code") or "autotrade_monthly").strip()
     provider = (body.get("provider") or "razorpay").strip().lower()
+    if provider != "razorpay":
+        return json_err("Only Razorpay India (INR: UPI / Cards / NetBanking) checkout is enabled.", status=400)
     fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
     scheme = fwd_proto or request.scheme or "https"
     base_url = f"{scheme}://{request.host}" if request.host else ""
@@ -783,7 +785,7 @@ _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
         <h3>2. Encryption &amp; Security</h3>
         <p>Passwords are salted and hashed with bcrypt. Exchange API keys and secrets are encrypted at rest using Fernet symmetric encryption and never logged or exposed in plaintext after saving.</p>
         <h3>3. Data Sharing &amp; Deletion</h3>
-        <p>We do not sell or rent customer data to third parties. Data is shared only with payment processors (Razorpay / Stripe) during checkout verification or when required by applicable law. You can disconnect API keys anytime inside your portal or request account deletion via <b>{email}</b>.</p>
+        <p>We do not sell or rent customer data to third parties. Data is shared only with Razorpay India (UPI, Cards &amp; NetBanking payment processor) during checkout verification or when required by applicable law. You can disconnect API keys anytime inside your portal or request account deletion via <b>{email}</b>.</p>
         """,
     ),
     "/refund-policy": (
@@ -805,7 +807,7 @@ _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
     "/contact": (
         "Contact Us",
         """
-        <p>For billing support, Razorpay/UPI activation checks, technical questions, or compliance inquiries, reach our team using the verified channels below:</p>
+        <p>For billing support, Razorpay India (UPI / Cards / NetBanking) activation checks, technical questions, or compliance inquiries, reach our team using the verified channels below:</p>
         <div class="info-box">
           <p><b>Business / Brand Name:</b> {biz}</p>
           <p><b>Support Email:</b> <a href="mailto:{email}">{email}</a></p>

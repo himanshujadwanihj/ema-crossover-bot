@@ -59,7 +59,6 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "max_accounts": 0,
         "duration_days": 0,
         "price_inr": 0,
-        "price_usd": 0,
     },
     "free_trial": {
         "name": "7-Day Signals Trial",
@@ -68,7 +67,6 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "max_accounts": 0,
         "duration_days": 7,
         "price_inr": 0,
-        "price_usd": 0,
     },
     "signals_monthly": {
         "name": "Signals Only (Monthly)",
@@ -77,7 +75,6 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "max_accounts": 0,
         "duration_days": 30,
         "price_inr": 1000,
-        "price_usd": 12,
     },
     "autotrade_monthly": {
         "name": "Auto-Trade Monthly (1 Account)",
@@ -86,7 +83,6 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "max_accounts": 1,
         "duration_days": 30,
         "price_inr": 1800,
-        "price_usd": 22,
     },
     "autotrade_quarterly": {
         "name": "Auto-Trade Quarterly (1 Account)",
@@ -95,7 +91,6 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "max_accounts": 1,
         "duration_days": 90,
         "price_inr": 4800,
-        "price_usd": 58,
     },
 }
 

@@ -132,7 +132,7 @@ class SignalFanoutWorker:
 
 async def process_pending_payments(session: Optional[aiohttp.ClientSession] = None) -> List[Dict[str, Any]]:
     """
-    Background payment verifier: checks pending Razorpay / Stripe checkouts,
+    Background payment verifier: checks pending Razorpay checkouts,
     grants the paid plan automatically on verification, reloads executor accounts,
     and sends a Telegram activation confirmation with setup link.
     """
