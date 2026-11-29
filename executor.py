@@ -3002,12 +3002,31 @@ class MultiAccountExecutor:
         max_at_risk: int = 5,
         batch_submitted_syms: list = None,
     ) -> dict:
-        return await self.primary.get_directional_risk_slots(
-            session,
-            signal=signal,
-            max_at_risk=max_at_risk,
-            batch_submitted_syms=batch_submitted_syms,
-        )
+        """Checks directional risk slots across accounts; never lets 1 full account block 199 others."""
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if len(configured_accs) <= 1:
+            return await self.primary.get_directional_risk_slots(
+                session,
+                signal=signal,
+                max_at_risk=max_at_risk,
+                batch_submitted_syms=batch_submitted_syms,
+            )
+        results = await asyncio.gather(*[
+            self._run_bounded(
+                lambda a=acc: a.get_directional_risk_slots(
+                    session, signal=signal, max_at_risk=max_at_risk, batch_submitted_syms=batch_submitted_syms
+                ),
+                max_retries=1,
+            )
+            for acc in configured_accs
+        ], return_exceptions=True)
+        valid = [r for r in results if isinstance(r, dict)]
+        allowed_any = any(r.get("allowed", False) for r in valid)
+        primary_res = valid[0] if valid else {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "reason": "OK"}
+        if allowed_any and not primary_res.get("allowed", False):
+            primary_res = dict(primary_res)
+            primary_res["allowed"] = True
+        return primary_res
 
     async def execute_signal_trade(
         self,
