@@ -1241,6 +1241,29 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
         logger.error(f"Error dispatching rejection notice for {symbol}: {e_ntf}", exc_info=True)
 
 async def main_loop():
+    saas_web_only = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+    if saas_web_only:
+        logger.info("🌐 Starting in SAAS_WEB_ONLY mode (Portal + Billing Verifier only; Telegram bots & scanner skipped to protect production worker).")
+        from web_dashboard import setup_web_app
+        from aiohttp import web
+        from saas_worker import signal_worker
+        port_env = int(os.getenv("PORT") or "10000")
+        web_app = setup_web_app()
+        runner = web.AppRunner(web_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", port_env)
+        await site.start()
+        logger.info(f"🚀 AlphaSniper SaaS Website online on port {port_env}!")
+        async with aiohttp.ClientSession() as session:
+            signal_worker.ensure_started(session)
+            try:
+                while True:
+                    await asyncio.sleep(60)
+            finally:
+                await signal_worker.stop()
+                await runner.cleanup()
+        return
+
     validate_config()
     from state import clear_all_pending_backlogs
     purged_count = clear_all_pending_backlogs()

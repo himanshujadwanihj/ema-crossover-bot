@@ -921,7 +921,11 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
 
 def setup_web_app() -> web.Application:
     app = web.Application()
-    app.router.add_get("/", index_handler)
+    from saas_routes import portal_handler, register_saas_routes
+    app.router.add_get("/", portal_handler)
+    app.router.add_get("/audit", index_handler)
+    app.router.add_get("/backtest", index_handler)
+    app.router.add_get("/presentation", index_handler)
     app.router.add_get("/index.html", index_handler)
     app.router.add_get("/client", client_dashboard_handler)
     app.router.add_get("/anuj", client_dashboard_handler)
@@ -936,6 +940,5 @@ def setup_web_app() -> web.Application:
     app.router.add_get("/health", health_handler)
     app.router.add_get("/ip", ip_handler)
     app.router.add_get("/api/ip", ip_handler)
-    from saas_routes import register_saas_routes
     register_saas_routes(app)
     return app

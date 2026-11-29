@@ -13,66 +13,186 @@
 </head>
 <body class="min-h-screen pb-16">
   <!-- HEADER -->
-  <header class="border-b border-slate-800 bg-slate-950/80 sticky top-0 z-40 backdrop-blur-md">
-    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-4">
-      <div class="flex items-center gap-3">
+  <header class="border-b border-slate-800 bg-slate-950/85 sticky top-0 z-40 backdrop-blur-md">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+      <a href="/" class="flex items-center gap-3 hover:opacity-90 transition">
         <span class="text-2xl">🦈</span>
         <div>
-          <h1 class="font-extrabold text-lg text-white tracking-tight">AlphaSniper SaaS Portal</h1>
+          <div class="font-extrabold text-lg text-white tracking-tight">AlphaSniper <span class="text-sky-400">SaaS</span></div>
           <p class="text-[11px] text-slate-400">Non-Custodial Automated Trading &amp; Signals for Shark Exchange</p>
         </div>
-      </div>
-      <div id="nav-auth-actions" class="flex items-center gap-3 text-xs">
+      </a>
+      <nav id="nav-public-links" class="flex flex-wrap items-center gap-4 text-xs font-semibold text-slate-300">
+        <a href="#how-it-works" class="hover:text-sky-300 transition">How It Works</a>
+        <a href="#public-pricing" class="hover:text-sky-300 transition">Pricing</a>
+        <a href="#security-faq" class="hover:text-sky-300 transition">Security &amp; Rules</a>
+        <a href="/audit" class="hover:text-emerald-300 transition">📊 Backtest &amp; Audit</a>
+        <button type="button" onclick="focusAuth('login')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white">Login</button>
+        <button type="button" onclick="focusAuth('signup')" class="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-white font-bold">Get Started →</button>
+      </nav>
+      <div id="nav-auth-actions" class="hidden flex items-center gap-3 text-xs">
+        <a href="/audit" class="hidden sm:inline-block px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-sky-500/40 text-slate-300">📊 Audit</a>
         <span id="nav-user-badge" class="hidden px-3 py-1 rounded-full bg-slate-800 text-sky-300 font-semibold"></span>
         <button id="btn-logout" onclick="logout()" class="hidden px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/30 font-semibold">Logout</button>
       </div>
     </div>
   </header>
 
-  <main class="max-w-7xl mx-auto px-4 pt-6 space-y-6">
-    <!-- AUTH VIEW -->
-    <section id="auth-section" class="max-w-md mx-auto glass rounded-2xl p-6 space-y-5">
-      <div class="flex gap-2 bg-slate-900 p-1 rounded-xl">
-        <button id="auth-tab-login" onclick="switchAuthMode('login')" class="flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white">Login</button>
-        <button id="auth-tab-signup" onclick="switchAuthMode('signup')" class="flex-1 py-2 rounded-lg text-xs font-bold text-slate-400">Create Account</button>
-      </div>
-
-      <form id="auth-form" onsubmit="submitAuth(event)" class="space-y-4">
-        <div id="signup-fields" class="hidden space-y-4">
-          <div>
-            <label class="block text-xs text-slate-400 mb-1">Full Name</label>
-            <input id="inp-name" type="text" placeholder="Your Name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+  <main class="max-w-7xl mx-auto px-4 pt-6 space-y-12">
+    <!-- PUBLIC WEBSITE & AUTH VIEW -->
+    <section id="auth-section" class="space-y-14">
+      <!-- HERO + AUTH SPLIT -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start pt-2">
+        <div class="lg:col-span-7 space-y-6">
+          <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-bold">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            Live Multi-Tenant Copy-Trading for Shark Exchange (India)
           </div>
-          <div>
-            <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant alerts)</label>
-            <input id="inp-tg" type="text" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
-            <p class="text-[11px] text-slate-400 mt-1">Open <b class="text-sky-300">@Alpha_Crypto_SignalBot</b> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID.</p>
+          <h2 class="text-3xl sm:text-4xl lg:text-5xl font-black text-white tracking-tight leading-tight">
+            Automate <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-emerald-400">10x / 2%</span> Algorithmic Trades Inside Your Own Account
+          </h2>
+          <p class="text-sm sm:text-base text-slate-300 max-w-2xl leading-relaxed">
+            Keep 100% of your capital inside your own Shark Exchange wallet. Subscribe in seconds, connect 1 Read+Trade API key (with Withdrawals OFF), and let AlphaSniper execute 3★–4★ setups, trailing stops, and filtered Telegram alerts automatically.
+          </p>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="glass rounded-xl p-3.5 space-y-1">
+              <div class="font-bold text-white">🔒 100% Non-Custodial Vault</div>
+              <p class="text-slate-400">Your money never leaves Shark Exchange. Keys are AES-encrypted with Withdrawals disabled.</p>
+            </div>
+            <div class="glass rounded-xl p-3.5 space-y-1">
+              <div class="font-bold text-white">⚡ Fixed 10x Leverage • 2% Margin</div>
+              <p class="text-slate-400">System-enforced sizing, mandatory SL/TP protection, and max 5 concurrent trades per side.</p>
+            </div>
+            <div class="glass rounded-xl p-3.5 space-y-1">
+              <div class="font-bold text-white">💳 Pay → Auto-Verify → Instant Setup</div>
+              <p class="text-slate-400">Razorpay UPI / Stripe payment activates automatically in seconds and opens setup wizard.</p>
+            </div>
+            <div class="glass rounded-xl p-3.5 space-y-1">
+              <div class="font-bold text-white">🛑 Auto-Stop on Plan Expiry</div>
+              <p class="text-slate-400">When your subscription expires, new entries stop automatically while open SL/TP stay protected.</p>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3 pt-1">
+            <a href="#public-pricing" class="px-5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs sm:text-sm font-extrabold shadow-lg shadow-sky-500/20">See Plans (From ₹1,000) ↓</a>
+            <button type="button" onclick="focusAuth('signup')" class="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold">Create Account →</button>
+            <a href="/audit" class="px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-sky-500/50 text-slate-200 text-xs font-bold">📊 View Strategy Audit ↗</a>
           </div>
         </div>
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">Email Address</label>
-          <input id="inp-email" type="email" required placeholder="you@example.com" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
-        </div>
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">Password</label>
-          <input id="inp-password" type="password" required minlength="6" placeholder="Min 6 characters" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
-        </div>
-        <div id="auth-error" class="hidden text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5"></div>
-        <button type="submit" id="auth-submit-btn" class="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-bold text-sm">Login to Portal</button>
-      </form>
 
-      <div id="auth-affiliate-box" class="hidden rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs space-y-2">
-        <div class="font-bold text-emerald-300">🦈 New to Shark Exchange? Open Your Account Here</div>
-        <p class="text-[11px] text-slate-300">Use our official partner link before connecting API keys for automated 10x trading.</p>
-        <div class="flex flex-wrap items-center gap-2">
-          <a id="auth-affiliate-link" href="#" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs">Open Shark Partner Link ↗</a>
-          <span id="auth-affiliate-code-wrap" class="hidden text-[11px] text-slate-300">Code: <code id="auth-affiliate-code" class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 font-bold"></code></span>
+        <!-- AUTH BOX -->
+        <div id="auth-box" class="lg:col-span-5 glass rounded-2xl p-6 space-y-5 border-slate-700/80 shadow-2xl">
+          <div id="selected-plan-banner" class="hidden rounded-xl bg-sky-500/15 border border-sky-500/40 p-2.5 text-xs text-sky-200 font-semibold"></div>
+          <div class="flex gap-2 bg-slate-900 p-1 rounded-xl">
+            <button id="auth-tab-login" onclick="switchAuthMode('login')" class="flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white">Login</button>
+            <button id="auth-tab-signup" onclick="switchAuthMode('signup')" class="flex-1 py-2 rounded-lg text-xs font-bold text-slate-400">Create Account</button>
+          </div>
+
+          <form id="auth-form" onsubmit="submitAuth(event)" class="space-y-4">
+            <div id="signup-fields" class="hidden space-y-4">
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Full Name</label>
+                <input id="inp-name" type="text" placeholder="Your Name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant alerts)</label>
+                <input id="inp-tg" type="text" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
+                <p class="text-[11px] text-slate-400 mt-1">Open <b class="text-sky-300">@Alpha_Crypto_SignalBot</b> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID.</p>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Email Address</label>
+              <input id="inp-email" type="email" required placeholder="you@example.com" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Password</label>
+              <input id="inp-password" type="password" required minlength="6" placeholder="Min 6 characters" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            </div>
+            <div id="auth-error" class="hidden text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5"></div>
+            <button type="submit" id="auth-submit-btn" class="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-bold text-sm">Login to Portal</button>
+          </form>
+
+          <div id="auth-affiliate-box" class="hidden rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs space-y-2">
+            <div class="font-bold text-emerald-300">🦈 New to Shark Exchange? Open Your Account Here</div>
+            <p class="text-[11px] text-slate-300">Use our official partner link before connecting API keys for automated 10x trading.</p>
+            <div class="flex flex-wrap items-center gap-2">
+              <a id="auth-affiliate-link" href="#" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs">Open Shark Partner Link ↗</a>
+              <span id="auth-affiliate-code-wrap" class="hidden text-[11px] text-slate-300">Code: <code id="auth-affiliate-code" class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 font-bold"></code></span>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
+            <p>🔒 <b>Non-Custodial Security:</b> Funds always stay inside your own Shark Exchange account. Disable Withdrawal permission when creating API keys.</p>
+          </div>
         </div>
       </div>
 
-      <div class="pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
-        <p>🔒 <b>Non-Custodial Security:</b> Funds always stay inside your own Shark Exchange account. Disable Withdrawal permission when creating API keys.</p>
+      <!-- PUBLIC PRICING PLANS -->
+      <div id="public-pricing" class="space-y-5 pt-4 border-t border-slate-800/80">
+        <div class="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <span class="text-xs font-bold uppercase tracking-wider text-sky-400">Simple Transparent Pricing</span>
+            <h3 class="text-2xl font-black text-white mt-1">Choose Signals or 1-Account Shark Auto-Trading</h3>
+          </div>
+          <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 2% wallet margin &amp; 1 Shark account per subscription.</p>
+        </div>
+        <div id="public-plans-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"></div>
       </div>
+
+      <!-- HOW AUTOMATED FLOW WORKS -->
+      <div id="how-it-works" class="space-y-5 pt-4 border-t border-slate-800/80">
+        <div>
+          <span class="text-xs font-bold uppercase tracking-wider text-emerald-400">3-Step Automated Onboarding</span>
+          <h3 class="text-2xl font-black text-white mt-1">From Signup to Live Automated Execution in 3 Minutes</h3>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
+          <div class="glass rounded-2xl p-5 space-y-2">
+            <div class="text-sky-400 font-black text-sm">STEP 1 • SELECT &amp; PAY PLAN</div>
+            <p class="text-slate-300 leading-relaxed">Create your account, pick <b>Signals Only (₹1,000)</b> or <b>Auto-Trade (₹1,800/mo, ₹4,800/3mo, ₹16,800/yr)</b>, and pay securely via Razorpay UPI / Card or Stripe USD.</p>
+          </div>
+          <div class="glass rounded-2xl p-5 space-y-2">
+            <div class="text-emerald-400 font-black text-sm">STEP 2 • AUTO-VERIFY &amp; CONNECT KEY</div>
+            <p class="text-slate-300 leading-relaxed">Our backend verifies your payment automatically in seconds, unlocks the Setup Wizard, and lets you store 1 <b>Read + Trade</b> Shark API Key inside our AES-encrypted vault.</p>
+          </div>
+          <div class="glass rounded-2xl p-5 space-y-2">
+            <div class="text-amber-300 font-black text-sm">STEP 3 • LIVE PORTFOLIO &amp; TELEGRAM ALERTS</div>
+            <p class="text-slate-300 leading-relaxed">Link your Telegram Chat ID via <b>@Alpha_Crypto_SignalBot</b> (<code>/start</code> or <code>/id</code>) to receive instant entry/exit updates and watch live equity &amp; PnL here.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- SECURITY & RULES FAQ -->
+      <div id="security-faq" class="space-y-4 pt-4 border-t border-slate-800/80">
+        <h3 class="text-xl font-black text-white">Security, Execution Rules &amp; Subscription Policy</h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div class="glass rounded-2xl p-4 space-y-1">
+            <div class="font-bold text-white">Can AlphaSniper withdraw funds from my Shark Exchange?</div>
+            <p class="text-slate-400">No. Always keep <b>Withdrawals OFF</b> when generating your Shark API key and whitelist only the portal server IP shown in Step 2.</p>
+          </div>
+          <div class="glass rounded-2xl p-4 space-y-1">
+            <div class="font-bold text-white">Can I change leverage or add multiple accounts?</div>
+            <p class="text-slate-400">Risk parameters are hardcoded globally (**10x fixed**, **2.0% free wallet margin**) and each subscription strictly supports **1 Shark Exchange account**.</p>
+          </div>
+          <div class="glass rounded-2xl p-4 space-y-1">
+            <div class="font-bold text-white">What happens if my subscription expires?</div>
+            <p class="text-slate-400">New auto-trades and Telegram signals stop automatically when your plan expires. Any existing open trade keeps its SL/TP protection until closed.</p>
+          </div>
+          <div class="glass rounded-2xl p-4 space-y-1">
+            <div class="font-bold text-white">Do I get Telegram alerts too?</div>
+            <p class="text-slate-400">Yes — start <b>@Alpha_Crypto_SignalBot</b> in Telegram, copy your numeric Chat ID, and link it inside your portal setup screen.</p>
+          </div>
+        </div>
+      </div>
+
+      <footer class="pt-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500">
+        <div>AlphaSniper SaaS Portal • Non-Custodial Algorithmic Trading &amp; Signals Software</div>
+        <div class="flex flex-wrap gap-4">
+          <a href="/audit" class="hover:text-slate-300">Strategy Audit</a>
+          <a href="#public-pricing" class="hover:text-slate-300">Pricing</a>
+          <a href="/login" onclick="focusAuth('login'); return false;" class="hover:text-slate-300">Customer Login</a>
+        </div>
+      </footer>
     </section>
 
     <!-- DASHBOARD APP VIEW -->
@@ -397,10 +517,33 @@
       return fetch(url, Object.assign({}, opts, { headers }));
     }
 
+    function focusAuth(mode, preselectPlan = '') {
+      switchAuthMode(mode || 'signup');
+      const selEl = document.getElementById('selected-plan-banner');
+      if (selEl) {
+        if (preselectPlan && plansCatalog[preselectPlan]) {
+          window.__pendingSelectedPlan = preselectPlan;
+          const pm = plansCatalog[preselectPlan];
+          selEl.textContent = `Selected: ${pm.name} (₹${Number(pm.price_inr).toLocaleString('en-IN')}) — Create account or log in to pay.`;
+          selEl.classList.remove('hidden');
+        } else if (!preselectPlan) {
+          selEl.classList.add('hidden');
+        }
+      }
+      const box = document.getElementById('auth-box');
+      if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const emailEl = document.getElementById('inp-email');
+      if (emailEl) setTimeout(() => emailEl.focus(), 200);
+    }
+
+    function choosePublicPlan(planCode) {
+      focusAuth('signup', planCode);
+    }
+
     function switchAuthMode(mode) {
       authMode = mode;
       document.getElementById('signup-fields').classList.toggle('hidden', mode !== 'signup');
-      document.getElementById('auth-submit-btn').textContent = mode === 'signup' ? 'Create Free Trial Account' : 'Login to Portal';
+      document.getElementById('auth-submit-btn').textContent = mode === 'signup' ? 'Create Account & Continue →' : 'Login to Portal';
       document.getElementById('auth-tab-login').className = mode === 'login' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
       document.getElementById('auth-tab-signup').className = mode === 'signup' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
     }
@@ -454,6 +597,7 @@
       plansCatalog = plansData.plans || {};
       billingCaps = plansData.billing_capabilities || {};
       renderAffiliateBoxes(plansData.affiliate || {});
+      renderPublicPlans();
       if (plansData.static_egress_ip) {
         document.getElementById('static-ip-display').textContent = plansData.static_egress_ip;
       }
@@ -461,6 +605,13 @@
       if (!token) {
         document.getElementById('auth-section').classList.remove('hidden');
         document.getElementById('app-section').classList.add('hidden');
+        document.getElementById('nav-public-links').classList.remove('hidden');
+        document.getElementById('nav-auth-actions').classList.add('hidden');
+        if (window.location.pathname === '/signup') switchAuthMode('signup');
+        if (window.location.pathname === '/pricing') {
+          const pr = document.getElementById('public-pricing');
+          if (pr) pr.scrollIntoView({ behavior: 'smooth' });
+        }
         return;
       }
 
@@ -469,6 +620,9 @@
         token = '';
         localStorage.removeItem('alphasniper_token');
         document.getElementById('auth-section').classList.remove('hidden');
+        document.getElementById('app-section').classList.add('hidden');
+        document.getElementById('nav-public-links').classList.remove('hidden');
+        document.getElementById('nav-auth-actions').classList.add('hidden');
         return;
       }
       const ov = await ovRes.json();
@@ -476,6 +630,8 @@
       renderAffiliateBoxes(ov.affiliate || plansData.affiliate || {});
       document.getElementById('auth-section').classList.add('hidden');
       document.getElementById('app-section').classList.remove('hidden');
+      document.getElementById('nav-public-links').classList.add('hidden');
+      document.getElementById('nav-auth-actions').classList.remove('hidden');
       document.getElementById('btn-logout').classList.remove('hidden');
       const badge = document.getElementById('nav-user-badge');
       badge.textContent = `${currentUser.full_name || currentUser.email} (${currentUser.role})`;
@@ -534,7 +690,16 @@
 
       if (!window.__initialTabChosen && currentUser.role !== 'admin') {
         window.__initialTabChosen = true;
-        if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
+        if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
+          const pm = plansCatalog[window.__pendingSelectedPlan];
+          showTab('billing');
+          const msgEl = document.getElementById('billing-msg');
+          if (msgEl) {
+            msgEl.classList.remove('hidden');
+            msgEl.innerHTML = `👇 <b>Selected Plan: ${escHtml(pm.name)} (₹${Number(pm.price_inr).toLocaleString('en-IN')})</b> — Click <b>Pay INR (Razorpay / UPI)</b> or <b>Pay USD (Stripe)</b> on the card above to activate.`;
+          }
+          window.__pendingSelectedPlan = '';
+        } else if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
           showTab('setup');
         } else if (ov.next_step === 'select_plan') {
           showTab('billing');
@@ -731,40 +896,55 @@
       `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No execution logs yet</td></tr>';
     }
 
+    const PLAN_DISPLAY_ORDER = ['signals_monthly', 'autotrade_monthly', 'autotrade_quarterly', 'autotrade_yearly'];
+    const PLAN_SAVINGS_BADGES = {
+      autotrade_monthly: 'BASE PLAN',
+      autotrade_quarterly: '₹1,600/mo • SAVE ₹600',
+      autotrade_yearly: '₹1,400/mo • SAVE ₹4,800',
+    };
+
+    function buildPlanCardHtml(k, p, opts = {}) {
+      const isPublic = Boolean(opts.publicMode);
+      const isCurrent = Boolean(opts.isCurrent);
+      const badgeTxt = PLAN_SAVINGS_BADGES[k];
+      const savingsBadge = badgeTxt ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badgeTxt}</span>` : '';
+      const actionHtml = isPublic
+        ? `<button type="button" onclick="choosePublicPlan('${k}')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${k === 'autotrade_monthly' ? 'bg-sky-500 hover:bg-sky-400 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'}">Choose ${escHtml(p.name.split(' (')[0])} →</button>`
+        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2 rounded-xl text-xs font-bold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay INR (Razorpay / UPI)'}</button>
+           <button onclick="startCheckout('${k}', 'stripe')" class="w-full py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200">Pay USD (Stripe)</button>`;
+      return `
+        <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_yearly' ? 'border-emerald-500/50' : '')}">
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-bold text-sky-400 uppercase">${k === 'signals_monthly' ? 'Signals Only' : 'Auto-Trade'}</span>
+              ${savingsBadge}
+            </div>
+            <h3 class="text-lg font-extrabold text-white mt-1">${escHtml(p.name)}</h3>
+            <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d ($${p.price_usd})</span></div>
+            <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
+              <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
+              <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>
+              <li>${p.autotrade ? '✅ 10x Fixed Leverage • 2% Margin • 1 Shark Account' : '❌ Personal Execution Dashboard'}</li>
+            </ul>
+          </div>
+          <div class="space-y-2">${actionHtml}</div>
+        </div>
+      `;
+    }
+
+    function renderPublicPlans() {
+      const pubGrid = document.getElementById('public-plans-grid');
+      if (!pubGrid) return;
+      pubGrid.innerHTML = PLAN_DISPLAY_ORDER.map(k => plansCatalog[k] ? buildPlanCardHtml(k, plansCatalog[k], { publicMode: true }) : '').join('');
+    }
+
     function renderPlans(ent) {
       const grid = document.getElementById('plans-grid');
-      const keys = ['signals_monthly', 'autotrade_monthly', 'autotrade_quarterly', 'autotrade_yearly'];
-      const badges = {
-        autotrade_monthly: 'BASE PLAN',
-        autotrade_quarterly: '₹1,600/mo • SAVE ₹600',
-        autotrade_yearly: '₹1,400/mo • SAVE ₹4,800',
-      };
-      grid.innerHTML = keys.map(k => {
+      grid.innerHTML = PLAN_DISPLAY_ORDER.map(k => {
         const p = plansCatalog[k];
         if (!p) return '';
         const isCurrent = ent.plan_code === k && ent.status === 'active';
-        const savingsBadge = badges[k] ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badges[k]}</span>` : '';
-        return `
-          <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_yearly' ? 'border-emerald-500/50' : '')}">
-            <div>
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-bold text-sky-400 uppercase">${k === 'signals_monthly' ? 'Signals Only' : 'Auto-Trade'}</span>
-                ${savingsBadge}
-              </div>
-              <h3 class="text-lg font-extrabold text-white mt-1">${escHtml(p.name)}</h3>
-              <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d ($${p.price_usd})</span></div>
-              <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
-                <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
-                <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>
-                <li>${p.autotrade ? '✅ 10x Fixed Leverage • 2% Margin • 1 Shark Account' : '❌ Personal Execution Dashboard'}</li>
-              </ul>
-            </div>
-            <div class="space-y-2">
-              <button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2 rounded-xl text-xs font-bold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay INR (Razorpay / UPI)'}</button>
-              <button onclick="startCheckout('${k}', 'stripe')" class="w-full py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200">Pay USD (Stripe)</button>
-            </div>
-          </div>
-        `;
+        return buildPlanCardHtml(k, p, { publicMode: false, isCurrent });
       }).join('');
     }
 
