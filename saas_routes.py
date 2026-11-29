@@ -8,6 +8,7 @@ payment webhook verification, and admin RBAC.
 
 import os
 import re
+import html
 import json
 import logging
 from typing import Any, Dict, Optional, Tuple
@@ -757,12 +758,138 @@ async def api_admin_reset_user_password(request: web.Request) -> web.Response:
     return json_ok({"ok": True, "user_id": int(uid_raw)})
 
 
+_LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
+    "/terms": (
+        "Terms & Conditions",
+        """
+        <p>By accessing or subscribing to <b>{biz}</b>, you agree to these Terms &amp; Conditions governing our non-custodial technical analysis, Telegram signal filtering, and automated API workflow software.</p>
+        <h3>1. Nature of Service (Software-Only Subscription)</h3>
+        <p>{biz} provides subscription-based algorithmic signal analytics and order-execution automation software. We do <b>not</b> accept trading deposits, manage pooled capital, provide investment advisory, or act as a broker or exchange.</p>
+        <h3>2. Non-Custodial Funds &amp; API Permissions</h3>
+        <p>All funds stay inside your own exchange account at all times. You must keep <b>Withdrawals disabled</b> on API keys connected to our portal and whitelist only the server IP displayed inside your setup dashboard.</p>
+        <h3>3. Fixed Execution Parameters &amp; Market Risk</h3>
+        <p>Automated execution uses system-defined risk rules (10x fixed leverage, 2.0% free wallet margin per setup, 1 exchange account per subscription). Trading futures and digital assets carries substantial market risk and possible capital loss. Past backtests or signals do not guarantee future profits.</p>
+        <h3>4. Subscriptions &amp; Auto-Stop</h3>
+        <p>Subscriptions cover fixed terms (Signals Monthly ₹1,000/30d, Auto-Trade Monthly ₹1,800/30d, Auto-Trade Quarterly ₹4,800/90d). Automated signal delivery and new order execution stop automatically upon expiry unless renewed.</p>
+        """,
+    ),
+    "/privacy": (
+        "Privacy Policy",
+        """
+        <p>{biz} respects customer privacy and handles account data strictly to deliver portal access, billing verification, and software alerts.</p>
+        <h3>1. Data We Collect</h3>
+        <p>We collect account registration details (name, email, hashed password), optional Telegram Chat ID for alert delivery, billing transaction references, and encrypted exchange API keys supplied by you.</p>
+        <h3>2. Encryption &amp; Security</h3>
+        <p>Passwords are salted and hashed with bcrypt. Exchange API keys and secrets are encrypted at rest using Fernet symmetric encryption and never logged or exposed in plaintext after saving.</p>
+        <h3>3. Data Sharing &amp; Deletion</h3>
+        <p>We do not sell or rent customer data to third parties. Data is shared only with payment processors (Razorpay / Stripe) during checkout verification or when required by applicable law. You can disconnect API keys anytime inside your portal or request account deletion via <b>{email}</b>.</p>
+        """,
+    ),
+    "/refund-policy": (
+        "Refund & Cancellation Policy",
+        """
+        <p>Thank you for choosing <b>{biz}</b>. Because subscriptions grant immediate digital access to software signals and automated infrastructure, please review our cancellation and refund terms below.</p>
+        <h3>1. Cancellation</h3>
+        <p>You may cancel automated trading or pause your exchange bot anytime from the portal. Cancelling stops future automated order placement and prevents renewal, while any open positions retain exchange SL/TP protection.</p>
+        <h3>2. Refund Eligibility</h3>
+        <ul>
+          <li><b>Duplicate / Failed Charges:</b> Any verified duplicate deduction or failed activation where payment settled is refunded 100%.</li>
+          <li><b>Pre-Activation Request:</b> If a customer has not consumed signal delivery or automated trade execution, refund requests raised within <b>48 hours</b> of payment are reviewed on a case-by-case basis.</li>
+          <li><b>After Software Usage:</b> Once active subscription days or automated executions have been used, fees for the active period are generally non-refundable.</li>
+        </ul>
+        <h3>3. Processing Timeline</h3>
+        <p>Approved refunds are credited back to the original payment method within <b>5–7 business days</b>. Email payment reference details to <b>{email}</b>.</p>
+        """,
+    ),
+    "/contact": (
+        "Contact Us",
+        """
+        <p>For billing support, Razorpay/UPI activation checks, technical questions, or compliance inquiries, reach our team using the verified channels below:</p>
+        <div class="info-box">
+          <p><b>Business / Brand Name:</b> {biz}</p>
+          <p><b>Support Email:</b> <a href="mailto:{email}">{email}</a></p>
+          <p><b>Support Phone:</b> {phone}</p>
+          <p><b>Operating Address:</b> {addr}</p>
+          <p><b>Telegram Bot Support:</b> @Alpha_Crypto_SignalBot</p>
+          <p><b>Support Hours:</b> Monday – Saturday, 10:00 AM – 7:00 PM IST</p>
+        </div>
+        """,
+    ),
+}
+
+
+def _render_legal_page(path: str) -> web.Response:
+    canon = "/refund-policy" if path == "/refund" else path
+    title, raw_body = _LEGAL_SECTIONS.get(canon, _LEGAL_SECTIONS["/terms"])
+    biz = html.escape((os.getenv("BUSINESS_NAME") or "AlphaSniper Software").strip())
+    email = html.escape((os.getenv("SUPPORT_EMAIL") or os.getenv("ADMIN_EMAIL") or "support@alphasniper.app").strip())
+    phone = html.escape((os.getenv("SUPPORT_PHONE") or "Email / Telegram Ticket Support").strip())
+    addr = html.escape((os.getenv("BUSINESS_ADDRESS") or "India (Online SaaS Software Operations)").strip())
+    body_html = raw_body.format(biz=biz, email=email, phone=phone, addr=addr)
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{html.escape(title)} — {biz}</title>
+  <style>
+    body {{ margin:0; background:#070b14; color:#cbd5e1; font-family:Inter,system-ui,sans-serif; line-height:1.65; }}
+    .wrap {{ max-width:860px; margin:0 auto; padding:28px 18px 60px; }}
+    header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding-bottom:18px; border-bottom:1px solid #1e293b; }}
+    header a {{ color:#38bdf8; text-decoration:none; font-size:13px; font-weight:600; margin-left:14px; }}
+    .brand {{ font-size:18px; font-weight:800; color:#fff; margin-left:0 !important; }}
+    main {{ background:rgba(15,23,42,.8); border:1px solid #1e293b; border-radius:16px; padding:28px; margin-top:24px; }}
+    h1 {{ color:#fff; margin:0 0 12px; font-size:26px; }}
+    h3 {{ color:#38bdf8; margin:22px 0 8px; font-size:15px; }}
+    p, li {{ font-size:14px; color:#cbd5e1; }}
+    a {{ color:#38bdf8; }}
+    .info-box {{ background:#0f172a; border:1px solid #334155; border-radius:12px; padding:16px; margin-top:14px; }}
+    footer {{ margin-top:28px; padding-top:16px; border-top:1px solid #1e293b; display:flex; flex-wrap:wrap; gap:16px; font-size:12px; color:#64748b; }}
+    footer a {{ color:#94a3b8; text-decoration:none; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a href="/" class="brand">🦈 {biz}</a>
+      <nav>
+        <a href="/">Home</a>
+        <a href="/#public-pricing">Pricing</a>
+        <a href="/terms">Terms</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/refund-policy">Refund Policy</a>
+        <a href="/contact">Contact</a>
+      </nav>
+    </header>
+    <main>
+      <h1>{html.escape(title)}</h1>
+      {body_html}
+    </main>
+    <footer>
+      <span>&copy; 2026 {biz}. Software-only subscription service.</span>
+      <a href="/terms">Terms &amp; Conditions</a>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/refund-policy">Refund Policy</a>
+      <a href="/contact">Contact Us</a>
+    </footer>
+  </div>
+</body>
+</html>"""
+    return web.Response(text=doc, content_type="text/html")
+
+
+async def legal_page_handler(request: web.Request) -> web.Response:
+    return _render_legal_page(request.path)
+
+
 def register_saas_routes(app: web.Application) -> None:
     app.router.add_route("OPTIONS", "/api/{tail:.*}", options_preflight_handler)
 
-    # Customer & Admin SaaS Portal UI
+    # Customer & Admin SaaS Portal UI + Legal / Compliance pages
     for route_path in ("/portal", "/login", "/signup", "/pricing", "/admin", "/app"):
         app.router.add_get(route_path, portal_handler)
+    for legal_path in ("/terms", "/privacy", "/refund-policy", "/refund", "/contact"):
+        app.router.add_get(legal_path, legal_page_handler)
 
     # Auth
     app.router.add_post("/api/auth/signup", api_auth_signup)
