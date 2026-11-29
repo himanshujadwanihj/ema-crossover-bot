@@ -301,8 +301,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified in the last {gold_cooldown_hours}h.")
                         continue
 
-                # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 4 hours on this TF, pause spam
-                if is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.015, max_hours=4.0):
+                # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 1.5 hours on this TF, pause spam
+                if is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.008, max_hours=1.5):
                     logger.info(f"PAUSED duplicate retest for {symbol} {tf_label} {sig_type} @ {retest_price:.4f}: Price within 1.5% of recent alerted level.")
                     continue
 
