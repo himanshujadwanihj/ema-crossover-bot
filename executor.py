@@ -3191,22 +3191,21 @@ class MultiAccountExecutor:
                         o for o in acc_orders[acc_b.name].get(sym, [])
                         if o.get("placeType") != "POSITION" and not o.get("reduceOnly")
                     ]
-                    if not b_entry_orders and (age_sec is None or age_sec > 900):
+                    # Keep existing resting LIMIT order untouched; only re-place a LIMIT order
+                    # if Account B has neither an open position nor a resting entry order (within 15 min).
+                    if b_entry_orders or (age_sec is None or age_sec > 900):
                         continue
 
                     self._parity_synced_pos_ids.add(sync_key)
-                    for o_ent in b_entry_orders:
-                        cid = o_ent.get("clientOrderId")
-                        if cid:
-                            await acc_b.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                    limit_entry_a = float(pos_a.get("entryPrice") or entry_a)
                     logger.info(
-                        f"🔄 MULTI-ACCOUNT PARITY SYNC: {sym} [{direction}] open on [{acc_a.name}] "
-                        f"but missing on [{acc_b.name}] — submitting MARKET fill for parity!"
+                        f"🔄 MULTI-ACCOUNT PARITY SYNC (LIMIT): {sym} [{direction}] open on [{acc_a.name}] "
+                        f"but missing on [{acc_b.name}] — placing LIMIT order @ {limit_entry_a}!"
                     )
                     res_sync = await acc_b.execute_signal_trade(
-                        session, sym, direction, entry_a, sl_a, tp_a, tp2=tp_a, force_market=True
+                        session, sym, direction, limit_entry_a, sl_a, tp_a, tp2=tp_a, force_market=False
                     )
-                    logger.info(f"🔄 PARITY SYNC RESULT [{acc_b.name}] {sym}: {res_sync}")
+                    logger.info(f"🔄 PARITY SYNC LIMIT RESULT [{acc_b.name}] {sym}: {res_sync}")
 
     async def get_wallet_balance_summary(self, session: aiohttp.ClientSession) -> str:
         summaries = []
