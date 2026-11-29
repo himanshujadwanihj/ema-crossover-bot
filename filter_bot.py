@@ -380,14 +380,17 @@ async def cmd_remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     user_prefs.get_user_prefs(chat_id, user_obj=update.effective_user)
-    # Register Telegram user in SaaS DB with free trial if not already registered
+    # Register Telegram user in SaaS DB (unpaid by default until payment completes unless SAAS_DEFAULT_TRIAL_DAYS > 0)
+    has_paid_signals = False
     try:
+        import os
         from saas_db import get_saas_db
         db = get_saas_db()
         if not db.get_user_by_telegram(chat_id):
             u_obj = update.effective_user
             fname = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip() if u_obj else ""
             uname = getattr(u_obj, "username", "") or "" if u_obj else ""
+            trial_days = max(0, int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "0")))
             db.create_user(
                 email=None,
                 password=None,
@@ -395,9 +398,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 role="customer",
                 telegram_chat_id=chat_id,
                 telegram_username=uname,
-                default_plan="free_trial",
-                trial_days=int(__import__("os").getenv("SAAS_DEFAULT_TRIAL_DAYS", "7")),
+                default_plan="free_trial" if trial_days > 0 else "unpaid",
+                trial_days=trial_days,
             )
+        has_paid_signals = db.has_signal_access_by_telegram(chat_id)
     except Exception as e_reg:
         logger.debug(f"SaaS auto-register note for {chat_id}: {e_reg}")
     from telegram import ReplyKeyboardRemove
@@ -427,6 +431,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card = await build_front_page_card(acc, s, acc_idx=acc_idx, is_admin=is_admin)
             kb = get_account_keyboard(acc_idx=acc_idx, view="front", is_admin=is_admin)
             await update.message.reply_text(card, reply_markup=kb, parse_mode="HTML")
+    elif not is_admin and not has_paid_signals:
+        import os
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        locked_text = (
+            f"👋 <b>Welcome to AlphaCryptoSignals!</b>\n"
+            f"📋 <b>Your Telegram Chat ID:</b> <code>{chat_id}</code>\n\n"
+            f"🔒 <b>Subscription Status:</b> <code>PAYMENT REQUIRED</code>\n"
+            f"<i>Creating a portal account or starting this bot does not unlock signals without an active paid plan.</i>\n\n"
+            f"👉 <b>How to Activate:</b>\n"
+            f"1. Open {base_url}/#public-pricing &amp; complete payment (Signals ₹1,000/mo or Auto-Trade ₹1,800+/mo)\n"
+            f"2. Paste your Chat ID (<code>{chat_id}</code>) inside the Portal → Link Telegram\n"
+            f"3. Tap <code>/plan</code> anytime to verify activation!"
+        )
+        await update.message.reply_text(locked_text, reply_markup=reply_kb, parse_mode="HTML", disable_web_page_preview=True)
     else:
         text = (
             f"👋 <b>Welcome to AlphaCryptoSignals!</b>\n"

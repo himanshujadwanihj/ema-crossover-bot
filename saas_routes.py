@@ -175,14 +175,14 @@ async def api_auth_signup(request: web.Request) -> web.Response:
         if db.get_user_by_telegram(tg_chat_id):
             return json_err("This Telegram Chat ID is already linked to another account.", status=409)
 
-    trial_days = int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "7"))
+    trial_days = max(0, int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "0")))
     user = db.create_user(
         email=email,
         password=password,
         full_name=full_name or email.split("@")[0],
         role="customer",
         telegram_chat_id=tg_chat_id,
-        default_plan="free_trial",
+        default_plan="free_trial" if trial_days > 0 else "unpaid",
         trial_days=trial_days,
         referred_by=referred_by,
         shark_uid=shark_uid,
@@ -236,6 +236,7 @@ async def api_auth_telegram(request: web.Request) -> web.Response:
     db = get_saas_db()
     user = db.get_user_by_telegram(tg_id)
     if not user:
+        trial_days = max(0, int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "0")))
         user = db.create_user(
             email=None,
             password=None,
@@ -243,8 +244,8 @@ async def api_auth_telegram(request: web.Request) -> web.Response:
             role="customer",
             telegram_chat_id=tg_id,
             telegram_username=uname,
-            default_plan="free_trial",
-            trial_days=int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "7")),
+            default_plan="free_trial" if trial_days > 0 else "unpaid",
+            trial_days=trial_days,
         )
     elif not user.get("is_active", 1):
         return json_err("Account suspended by administrator.", status=403)

@@ -1607,6 +1607,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await msg.reply_text(welcome_text, reply_markup=ReplyKeyboardRemove(), parse_mode="HTML")
 
+    if not _is_authorized_legacy_account(chat_id, is_admin):
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        paid_sig = _has_paid_telegram_signal_access(chat_id)
+        status_line = "✅ Active" if paid_sig else "🔒 <code>PAYMENT REQUIRED</code> (Signals locked until paid)"
+        await msg.reply_text(
+            f"📡 <b>Signals Status:</b> {status_line}\n"
+            f"🌐 <b>Manage Plan &amp; Connect Shark API:</b> {base_url}/portal",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        return
+
     from executor import executor
     import aiohttp
     acc = executor.get_account(str(acc_idx)) or executor.primary
@@ -1948,13 +1960,40 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"ℹ️ All active positions are already in sync on {target_acc.name}!", parse_mode="HTML")
 
 
+def _has_paid_telegram_signal_access(chat_id: str) -> bool:
+    """Checks SaaS DB fail-closed for active paid signal entitlement (admin always exempt)."""
+    cid = str(chat_id or "").strip()
+    if cid == ADMIN_CHAT_ID or cid == str(os.getenv("TELEGRAM_CHAT_ID") or "").strip():
+        return True
+    if os.getenv("SAAS_ENFORCE_SIGNAL_SUBSCRIPTIONS", "true").lower() not in ("1", "true", "yes"):
+        return True
+    try:
+        from saas_db import get_saas_db
+        return bool(get_saas_db().has_signal_access_by_telegram(cid))
+    except Exception:
+        return False
+
+
+def _is_authorized_legacy_account(chat_id: str, is_admin: bool) -> bool:
+    return bool(is_admin or str(chat_id).strip() == ANUJ_CHAT_ID)
+
+
 async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reports all closed trades (purane + naye sab) for specified or primary account."""
+    """Reports all closed trades (purane + naye sab) for specified or authorized account."""
     msg = update.message
     if not msg:
         return
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
+
+    if not _is_authorized_legacy_account(chat_id, is_admin):
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        await msg.reply_text(
+            f"🔒 <b>Personal Trade Ledger:</b> Open {base_url}/portal to view your own connected Shark Exchange trade ledger (active subscription required).",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        return
 
     if is_admin and context.args:
         arg = context.args[0].lower()
@@ -1978,6 +2017,15 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
+
+    if not _is_authorized_legacy_account(chat_id, is_admin):
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        await msg.reply_text(
+            f"🔒 <b>Personal Live Trades:</b> Open {base_url}/portal to view your own connected Shark Exchange positions (active subscription required).",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        return
 
     try:
         from executor import executor
@@ -2025,6 +2073,9 @@ async def on_user_quick_button_text(update: Update, context: ContextTypes.DEFAUL
             pass
 
     if "front" in t_lower or "home" in t_lower or "dashboard" in t_lower or (t_lower == "🔄 refresh"):
+        if not _is_authorized_legacy_account(chat_id, is_admin):
+            await cmd_start(update, context)
+            return
         from executor import executor
         import aiohttp
         acc = executor.get_account(str(acc_idx)) or executor.primary
@@ -2062,8 +2113,16 @@ async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
-    url = "https://worker-production-e82be7c6.up.railway.app/anuj" if not is_admin else ("https://worker-production-e82be7c6.up.railway.app/anuj" if acc_idx == 2 else "https://worker-production-e82be7c6.up.railway.app/")
-    title = "ANUJ SHARMA — Personal Live Dashboard" if (not is_admin or acc_idx == 2) else "HIMANSHU — AlphaSniper Master Dashboard"
+    if is_admin:
+        url = "https://worker-production-e82be7c6.up.railway.app/anuj" if acc_idx == 2 else "https://worker-production-e82be7c6.up.railway.app/"
+        title = "ANUJ SHARMA — Personal Live Dashboard" if acc_idx == 2 else "HIMANSHU — AlphaSniper Master Dashboard"
+    elif chat_id == ANUJ_CHAT_ID:
+        url = "https://worker-production-e82be7c6.up.railway.app/anuj"
+        title = "ANUJ SHARMA — Personal Live Dashboard"
+    else:
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        url = f"{base_url}/portal"
+        title = "AlphaSniper SaaS Customer Portal"
     await msg.reply_text(
         f"🌐 <b>{title}</b>\n\n"
         f"🔗 <a href='{url}'>{url}</a>\n\n"
@@ -2073,9 +2132,20 @@ async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_radar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reports all active Pre-Squeeze Radars currently on Watchlist."""
+    """Reports all active Pre-Squeeze Radars currently on Watchlist (paid signal access only)."""
     msg = update.message
     if not msg:
+        return
+    chat_id = str(update.effective_chat.id)
+    if not _has_paid_telegram_signal_access(chat_id):
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+        await msg.reply_text(
+            f"🔒 <b>Subscription Required:</b> Pre-Squeeze Radar signals stay locked until payment is completed.\n"
+            f"📋 Your Chat ID: <code>{chat_id}</code>\n"
+            f"👉 Subscribe at {base_url}/#public-pricing and link your Chat ID.",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
         return
     from state import get_all_active_radars
     radars = get_all_active_radars()

@@ -52,6 +52,15 @@ def _parse_iso(ts_str: Optional[str]) -> Optional[datetime]:
 
 
 PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
+    "unpaid": {
+        "name": "No Active Plan (Payment Required)",
+        "signals": False,
+        "autotrade": False,
+        "max_accounts": 0,
+        "duration_days": 0,
+        "price_inr": 0,
+        "price_usd": 0,
+    },
     "free_trial": {
         "name": "7-Day Signals Trial",
         "signals": True,
@@ -324,8 +333,8 @@ class SaaSStore:
         role: str = "customer",
         telegram_chat_id: Optional[str] = None,
         telegram_username: str = "",
-        default_plan: str = "free_trial",
-        trial_days: int = 7,
+        default_plan: str = "unpaid",
+        trial_days: int = 0,
         referred_by: str = "",
         shark_uid: str = "",
     ) -> Dict[str, Any]:
@@ -334,6 +343,10 @@ class SaaSStore:
         tg_cid = str(telegram_chat_id).strip() if telegram_chat_id else None
         pw_hash = hash_password(password) if password else ""
         aff_status = "verified" if role == "admin" else "pending"
+        effective_plan = default_plan
+        effective_days = max(0, int(trial_days))
+        if effective_plan == "free_trial" and effective_days <= 0:
+            effective_plan = "unpaid"
 
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -356,14 +369,19 @@ class SaaSStore:
                 ),
             )
             uid = cur.lastrowid
-            valid_until = (datetime.now(timezone.utc) + timedelta(days=max(0, int(trial_days)))).isoformat()
-            sub_status = "active" if default_plan != "free_trial" else "trialing"
+            valid_until = (datetime.now(timezone.utc) + timedelta(days=effective_days)).isoformat()
+            if effective_plan == "unpaid":
+                sub_status = "unpaid"
+            elif effective_plan == "free_trial":
+                sub_status = "trialing"
+            else:
+                sub_status = "active"
             conn.execute(
                 """
                 INSERT INTO subscriptions (user_id, plan_code, status, provider, starts_at, valid_until, updated_at)
                 VALUES (?, ?, ?, 'manual', ?, ?, ?)
                 """,
-                (uid, default_plan, sub_status, now, valid_until, now),
+                (uid, effective_plan, sub_status, now, valid_until, now),
             )
         return self.get_user_by_id(uid)
 
@@ -410,7 +428,7 @@ class SaaSStore:
             if acc_cnt > 0 or pay_cnt > 0 or chk_cnt > 0:
                 return False
             sub = conn.execute("SELECT plan_code FROM subscriptions WHERE user_id = ?", (uid,)).fetchone()
-            if sub and sub["plan_code"] != "free_trial":
+            if sub and sub["plan_code"] not in ("free_trial", "unpaid"):
                 return False
             conn.execute("DELETE FROM users WHERE id = ?", (uid,))
             logger.info(f"Released unlinked Telegram placeholder user #{uid} for chat_id={cid}")

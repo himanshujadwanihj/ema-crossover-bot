@@ -666,9 +666,11 @@
       if (!ent.has_autotrade) {
         subBanner.classList.remove('hidden');
         if (ent.status === 'expired') {
-          subText.textContent = '🔴 Subscription Expired — Auto-Trading is automatically stopped on your account. Renew to resume.';
+          subText.textContent = '🔴 Subscription Expired — Auto-Trading & Signals are stopped. Renew below to resume.';
+        } else if (ent.status === 'unpaid' || !ent.has_signals) {
+          subText.textContent = '🔒 Payment Required — Signals & Auto-Trading stay OFF until you purchase a plan below.';
         } else {
-          subText.textContent = 'ℹ️ Current plan is Signals-Only / Trial — Upgrade to Auto-Trade Pro to activate automated Shark Exchange execution.';
+          subText.textContent = 'ℹ️ Current plan is Signals-Only — Upgrade to Auto-Trade Monthly or Quarterly to activate Shark Exchange execution.';
         }
       } else {
         subBanner.classList.add('hidden');
@@ -855,8 +857,11 @@
         fb.classList.remove('hidden');
         if (res.ok) {
           fb.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+          const hasPaidSig = Boolean(window.currentEntitlements && window.currentEntitlements.has_signals);
           fb.textContent = tgRaw
-            ? '✅ Telegram Chat ID linked! Trade & signal alerts will now arrive in your Telegram DM (send /plan to @Alpha_Crypto_SignalBot anytime to verify).'
+            ? (hasPaidSig
+              ? '✅ Telegram Chat ID linked! Trade & signal alerts will now arrive in your Telegram DM (send /plan to @Alpha_Crypto_SignalBot anytime to verify).'
+              : '✅ Telegram Chat ID saved! Note: No signals will be sent on Telegram until your subscription payment completes.')
             : 'Telegram Chat ID unlinked.';
         } else {
           fb.className = 'p-2 rounded-lg text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30';
