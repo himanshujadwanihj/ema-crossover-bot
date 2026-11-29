@@ -3191,21 +3191,26 @@ class MultiAccountExecutor:
                         o for o in acc_orders[acc_b.name].get(sym, [])
                         if o.get("placeType") != "POSITION" and not o.get("reduceOnly")
                     ]
-                    # Keep existing resting LIMIT order untouched; only re-place a LIMIT order
-                    # if Account B has neither an open position nor a resting entry order (within 15 min).
-                    if b_entry_orders or (age_sec is None or age_sec > 900):
+                    # Wait 60s for Account B's normal limit to fill naturally; after 60s (up to 15 min),
+                    # cancel unfilled resting limit and place a Hybrid Limit at Mark +/- 0.05%.
+                    if age_sec is None or age_sec < 60 or age_sec > 900:
                         continue
 
                     self._parity_synced_pos_ids.add(sync_key)
-                    limit_entry_a = float(pos_a.get("entryPrice") or entry_a)
+                    for o_ent in b_entry_orders:
+                        cid = o_ent.get("clientOrderId")
+                        if cid:
+                            await acc_b.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+
+                    hybrid_limit_px = round_price(sym, entry_a * (1.0005 if direction == "BUY" else 0.9995))
                     logger.info(
-                        f"🔄 MULTI-ACCOUNT PARITY SYNC (LIMIT): {sym} [{direction}] open on [{acc_a.name}] "
-                        f"but missing on [{acc_b.name}] — placing LIMIT order @ {limit_entry_a}!"
+                        f"🔄 HYBRID LIMIT PARITY SYNC: {sym} [{direction}] open on [{acc_a.name}] (>60s) "
+                        f"but missing on [{acc_b.name}] — placing LIMIT @ {hybrid_limit_px} (Mark {entry_a} ±0.05%)"
                     )
                     res_sync = await acc_b.execute_signal_trade(
-                        session, sym, direction, limit_entry_a, sl_a, tp_a, tp2=tp_a, force_market=False
+                        session, sym, direction, hybrid_limit_px, sl_a, tp_a, tp2=tp_a, force_market=False
                     )
-                    logger.info(f"🔄 PARITY SYNC LIMIT RESULT [{acc_b.name}] {sym}: {res_sync}")
+                    logger.info(f"🔄 HYBRID LIMIT SYNC RESULT [{acc_b.name}] {sym}: {res_sync}")
 
     async def get_wallet_balance_summary(self, session: aiohttp.ClientSession) -> str:
         summaries = []
