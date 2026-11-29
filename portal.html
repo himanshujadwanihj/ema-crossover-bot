@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AlphaSniper SaaS — Shark Exchange Automated Copy-Trading Portal</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background: #070b14; color: #e2e8f0; font-family: Inter, system-ui, sans-serif; }
+    .glass { background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(12px); border: 1px solid rgba(51, 65, 85, 0.65); }
+    .tab-btn.active { background: #0ea5e9; color: #fff; }
+  </style>
+</head>
+<body class="min-h-screen pb-16">
+  <!-- HEADER -->
+  <header class="border-b border-slate-800 bg-slate-950/80 sticky top-0 z-40 backdrop-blur-md">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <span class="text-2xl">🦈</span>
+        <div>
+          <h1 class="font-extrabold text-lg text-white tracking-tight">AlphaSniper SaaS Portal</h1>
+          <p class="text-[11px] text-slate-400">Non-Custodial Automated Trading &amp; Signals for Shark Exchange</p>
+        </div>
+      </div>
+      <div id="nav-auth-actions" class="flex items-center gap-3 text-xs">
+        <span id="nav-user-badge" class="hidden px-3 py-1 rounded-full bg-slate-800 text-sky-300 font-semibold"></span>
+        <button id="btn-logout" onclick="logout()" class="hidden px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/30 font-semibold">Logout</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 pt-6 space-y-6">
+    <!-- AUTH VIEW -->
+    <section id="auth-section" class="max-w-md mx-auto glass rounded-2xl p-6 space-y-5">
+      <div class="flex gap-2 bg-slate-900 p-1 rounded-xl">
+        <button id="auth-tab-login" onclick="switchAuthMode('login')" class="flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white">Login</button>
+        <button id="auth-tab-signup" onclick="switchAuthMode('signup')" class="flex-1 py-2 rounded-lg text-xs font-bold text-slate-400">Create Account</button>
+      </div>
+
+      <form id="auth-form" onsubmit="submitAuth(event)" class="space-y-4">
+        <div id="signup-fields" class="hidden space-y-4">
+          <div>
+            <label class="block text-xs text-slate-400 mb-1">Full Name</label>
+            <input id="inp-name" type="text" placeholder="Your Name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant trade alerts)</label>
+            <input id="inp-tg" type="text" placeholder="e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Email Address</label>
+          <input id="inp-email" type="email" required placeholder="you@example.com" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Password</label>
+          <input id="inp-password" type="password" required minlength="6" placeholder="Min 6 characters" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+        </div>
+        <div id="auth-error" class="hidden text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5"></div>
+        <button type="submit" id="auth-submit-btn" class="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-bold text-sm">Login to Portal</button>
+      </form>
+
+      <div id="auth-affiliate-box" class="hidden rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs space-y-2">
+        <div class="font-bold text-emerald-300">🦈 New to Shark Exchange? Open Your Account Here</div>
+        <p class="text-[11px] text-slate-300">Use our official partner link before connecting API keys for automated 10x trading.</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <a id="auth-affiliate-link" href="#" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs">Open Shark Partner Link ↗</a>
+          <span id="auth-affiliate-code-wrap" class="hidden text-[11px] text-slate-300">Code: <code id="auth-affiliate-code" class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 font-bold"></code></span>
+        </div>
+      </div>
+
+      <div class="pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
+        <p>🔒 <b>Non-Custodial Security:</b> Funds always stay inside your own Shark Exchange account. Disable Withdrawal permission when creating API keys.</p>
+      </div>
+    </section>
+
+    <!-- DASHBOARD APP VIEW -->
+    <section id="app-section" class="hidden space-y-6">
+      <div id="global-kill-banner" class="hidden rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300 font-semibold">
+        ⏸️ Global Admin Maintenance / Kill Switch is currently active. Open positions remain protected; new entries are temporarily paused.
+      </div>
+      <div id="sub-stopped-banner" class="hidden rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
+        <span id="sub-stopped-text" class="font-semibold">🔴 Auto-Trading Stopped: Your subscription is not active for automated trading.</span>
+        <button onclick="showTab('billing')" class="px-3 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold">Renew / Upgrade Plan</button>
+      </div>
+      <div id="payment-verifying-banner" class="hidden rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-xs text-sky-200 flex flex-wrap items-center justify-between gap-2">
+        <span id="payment-verifying-text" class="font-semibold">⏳ Verifying your payment in the background... Your plan &amp; setup will unlock automatically in seconds.</span>
+        <button onclick="pollPaymentStatus(true)" class="px-3 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-white font-bold">🔄 Check Status Now</button>
+      </div>
+      <div id="onboarding-wizard-banner" class="hidden glass rounded-2xl p-4 space-y-2 border-emerald-500/40">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div id="wizard-headline" class="font-bold text-white text-xs">🚀 Automatic Setup Progress</div>
+          <span id="wizard-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300">IN PROGRESS</span>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+          <div id="wiz-step-1" class="rounded-lg p-2 bg-slate-900 border border-slate-800 text-slate-300">1. Choose &amp; Pay Plan</div>
+          <div id="wiz-step-2" class="rounded-lg p-2 bg-slate-900 border border-slate-800 text-slate-300">2. Connect 1 Shark Key &amp; IP</div>
+          <div id="wiz-step-3" class="rounded-lg p-2 bg-slate-900 border border-slate-800 text-slate-300">3. Auto-Trading / Signals Live</div>
+        </div>
+      </div>
+
+      <!-- NAVIGATION TABS -->
+      <div class="flex flex-wrap gap-2">
+        <button onclick="showTab('portfolio')" data-tab="portfolio" class="tab-btn active px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-800">📊 My Live Portfolio</button>
+        <button onclick="showTab('setup')" data-tab="setup" class="tab-btn px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-800">🔑 Connect Shark Exchange</button>
+        <button onclick="showTab('billing')" data-tab="billing" class="tab-btn px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-800">💳 Plan &amp; Billing</button>
+        <button onclick="showTab('logs')" data-tab="logs" class="tab-btn px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-800">📜 Execution Logs</button>
+        <button id="admin-tab-btn" onclick="showTab('admin')" data-tab="admin" class="hidden tab-btn px-4 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-amber-500/40 text-amber-300">👑 Admin Control</button>
+      </div>
+
+      <!-- TAB 1: PORTFOLIO -->
+      <div id="tab-portfolio" class="tab-panel space-y-5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="glass rounded-2xl p-4">
+            <div class="text-xs text-slate-400">Active Subscription</div>
+            <div id="kpi-plan" class="text-lg font-extrabold text-white mt-1">--</div>
+            <div id="kpi-plan-status" class="text-[11px] text-emerald-400 mt-1">--</div>
+          </div>
+          <div class="glass rounded-2xl p-4">
+            <div class="text-xs text-slate-400">Shark Net Equity</div>
+            <div id="kpi-equity" class="text-lg font-extrabold text-sky-300 mt-1">₹0.00</div>
+            <div id="kpi-margin" class="text-[11px] text-slate-400 mt-1">Free Margin: ₹0.00</div>
+          </div>
+          <div class="glass rounded-2xl p-4">
+            <div class="text-xs text-slate-400">Floating Unrealized PnL</div>
+            <div id="kpi-upnl" class="text-lg font-extrabold text-white mt-1">₹0.00</div>
+            <div id="kpi-open-count" class="text-[11px] text-slate-400 mt-1">0 active positions</div>
+          </div>
+          <div class="glass rounded-2xl p-4">
+            <div class="text-xs text-slate-400">Win Rate &amp; Profit</div>
+            <div id="kpi-winrate" class="text-lg font-extrabold text-emerald-400 mt-1">0%</div>
+            <div id="kpi-realized" class="text-[11px] text-slate-400 mt-1">Net PnL: ₹0.00</div>
+          </div>
+        </div>
+
+        <div id="portfolio-notice" class="hidden glass rounded-xl p-4 text-xs text-amber-300"></div>
+
+        <div class="glass rounded-2xl p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-bold text-white text-sm">🟢 Active Open Positions</h2>
+            <button onclick="loadLiveStats()" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-sky-300">🔄 Refresh</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Mark</th><th>uPnL (INR)</th><th>SL / TP</th></tr>
+              </thead>
+              <tbody id="tbl-active-positions" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass rounded-2xl p-5">
+          <h2 class="font-bold text-white text-sm mb-3">📜 Recent Closed Trades</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Closed At</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Status</th><th>PnL (INR)</th></tr>
+              </thead>
+              <tbody id="tbl-closed-trades" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: CONNECT SHARK EXCHANGE -->
+      <div id="tab-setup" class="tab-panel hidden grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="glass rounded-2xl p-5 space-y-4">
+          <h2 class="font-bold text-white text-sm">🔑 Connect Exchange API Keys (AES-Encrypted Vault)</h2>
+          <div id="setup-affiliate-box" class="hidden rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs space-y-2">
+            <div class="font-bold text-emerald-300">🦈 Step 0: Open Shark Exchange Using Official Partner Link</div>
+            <p class="text-[11px] text-slate-300">Register on Shark Exchange through our official affiliate link and enter your Shark UID below.</p>
+            <div class="flex flex-wrap items-center gap-2">
+              <a id="setup-affiliate-link" href="#" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs">Open Shark Partner Link ↗</a>
+              <span id="setup-affiliate-code-wrap" class="hidden text-[11px] text-slate-300">Ref Code: <code id="setup-affiliate-code" class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 font-bold"></code></span>
+            </div>
+          </div>
+          <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-3 text-xs text-sky-200 space-y-1">
+            <p><b>Step 1:</b> On Shark Exchange → Profile → API Management → Create Key.</p>
+            <p><b>Step 2:</b> Enable <b>Read</b> + <b>Trade</b> ONLY. Keep <b>Withdrawals OFF</b>.</p>
+            <p><b>Step 3:</b> Whitelist Server IP: <code id="static-ip-display" class="px-1.5 py-0.5 rounded bg-slate-950 text-emerald-300 font-bold">Configure STATIC_EGRESS_IP</code></p>
+          </div>
+          <form onsubmit="saveExchangeAccount(event)" class="space-y-3 text-xs">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-slate-400 mb-1">Exchange</label>
+                <select id="ex-name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white">
+                  <option value="shark">Shark Exchange (Live)</option>
+                  <option value="delta" disabled>Delta Exchange (Coming Soon)</option>
+                  <option value="coindcx" disabled>CoinDCX Futures (Coming Soon)</option>
+                  <option value="binance" disabled>Binance Futures (Coming Soon)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-slate-400 mb-1">Account Label</label>
+                <input id="ex-label" type="text" value="Shark Main" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              </div>
+            </div>
+            <div id="ex-shark-uid-wrap" class="hidden">
+              <label class="block text-slate-400 mb-1">Shark Exchange UID <span id="ex-uid-req-badge" class="text-[10px] text-slate-500">(Partner Tracking)</span></label>
+              <input id="ex-shark-uid" type="text" placeholder="e.g. SHARK123456" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">API Key</label>
+              <input id="ex-key" type="text" required placeholder="Paste Shark API Key" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">API Secret</label>
+              <input id="ex-secret" type="password" required placeholder="Paste Shark API Secret" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+            </div>
+            <div class="rounded-xl bg-slate-900/90 border border-slate-700/80 p-3 space-y-1.5">
+              <div class="text-[11px] font-bold text-slate-300 uppercase tracking-wide">🔒 System-Defined Strategy Risk Rules (Fixed for All Users)</div>
+              <div class="grid grid-cols-2 gap-2 text-[11px] text-slate-300 pt-1">
+                <div>⚡ <b>Leverage:</b> <span class="text-sky-300 font-bold">10x Fixed</span></div>
+                <div>💰 <b>Margin / Trade:</b> <span class="text-emerald-300 font-bold">2.0% Free Wallet</span></div>
+                <div>🛡️ <b>SL / TP Protection:</b> <span class="text-slate-200 font-semibold">Auto Liquidation Shield</span></div>
+                <div>📊 <b>Risk Cap:</b> <span class="text-slate-200 font-semibold">Max 5 / Side + Breaker</span></div>
+              </div>
+            </div>
+            <label class="flex items-start gap-2 text-[11px] text-slate-300 cursor-pointer">
+              <input id="ex-risk-consent" type="checkbox" required class="mt-0.5 rounded bg-slate-900 border-slate-700" />
+              <span>I understand crypto futures trading involves market risk, my funds stay non-custodially inside my Shark Exchange account, and I authorize automated 10x / 2% execution on active subscription.</span>
+            </label>
+            <div id="ex-feedback" class="hidden p-2.5 rounded-lg text-xs"></div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">Save Encrypted API Keys</button>
+          </form>
+        </div>
+
+        <div class="glass rounded-2xl p-5 space-y-4">
+          <h2 class="font-bold text-white text-sm">🤖 Connected Accounts &amp; Controls</h2>
+          <div id="connected-accounts-list" class="space-y-3 text-xs"></div>
+
+          <div class="pt-4 border-t border-slate-800 space-y-2">
+            <h3 class="font-bold text-white text-xs">📱 Link Telegram Chat ID for Instant Alerts</h3>
+            <div class="flex gap-2">
+              <input id="prof-tg-id" type="text" placeholder="Your Telegram Chat ID" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button onclick="saveTelegramId()" class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold">Link</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: BILLING & PLANS -->
+      <div id="tab-billing" class="tab-panel hidden space-y-5">
+        <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"></div>
+        <div id="billing-msg" class="hidden glass rounded-xl p-4 text-xs text-sky-300"></div>
+      </div>
+
+      <!-- TAB 4: EXECUTION LOGS -->
+      <div id="tab-logs" class="tab-panel hidden glass rounded-2xl p-5">
+        <h2 class="font-bold text-white text-sm mb-3">📜 My Execution, Skip &amp; Billing Audit Logs</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="text-slate-400 border-b border-slate-800">
+              <tr><th class="py-2">Time (UTC)</th><th>Action</th><th>Pair</th><th>Status</th><th>Details</th></tr>
+            </thead>
+            <tbody id="tbl-audit-logs" class="divide-y divide-slate-800/70"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 5: ADMIN CONTROL -->
+      <div id="tab-admin" class="tab-panel hidden space-y-5">
+        <div class="glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 class="font-bold text-white text-sm">👑 Platform Overview &amp; Emergency Kill Switch</h2>
+            <p id="admin-stats-line" class="text-xs text-slate-400 mt-1">Loading...</p>
+          </div>
+          <div class="flex gap-2">
+            <button onclick="toggleKillSwitch(true)" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">🛑 Pause All Trading</button>
+            <button onclick="toggleKillSwitch(false)" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">▶️ Resume All Trading</button>
+          </div>
+        </div>
+
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">🤝 Shark Exchange Affiliate / Partner Income Link</h3>
+              <p class="text-[11px] text-slate-400">Your official Shark Exchange affiliate link &amp; referral code displayed to all customers during onboarding.</p>
+            </div>
+            <button onclick="copyPartnerInvite()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold">📋 Copy Partner Portal Invite</button>
+          </div>
+          <form onsubmit="saveAdminAffiliate(event)" class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="md:col-span-2">
+              <label class="block text-slate-400 mb-1">Your Shark Exchange Affiliate Signup URL</label>
+              <input id="adm-aff-url" type="url" placeholder="https://sharkexchange.in/register?ref=YOURCODE" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Referral Code (Optional)</label>
+              <input id="adm-aff-code" type="text" placeholder="e.g. ALPHASNIPER" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+            </div>
+            <div class="md:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input id="adm-req-uid" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
+                <span>Require customer to enter Shark Exchange UID when saving API keys</span>
+              </label>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">Save Affiliate Link</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="glass rounded-2xl p-5">
+          <h3 class="font-bold text-white text-sm mb-3">👥 Registered Customers, Subscriptions &amp; Partner UIDs</h3>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">ID</th><th>User</th><th>Telegram</th><th>Shark UID / Partner</th><th>Plan / Expiry</th><th>Bots</th><th>Grant / Verify</th></tr>
+              </thead>
+              <tbody id="tbl-admin-users" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let authMode = 'login';
+    let token = localStorage.getItem('alphasniper_token') || '';
+    let currentUser = null;
+    let plansCatalog = {};
+    let billingCaps = {};
+    let affiliateCfg = {};
+    const urlRefParam = (new URLSearchParams(window.location.search).get('ref') || '').trim();
+
+    function escHtml(v) {
+      return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function safeHttpUrl(u) {
+      const s = String(u || '').trim();
+      return /^https?:\/\//i.test(s) ? s : '';
+    }
+
+    function renderAffiliateBoxes(aff) {
+      affiliateCfg = aff || {};
+      const url = safeHttpUrl(affiliateCfg.shark_affiliate_url);
+      const code = (affiliateCfg.shark_affiliate_code || '').trim();
+      const showBox = Boolean(url || code);
+      for (const prefix of ['auth', 'setup']) {
+        const box = document.getElementById(prefix + '-affiliate-box');
+        const lnk = document.getElementById(prefix + '-affiliate-link');
+        const cWrap = document.getElementById(prefix + '-affiliate-code-wrap');
+        const cEl = document.getElementById(prefix + '-affiliate-code');
+        if (!box) continue;
+        box.classList.toggle('hidden', !showBox);
+        if (lnk) {
+          lnk.classList.toggle('hidden', !url);
+          if (url) lnk.href = url;
+        }
+        if (cWrap && cEl) {
+          cWrap.classList.toggle('hidden', !code);
+          if (code) cEl.textContent = code;
+        }
+      }
+      const uidWrap = document.getElementById('ex-shark-uid-wrap');
+      const reqBadge = document.getElementById('ex-uid-req-badge');
+      const uidInput = document.getElementById('ex-shark-uid');
+      const showUidField = showBox || Boolean(affiliateCfg.require_shark_uid);
+      if (uidWrap) uidWrap.classList.toggle('hidden', !showUidField);
+      if (reqBadge && uidInput) {
+        if (affiliateCfg.require_shark_uid) {
+          reqBadge.textContent = '(Required by Partner Policy)';
+          reqBadge.className = 'text-[10px] text-amber-300 font-semibold';
+          uidInput.required = true;
+        } else {
+          reqBadge.textContent = '(Recommended for Partner Support)';
+          reqBadge.className = 'text-[10px] text-slate-400';
+          uidInput.required = false;
+        }
+      }
+    }
+
+    function apiFetch(url, opts = {}) {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      return fetch(url, Object.assign({}, opts, { headers }));
+    }
+
+    function switchAuthMode(mode) {
+      authMode = mode;
+      document.getElementById('signup-fields').classList.toggle('hidden', mode !== 'signup');
+      document.getElementById('auth-submit-btn').textContent = mode === 'signup' ? 'Create Free Trial Account' : 'Login to Portal';
+      document.getElementById('auth-tab-login').className = mode === 'login' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
+      document.getElementById('auth-tab-signup').className = mode === 'signup' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
+    }
+
+    async function submitAuth(e) {
+      e.preventDefault();
+      const errEl = document.getElementById('auth-error');
+      errEl.classList.add('hidden');
+      const payload = {
+        email: document.getElementById('inp-email').value,
+        password: document.getElementById('inp-password').value,
+      };
+      if (authMode === 'signup') {
+        payload.full_name = document.getElementById('inp-name').value;
+        payload.telegram_chat_id = document.getElementById('inp-tg').value;
+        if (urlRefParam) payload.referred_by = urlRefParam;
+      }
+      const res = await apiFetch(authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errEl.textContent = data.error || 'Authentication failed';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      token = data.token;
+      localStorage.setItem('alphasniper_token', token);
+      await bootPortal();
+    }
+
+    async function logout() {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+      token = '';
+      localStorage.removeItem('alphasniper_token');
+      location.reload();
+    }
+
+    function showTab(name) {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+      document.getElementById('tab-' + name).classList.remove('hidden');
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      if (name === 'admin') loadAdminOverview();
+      if (name === 'portfolio') loadLiveStats();
+    }
+
+    async function bootPortal() {
+      const plansRes = await fetch('/api/plans');
+      const plansData = await plansRes.json();
+      plansCatalog = plansData.plans || {};
+      billingCaps = plansData.billing_capabilities || {};
+      renderAffiliateBoxes(plansData.affiliate || {});
+      if (plansData.static_egress_ip) {
+        document.getElementById('static-ip-display').textContent = plansData.static_egress_ip;
+      }
+
+      if (!token) {
+        document.getElementById('auth-section').classList.remove('hidden');
+        document.getElementById('app-section').classList.add('hidden');
+        return;
+      }
+
+      const ovRes = await apiFetch('/api/my/overview');
+      if (!ovRes.ok) {
+        token = '';
+        localStorage.removeItem('alphasniper_token');
+        document.getElementById('auth-section').classList.remove('hidden');
+        return;
+      }
+      const ov = await ovRes.json();
+      currentUser = ov.user;
+      renderAffiliateBoxes(ov.affiliate || plansData.affiliate || {});
+      document.getElementById('auth-section').classList.add('hidden');
+      document.getElementById('app-section').classList.remove('hidden');
+      document.getElementById('btn-logout').classList.remove('hidden');
+      const badge = document.getElementById('nav-user-badge');
+      badge.textContent = `${currentUser.full_name || currentUser.email} (${currentUser.role})`;
+      badge.classList.remove('hidden');
+      document.getElementById('admin-tab-btn').classList.toggle('hidden', currentUser.role !== 'admin');
+      document.getElementById('global-kill-banner').classList.toggle('hidden', !ov.global_trading_paused);
+      document.getElementById('prof-tg-id').value = currentUser.telegram_chat_id || '';
+      const uidEl = document.getElementById('ex-shark-uid');
+      if (uidEl && currentUser.shark_uid) uidEl.value = currentUser.shark_uid;
+
+      const ent = ov.entitlements || {};
+      window.currentEntitlements = ent;
+      document.getElementById('kpi-plan').textContent = ent.plan_name || ent.plan_code || 'None';
+      document.getElementById('kpi-plan-status').textContent = `Status: ${String(ent.status || '').toUpperCase()} (${ent.days_left || 0}d left)`;
+
+      const subBanner = document.getElementById('sub-stopped-banner');
+      const subText = document.getElementById('sub-stopped-text');
+      if (!ent.has_autotrade) {
+        subBanner.classList.remove('hidden');
+        if (ent.status === 'expired') {
+          subText.textContent = '🔴 Subscription Expired — Auto-Trading is automatically stopped on your account. Renew to resume.';
+        } else {
+          subText.textContent = 'ℹ️ Current plan is Signals-Only / Trial — Upgrade to Auto-Trade Pro to activate automated Shark Exchange execution.';
+        }
+      } else {
+        subBanner.classList.add('hidden');
+      }
+
+      renderConnectedAccounts(ov.accounts || []);
+      renderAuditLogs(ov.audit_logs || []);
+      renderPlans(ent);
+      renderOnboardingWizard(ov);
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const urlPayRef = (urlParams.get('session_id') || urlParams.get('razorpay_payment_link_id') || '').trim();
+      const hasPendingCheckout = Boolean((ov.latest_checkout && ov.latest_checkout.status === 'pending') || urlParams.get('payment') === 'success');
+      if (urlPayRef) pendingCheckoutRef = urlPayRef;
+      else if (ov.latest_checkout && ov.latest_checkout.status === 'pending') pendingCheckoutRef = ov.latest_checkout.reference_id || '';
+
+      if (hasPendingCheckout && currentUser.role !== 'admin') {
+        document.getElementById('payment-verifying-banner').classList.remove('hidden');
+        startBackgroundPaymentWatcher(pendingCheckoutRef);
+      } else {
+        document.getElementById('payment-verifying-banner').classList.add('hidden');
+      }
+
+      if (!window.__initialTabChosen && currentUser.role !== 'admin') {
+        window.__initialTabChosen = true;
+        if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
+          showTab('setup');
+        } else if (ov.next_step === 'select_plan') {
+          showTab('billing');
+        }
+      }
+      await loadLiveStats();
+    }
+
+    let pendingCheckoutRef = '';
+    let paymentPollTimer = null;
+
+    function renderOnboardingWizard(ov) {
+      const box = document.getElementById('onboarding-wizard-banner');
+      if (!box || !currentUser || currentUser.role === 'admin') {
+        if (box) box.classList.add('hidden');
+        return;
+      }
+      const ent = ov.entitlements || {};
+      const step = ov.next_step || 'select_plan';
+      const isPaid = Boolean((ent.has_autotrade || ent.has_signals) && ent.status === 'active');
+      const isReady = step === 'ready_trading' || step === 'ready_signals';
+      box.classList.toggle('hidden', isReady);
+      if (isReady) return;
+
+      const s1 = document.getElementById('wiz-step-1');
+      const s2 = document.getElementById('wiz-step-2');
+      const s3 = document.getElementById('wiz-step-3');
+      const headline = document.getElementById('wizard-headline');
+      const badge = document.getElementById('wizard-badge');
+
+      const doneCls = 'rounded-lg p-2 bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold';
+      const activeCls = 'rounded-lg p-2 bg-sky-500/15 border border-sky-500/50 text-sky-200 font-bold';
+      const todoCls = 'rounded-lg p-2 bg-slate-900 border border-slate-800 text-slate-400';
+
+      s1.className = isPaid ? doneCls : activeCls;
+      s1.textContent = isPaid ? '✅ 1. Plan Paid & Active' : '1. Choose & Pay Plan';
+
+      if (ent.has_autotrade && ent.status === 'active') {
+        s2.className = activeCls;
+        s2.textContent = step === 'test_connection' ? '⏳ 2. Click Test Connection on Shark Key' : '👉 2. Paste 1 Shark API Key Below';
+        s3.className = todoCls;
+        s3.textContent = '3. Auto-Trading 10x / 2% Live';
+        headline.textContent = '✅ Payment Active! Complete Step 2 below to start Automated Trading immediately';
+        badge.textContent = 'STEP 2 OF 3';
+      } else if (ent.has_signals && ent.status === 'active') {
+        s2.className = activeCls;
+        s2.textContent = '👉 2. Link Telegram Chat ID (@Alpha_Crypto_SignalBot)';
+        s3.className = todoCls;
+        s3.textContent = '3. Pro Signals Active';
+        headline.textContent = '✅ Signals Plan Active! Link your Telegram Chat ID below to receive alerts';
+        badge.textContent = 'STEP 2 OF 3';
+      } else {
+        s2.className = todoCls;
+        s2.textContent = '2. Connect Shark Key / Telegram';
+        s3.className = todoCls;
+        s3.textContent = '3. Live Trading & Signals';
+        headline.textContent = '🚀 Complete Plan Payment to Unlock Automated Setup';
+        badge.textContent = 'STEP 1 OF 3';
+      }
+    }
+
+    function renderConnectedAccounts(accounts) {
+      const box = document.getElementById('connected-accounts-list');
+      if (!accounts.length) {
+        box.innerHTML = '<p class="text-slate-400">No exchange accounts connected yet.</p>';
+        return;
+      }
+      box.innerHTML = accounts.map(a => `
+        <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-bold text-white">${a.label} <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 uppercase">${a.exchange}</span></div>
+              <div class="text-[11px] text-slate-400 font-mono">Key: ${a.api_key_masked} | Fixed Policy: 2.0% Wallet Margin • 10x Leverage</div>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold ${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'bg-rose-500/20 text-rose-300' : (a.bot_enabled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-700 text-slate-300')}">${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'STOPPED (PLAN INACTIVE)' : (a.bot_enabled ? 'ACTIVE' : 'PAUSED')}</span>
+          </div>
+          ${a.last_test_message ? `<div class="text-[11px] ${a.last_test_status === 'ok' ? 'text-emerald-400' : 'text-amber-300'}">${a.last_test_message}</div>` : ''}
+          <div class="flex flex-wrap gap-2">
+            <button onclick="testAccount(${a.id})" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold">🔌 Test Connection</button>
+            <button onclick="toggleAccountBot(${a.id}, ${!a.bot_enabled})" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold">${a.bot_enabled ? '⏸ Pause Bot' : '▶ Resume Bot'}</button>
+            <button onclick="deleteAccount(${a.id})" class="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-semibold">🗑 Disconnect</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function saveExchangeAccount(e) {
+      e.preventDefault();
+      const fb = document.getElementById('ex-feedback');
+      fb.classList.add('hidden');
+      const res = await apiFetch('/api/my/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          exchange: document.getElementById('ex-name').value,
+          label: document.getElementById('ex-label').value,
+          shark_uid: document.getElementById('ex-shark-uid').value,
+          api_key: document.getElementById('ex-key').value,
+          api_secret: document.getElementById('ex-secret').value,
+        }),
+      });
+      const data = await res.json();
+      fb.classList.remove('hidden');
+      if (!res.ok) {
+        fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.textContent = data.error || 'Failed to save account';
+        return;
+      }
+      fb.className = 'p-2.5 rounded-lg text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+      fb.textContent = 'Encrypted & saved! Testing Shark Exchange connection...';
+      document.getElementById('ex-key').value = '';
+      document.getElementById('ex-secret').value = '';
+      await testAccount(data.account.id);
+      await bootPortal();
+    }
+
+    async function testAccount(accId) {
+      const res = await apiFetch(`/api/my/accounts/${accId}/test`, { method: 'POST' });
+      const data = await res.json();
+      alert(data.message || (res.ok ? 'Connection verified!' : 'Connection failed'));
+      await bootPortal();
+    }
+
+    async function toggleAccountBot(accId, enabled) {
+      await apiFetch(`/api/my/accounts/${accId}`, { method: 'PUT', body: JSON.stringify({ bot_enabled: enabled }) });
+      await bootPortal();
+    }
+
+    async function deleteAccount(accId) {
+      if (!confirm('Disconnect this exchange account?')) return;
+      await apiFetch(`/api/my/accounts/${accId}`, { method: 'DELETE' });
+      await bootPortal();
+    }
+
+    async function saveTelegramId() {
+      const tg = document.getElementById('prof-tg-id').value;
+      const res = await apiFetch('/api/my/profile', { method: 'PUT', body: JSON.stringify({ telegram_chat_id: tg }) });
+      const data = await res.json();
+      alert(res.ok ? 'Telegram Chat ID saved!' : (data.error || 'Update failed'));
+    }
+
+    async function loadLiveStats() {
+      const res = await apiFetch('/api/my/live-stats');
+      const d = await res.json();
+      const notice = document.getElementById('portfolio-notice');
+      if (!d.connected) {
+        notice.textContent = d.message || 'Connect your Shark Exchange account to view live stats.';
+        notice.classList.remove('hidden');
+        return;
+      }
+      notice.classList.add('hidden');
+      const w = d.wallet || {};
+      const sc = d.scorecard || {};
+      document.getElementById('kpi-equity').textContent = `₹${Number(w.equity_inr || 0).toLocaleString('en-IN')}`;
+      document.getElementById('kpi-margin').textContent = `Free Margin: ₹${Number(w.available_margin_inr || 0).toLocaleString('en-IN')}`;
+      document.getElementById('kpi-upnl').textContent = `₹${Number(w.unrealized_pnl_inr || 0).toLocaleString('en-IN')}`;
+      document.getElementById('kpi-open-count').textContent = `${(d.active_positions || []).length} open position(s)`;
+      document.getElementById('kpi-winrate').textContent = `${sc.win_rate_pct || 0}% (${sc.wins || 0}W/${sc.losses || 0}L)`;
+      document.getElementById('kpi-realized').textContent = `Closed PnL: ₹${Number(sc.gross_closed_pnl_inr || 0).toLocaleString('en-IN')}`;
+
+      document.getElementById('tbl-active-positions').innerHTML = (d.active_positions || []).map(p => `
+        <tr><td class="py-2 font-bold text-white">${p.symbol}</td><td>${p.signal}</td><td>${p.quantity}</td><td>${p.entry}</td><td>${p.mark_price}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">₹${p.unrealized_pnl_inr}</td><td>${p.current_sl} / ${p.tp1}</td></tr>
+      `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No active open positions</td></tr>';
+
+      document.getElementById('tbl-closed-trades').innerHTML = (d.recent_executed_trades || []).map(c => `
+        <tr><td class="py-2 text-slate-400">${(c.closed_at || '').slice(0,16)}</td><td class="font-bold text-white">${c.symbol}</td><td>${c.signal}</td><td>${c.entry}</td><td>${c.status}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">₹${c.pnl_inr}</td></tr>
+      `).join('') || '<tr><td colspan="6" class="py-4 text-slate-500 text-center">No closed trades recorded yet</td></tr>';
+    }
+
+    function renderAuditLogs(logs) {
+      document.getElementById('tbl-audit-logs').innerHTML = logs.map(l => `
+        <tr><td class="py-2 text-slate-400 font-mono">${(l.created_at || '').slice(0,19)}</td><td class="font-bold text-sky-300">${l.action}</td><td>${l.symbol || '-'}</td><td>${l.status}</td><td class="text-slate-300">${l.message}</td></tr>
+      `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No execution logs yet</td></tr>';
+    }
+
+    function renderPlans(ent) {
+      const grid = document.getElementById('plans-grid');
+      const keys = ['signals_monthly', 'autotrade_monthly', 'autotrade_quarterly', 'autotrade_yearly'];
+      const badges = {
+        autotrade_monthly: 'BASE PLAN',
+        autotrade_quarterly: '₹1,600/mo • SAVE ₹600',
+        autotrade_yearly: '₹1,400/mo • SAVE ₹4,800',
+      };
+      grid.innerHTML = keys.map(k => {
+        const p = plansCatalog[k];
+        if (!p) return '';
+        const isCurrent = ent.plan_code === k && ent.status === 'active';
+        const savingsBadge = badges[k] ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badges[k]}</span>` : '';
+        return `
+          <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_yearly' ? 'border-emerald-500/50' : '')}">
+            <div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-bold text-sky-400 uppercase">${k === 'signals_monthly' ? 'Signals Only' : 'Auto-Trade'}</span>
+                ${savingsBadge}
+              </div>
+              <h3 class="text-lg font-extrabold text-white mt-1">${escHtml(p.name)}</h3>
+              <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d ($${p.price_usd})</span></div>
+              <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
+                <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
+                <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>
+                <li>${p.autotrade ? '✅ 10x Fixed Leverage • 2% Margin • 1 Shark Account' : '❌ Personal Execution Dashboard'}</li>
+              </ul>
+            </div>
+            <div class="space-y-2">
+              <button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2 rounded-xl text-xs font-bold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay INR (Razorpay / UPI)'}</button>
+              <button onclick="startCheckout('${k}', 'stripe')" class="w-full py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200">Pay USD (Stripe)</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function startCheckout(planCode, provider) {
+      const res = await apiFetch('/api/billing/checkout', { method: 'POST', body: JSON.stringify({ plan_code: planCode, provider }) });
+      const data = await res.json();
+      const msgEl = document.getElementById('billing-msg');
+      msgEl.classList.remove('hidden');
+      if (data.ok && data.checkout_url) {
+        pendingCheckoutRef = data.reference_id || '';
+        window.open(data.checkout_url, '_blank');
+        msgEl.innerHTML = '⏳ <b>Checkout opened in a new tab.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.';
+        document.getElementById('payment-verifying-banner').classList.remove('hidden');
+        startBackgroundPaymentWatcher(pendingCheckoutRef);
+      } else if (data.mode === 'manual_fallback' && billingCaps.upi_id) {
+        const plan = data.plan || plansCatalog[planCode] || {};
+        msgEl.innerHTML = `💳 <b>Direct UPI Payment:</b> Send <b>₹${Number(plan.price_inr || 0).toLocaleString('en-IN')}</b> for <b>${escHtml(plan.name || planCode)}</b> to UPI ID <code class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold">${escHtml(billingCaps.upi_id)}</code> and share screenshot with Admin for instant activation.`;
+      } else {
+        msgEl.textContent = data.error || 'Checkout unavailable';
+      }
+    }
+
+    function startBackgroundPaymentWatcher(refId) {
+      if (paymentPollTimer) clearInterval(paymentPollTimer);
+      let attempts = 0;
+      pollPaymentStatus(false);
+      paymentPollTimer = setInterval(async () => {
+        attempts += 1;
+        if (attempts > 60) {
+          clearInterval(paymentPollTimer);
+          paymentPollTimer = null;
+          return;
+        }
+        await pollPaymentStatus(false);
+      }, 4000);
+    }
+
+    async function pollPaymentStatus(manual) {
+      if (!token) return;
+      const q = pendingCheckoutRef ? ('?ref=' + encodeURIComponent(pendingCheckoutRef)) : '';
+      const res = await apiFetch('/api/billing/status' + q);
+      if (!res.ok) return;
+      const d = await res.json();
+      const latest = d.latest_checkout || {};
+      const ent = d.entitlements || {};
+      if (d.newly_activated || (latest.status === 'paid' && ent.status === 'active')) {
+        if (paymentPollTimer) {
+          clearInterval(paymentPollTimer);
+          paymentPollTimer = null;
+        }
+        pendingCheckoutRef = '';
+        document.getElementById('payment-verifying-banner').classList.add('hidden');
+        const msgEl = document.getElementById('billing-msg');
+        if (msgEl) {
+          msgEl.classList.remove('hidden');
+          msgEl.innerHTML = `✅ <b>Payment Verified!</b> Your <b>${escHtml(ent.plan_name || ent.plan_code)}</b> plan is now active. Launching setup automatically...`;
+        }
+        window.__initialTabChosen = false;
+        await bootPortal();
+        if (d.next_step === 'connect_exchange' || d.next_step === 'test_connection' || d.next_step === 'link_telegram') {
+          showTab('setup');
+        } else if (d.next_step === 'ready_trading' || d.next_step === 'ready_signals') {
+          showTab('portfolio');
+        }
+      } else if (manual && latest.status === 'pending') {
+        document.getElementById('payment-verifying-text').textContent = '⏳ Payment still pending confirmation with gateway — auto-checking every 4s in background...';
+      }
+    }
+
+    async function loadAdminOverview() {
+      const res = await apiFetch('/api/admin/overview');
+      if (!res.ok) return;
+      const d = await res.json();
+      const aff = d.affiliate || {};
+      affiliateCfg = aff;
+      const urlInp = document.getElementById('adm-aff-url');
+      const codeInp = document.getElementById('adm-aff-code');
+      const reqInp = document.getElementById('adm-req-uid');
+      if (urlInp) urlInp.value = aff.shark_affiliate_url || '';
+      if (codeInp) codeInp.value = aff.shark_affiliate_code || '';
+      if (reqInp) reqInp.checked = Boolean(aff.require_shark_uid);
+
+      document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'}`;
+      document.getElementById('tbl-admin-users').innerHTML = (d.users || []).map(u => {
+        const ent = u.entitlements || {};
+        const affSt = u.affiliate_status || 'pending';
+        const affCls = affSt === 'verified' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300';
+        return `
+          <tr>
+            <td class="py-2 font-mono">${u.id}</td>
+            <td><div class="font-bold text-white">${escHtml(u.full_name || '-')}</div><div class="text-slate-400">${escHtml(u.email || '')}</div></td>
+            <td class="font-mono">${escHtml(u.telegram_chat_id || '-')}</td>
+            <td>
+              <div class="font-mono text-slate-200">${escHtml(u.shark_uid || 'No UID')}</div>
+              <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${affCls}">${escHtml(affSt.toUpperCase())}</span>
+            </td>
+            <td><span class="font-bold text-sky-300">${escHtml(ent.plan_code)}</span> (${escHtml(ent.status)}, ${ent.days_left}d)</td>
+            <td>${(u.accounts || []).length}</td>
+            <td class="space-x-1 whitespace-nowrap">
+              <button onclick="grantSub(${u.id}, 'signals_monthly')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">Sig 1M</button>
+              <button onclick="grantSub(${u.id}, 'autotrade_monthly')" class="px-2 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300">Auto 1M</button>
+              <button onclick="grantSub(${u.id}, 'autotrade_quarterly')" class="px-2 py-1 rounded bg-sky-600/30 hover:bg-sky-600/50 text-sky-300">Auto 3M</button>
+              <button onclick="grantSub(${u.id}, 'autotrade_yearly')" class="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 text-purple-300">Auto 1Y</button>
+              <button onclick="verifyUserAffiliate(${u.id}, 'verified')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✓ Partner</button>
+              <button onclick="resetUserPassword(${u.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">🔑 PW</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    async function saveAdminAffiliate(e) {
+      e.preventDefault();
+      const res = await apiFetch('/api/admin/affiliate', {
+        method: 'POST',
+        body: JSON.stringify({
+          shark_affiliate_url: document.getElementById('adm-aff-url').value,
+          shark_affiliate_code: document.getElementById('adm-aff-code').value,
+          require_shark_uid: document.getElementById('adm-req-uid').checked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Failed to save affiliate config');
+        return;
+      }
+      renderAffiliateBoxes(data.affiliate || {});
+      alert('Affiliate link & partner policy saved!');
+      await loadAdminOverview();
+    }
+
+    async function verifyUserAffiliate(userId, statusVal) {
+      const res = await apiFetch(`/api/admin/users/${userId}/affiliate`, {
+        method: 'POST',
+        body: JSON.stringify({ affiliate_status: statusVal }),
+      });
+      if (!res.ok) {
+        const d = await res.json();
+        alert(d.error || 'Failed to update partner status');
+        return;
+      }
+      await loadAdminOverview();
+    }
+
+    function copyPartnerInvite() {
+      const code = (affiliateCfg.shark_affiliate_code || '').trim();
+      const inviteUrl = `${window.location.origin}/portal${code ? ('?ref=' + encodeURIComponent(code)) : ''}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(inviteUrl).then(() => alert('Copied Portal Partner Invite Link:\n' + inviteUrl));
+      } else {
+        prompt('Copy your Partner Portal Invite Link:', inviteUrl);
+      }
+    }
+
+    async function toggleKillSwitch(paused) {
+      await apiFetch('/api/admin/kill-switch', { method: 'POST', body: JSON.stringify({ paused }) });
+      await bootPortal();
+      await loadAdminOverview();
+    }
+
+    async function grantSub(userId, planCode) {
+      await apiFetch('/api/admin/subscriptions/grant', { method: 'POST', body: JSON.stringify({ user_id: userId, plan_code: planCode, status: 'active' }) });
+      await loadAdminOverview();
+    }
+
+    async function resetUserPassword(userId) {
+      const pw = prompt('Enter new password (min 6 chars) for user #' + userId + ':');
+      if (!pw) return;
+      const res = await apiFetch(`/api/admin/users/${userId}/reset-password`, {
+        method: 'POST',
+        body: JSON.stringify({ new_password: pw }),
+      });
+      const d = await res.json();
+      alert(res.ok ? `Password updated for user #${userId}` : (d.error || 'Failed to reset password'));
+    }
+
+    bootPortal();
+  </script>
+</body>
+</html>

@@ -319,16 +319,24 @@ async def fetch_live_market_price(session, symbol: str) -> float:
 
     return 0.0
 
-async def get_real_live_dashboard_payload_async(session, account_identifier: str = None, isolated: bool = False) -> dict:
+async def get_real_live_dashboard_payload_async(
+    session,
+    account_identifier: str = None,
+    isolated: bool = False,
+    target_acc_override=None,
+) -> dict:
     """Extracts 100% genuine real-time data from Shark Exchange Native API for specified account."""
     global _last_real_stats_cache
     now_t = time.time()
 
     from executor import executor
-    if isolated:
-        account_identifier = "2"
-    target_acc = executor.get_account(account_identifier) or executor.primary
-    acc_key = f"{target_acc.name}_{'iso' if isolated else 'adm'}"
+    if target_acc_override is not None:
+        target_acc = target_acc_override
+    else:
+        if isolated:
+            account_identifier = "2"
+        target_acc = executor.get_account(account_identifier) or executor.primary
+    acc_key = f"{target_acc.account_id or target_acc.name}_{'iso' if isolated else 'adm'}"
 
     if isinstance(_last_real_stats_cache, dict) and acc_key in _last_real_stats_cache:
         cached_t, cached_payload = _last_real_stats_cache[acc_key]
@@ -387,8 +395,10 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
             if entry_p <= 0 and pos_size > 0 and qty > 0:
                 entry_p = round(pos_size / qty, 6)
 
-            from state import get_latest_symbol_state
-            st_sym = get_latest_symbol_state(sym)
+            st_sym = target_acc._load_account_symbol_state(sym) if hasattr(target_acc, "_load_account_symbol_state") else {}
+            if not st_sym and target_acc == executor.primary and not target_acc_override:
+                from state import get_latest_symbol_state
+                st_sym = get_latest_symbol_state(sym)
             if entry_p <= 0 and st_sym:
                 entry_p = float(st_sym.get("entry") or 0)
 
@@ -613,12 +623,12 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
             "recent_cancelled_orders": [],
             "account": {
                 "name": target_acc.name,
-                "id": 1 if target_acc == executor.accounts[0] else (2 if len(executor.accounts) > 1 and target_acc == executor.accounts[1] else 1),
+                "id": target_acc.account_id or (1 if target_acc == executor.accounts[0] else 2),
                 "api_status": st,
                 "api_raw_balance": raw_total,
                 "all_accounts": (
                     [{"id": 2, "name": target_acc.name}]
-                    if isolated
+                    if (isolated or target_acc_override is not None)
                     else [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
                 ),
             }
@@ -633,11 +643,20 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
 
 
 async def api_live_stats_handler(request: web.Request) -> web.Response:
-    """Returns real-time performance JSON with CORS enabled (Direct Shark Live Sync with Account Filter)."""
+    """Returns real-time performance JSON with CORS enabled (Direct Shark Live Sync with Auth/Isolation)."""
+    from saas_routes import get_auth_user, require_admin
     account_param = request.query.get("account") or request.query.get("acc")
     isolated_q = str(request.query.get("isolated") or "").lower() in ("1", "true", "yes")
     referer = str(request.headers.get("Referer") or "").lower()
     isolated = isolated_q or any(k in referer for k in ("/anuj", "/client", "/portfolio", "client_dashboard"))
+
+    # Require admin authentication if explicitly switching ?account= outside isolated client view
+    if account_param and not isolated:
+        auth_u = get_auth_user(request)
+        if not auth_u or auth_u.get("role") != "admin":
+            _, err_resp = require_admin(request)
+            return err_resp
+
     from config import PAPER_TRADING_ENABLED
     from executor import executor
     if not PAPER_TRADING_ENABLED and executor.is_configured():
@@ -650,7 +669,7 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
     headers = {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Cache-Control": "no-cache, no-store, must-revalidate"
     }
     return web.json_response(data, headers=headers)
@@ -713,7 +732,11 @@ async def api_paper_history_handler(request: web.Request) -> web.Response:
 
 
 async def api_test_account_handler(request: web.Request) -> web.Response:
-    """Tests Shark Exchange API authentication and permissions for specified account."""
+    """Tests Shark Exchange API authentication and permissions for specified account (Admin only)."""
+    from saas_routes import require_admin
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
     acc_id = request.query.get("account") or "2"
     from executor import executor
     acc = executor.get_account(acc_id)
@@ -734,7 +757,11 @@ async def api_test_account_handler(request: web.Request) -> web.Response:
 
 
 async def api_demo_order_handler(request: web.Request) -> web.Response:
-    """Places a 100% safe, deep limit order on Shark Exchange to verify real order placement, then cancels it."""
+    """Places a 100% safe, deep limit order on Shark Exchange to verify real order placement, then cancels it (Admin only)."""
+    from saas_routes import require_admin
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
     acc_id = request.query.get("account") or "2"
     from executor import executor
     acc = executor.get_account(acc_id)
@@ -810,7 +837,11 @@ async def api_demo_order_handler(request: web.Request) -> web.Response:
 
 
 async def api_sync_positions_handler(request: web.Request) -> web.Response:
-    """Synchronizes missing active trades from Primary (Himanshu) to Target Account (e.g. Anuj)."""
+    """Synchronizes missing active trades from Primary (Himanshu) to Target Account (Admin only)."""
+    from saas_routes import require_admin
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
     import traceback
     try:
         from executor import executor
@@ -905,4 +936,6 @@ def setup_web_app() -> web.Application:
     app.router.add_get("/health", health_handler)
     app.router.add_get("/ip", ip_handler)
     app.router.add_get("/api/ip", ip_handler)
+    from saas_routes import register_saas_routes
+    register_saas_routes(app)
     return app

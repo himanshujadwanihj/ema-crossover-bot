@@ -380,6 +380,26 @@ async def cmd_remove_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     user_prefs.get_user_prefs(chat_id, user_obj=update.effective_user)
+    # Register Telegram user in SaaS DB with free trial if not already registered
+    try:
+        from saas_db import get_saas_db
+        db = get_saas_db()
+        if not db.get_user_by_telegram(chat_id):
+            u_obj = update.effective_user
+            fname = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip() if u_obj else ""
+            uname = getattr(u_obj, "username", "") or "" if u_obj else ""
+            db.create_user(
+                email=None,
+                password=None,
+                full_name=fname or uname or f"Trader {chat_id[-4:]}",
+                role="customer",
+                telegram_chat_id=chat_id,
+                telegram_username=uname,
+                default_plan="free_trial",
+                trial_days=int(__import__("os").getenv("SAAS_DEFAULT_TRIAL_DAYS", "7")),
+            )
+    except Exception as e_reg:
+        logger.debug(f"SaaS auto-register note for {chat_id}: {e_reg}")
     from telegram import ReplyKeyboardRemove
     from telegram_bot import (
         resolve_user_account_context,
@@ -422,6 +442,53 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_filter_menu_keyboard(chat_id),
             parse_mode="HTML"
         )
+
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Shows subscription status, auto-trade connection status, partner signup link, and SaaS Portal link."""
+    import html
+    import os
+    chat_id = str(update.effective_chat.id)
+    base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    portal_url = f"{base_url}/portal" if base_url else "/portal"
+    try:
+        from saas_db import get_saas_db
+        db = get_saas_db()
+        aff = db.get_affiliate_config()
+        aff_line = ""
+        if aff.get("shark_affiliate_url"):
+            aff_line += f"\n🦈 <b>Open Shark Account (Partner Link):</b> {html.escape(aff['shark_affiliate_url'])}"
+        if aff.get("shark_affiliate_code"):
+            aff_line += f"\n🎟 <b>Partner Code:</b> <code>{html.escape(aff['shark_affiliate_code'])}</code>"
+
+        u = db.get_user_by_telegram(chat_id)
+        if not u:
+            msg = (
+                f"💎 <b>AlphaSniper SaaS Subscription</b>\n\n"
+                f"📋 <b>Your Chat ID:</b> <code>{chat_id}</code>\n"
+                f"🔗 <b>SaaS Portal:</b> {portal_url}"
+                f"{aff_line}\n\n"
+                f"<i>Sign up on the SaaS portal and link your Telegram Chat ID to unlock Automated Shark Exchange Copy-Trading &amp; Pro Signals.</i>"
+            )
+        else:
+            ent = db.get_entitlements(u["id"])
+            accs = db.get_user_exchange_accounts(u["id"], include_secrets=False)
+            acc_txt = f"{len(accs)} connected" if accs else "Not connected"
+            msg = (
+                f"💎 <b>YOUR ALPHASNIPER PLAN STATUS</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>Plan:</b> {ent.get('plan_name', ent.get('plan_code'))}\n"
+                f"⚡ <b>Status:</b> <code>{str(ent.get('status', '')).upper()}</code> ({ent.get('days_left', 0)} days left)\n"
+                f"📡 <b>Signals Access:</b> {'✅ Active' if ent.get('has_signals') else '❌ Expired'}\n"
+                f"🤖 <b>Auto-Trade Access:</b> {'✅ Active' if ent.get('has_autotrade') else '🔒 Upgrade Required'}\n"
+                f"🔑 <b>Shark Exchange API:</b> {acc_txt}\n"
+                f"📋 <b>Your Chat ID:</b> <code>{chat_id}</code>\n\n"
+                f"🌐 <b>Manage / Upgrade / Connect API:</b>\n{portal_url}"
+                f"{aff_line}"
+            )
+    except Exception as e:
+        msg = f"💎 Manage your subscription &amp; Shark Exchange keys at: {portal_url} ({e})"
+    await update.message.reply_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+
 
 async def cmd_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
@@ -981,6 +1048,7 @@ async def start_filter_bot_service():
         _filter_app_instance = Application.builder().token(FILTER_BOT_TOKEN).build()
         _filter_app_instance.add_error_handler(error_handler)
         _filter_app_instance.add_handler(CommandHandler(["start", "help", "menu", "front", "dashboard"], cmd_start))
+        _filter_app_instance.add_handler(CommandHandler(["plan", "subscribe", "upgrade", "connect"], cmd_plan))
         _filter_app_instance.add_handler(CommandHandler(["filter", "settings"], cmd_filter))
         _filter_app_instance.add_handler(CommandHandler(["watch", "watchlist"], cmd_watch))
         _filter_app_instance.add_handler(CommandHandler(["admin", "users", "subscribers"], cmd_admin))

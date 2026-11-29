@@ -1,6 +1,8 @@
 # Environment & Secrets
 .env
 .env.local
+.vault_key
+.jwt_secret
 
 # Logs and Data Dumps
 *.log
@@ -34,6 +36,7 @@ scratch/
 !index.html
 !client_presentation_dashboard.html
 !client_dashboard.html
+!portal.html
 *.xlsx
 
 # Signal state files (dynamically generated at runtime)

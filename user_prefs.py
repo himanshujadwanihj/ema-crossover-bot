@@ -356,6 +356,19 @@ def is_alert_allowed_for_user(chat_id: str, alert_data: dict) -> bool:
     if not u.get("enabled", True):
         return False
 
+    # SaaS Signal Subscription Gating (Admin is always exempt)
+    if os.getenv("SAAS_ENFORCE_SIGNAL_SUBSCRIPTIONS", "true").lower() in ("1", "true", "yes"):
+        try:
+            from config import TELEGRAM_CHAT_ID
+            admin_cid = str(TELEGRAM_CHAT_ID or "").strip()
+            if str(chat_id).strip() != admin_cid:
+                from saas_db import get_saas_db
+                db = get_saas_db()
+                if not db.has_signal_access_by_telegram(str(chat_id).strip()):
+                    return False
+        except Exception as e_sub:
+            logger.debug(f"Signal subscription check fallback: {e_sub}")
+
     raw_symbol = str(alert_data.get("symbol", "")).upper().strip()
     clean_sym = raw_symbol.replace("/", "")
     tf_label = str(alert_data.get("tf_label", "")).lower().replace("min", "m")

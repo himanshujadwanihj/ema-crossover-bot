@@ -54,6 +54,8 @@ from config import (
     get_symbol_price_multiplier
 )
 from telegram_bot import format_price, send_text_alert, send_text_to_chat
+from exchange_adapter import SharkExchangeAdapter, sanitize_payload
+from saas_db import get_saas_db
 
 logger = logging.getLogger("executor")
 
@@ -89,23 +91,6 @@ def get_stop_limit_execution_price(symbol: str, side: str, stop_price: float) ->
     else:
         limit_price = stop_price * (1.0 + buffer_pct)
     return round_price(clean_sym, limit_price)
-
-
-def sanitize_payload(obj):
-    """
-    Normalizes floats for Node.js HMAC parity:
-    Node.js JSON.stringify(10.0) outputs '10' instead of '10.0'.
-    Converting any whole-number float to int ensures exact signature parity.
-    """
-    if isinstance(obj, dict):
-        return {k: sanitize_payload(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [sanitize_payload(v) for v in obj]
-    elif isinstance(obj, float):
-        if obj.is_integer():
-            return int(obj)
-        return round(obj, 6)
-    return obj
 
 
 def round_price(symbol: str, price: float):
@@ -327,6 +312,19 @@ def round_coin_qty(symbol: str, qty: float, price: float = 0.0) -> float:
 import asyncio
 _global_execution_lock = None
 
+def _resolve_target_r(state_entry: dict) -> float:
+    """Returns persisted R:R target (2.2R for Squeezes/RangeBreaks/RunawayChase, else 1.5R)."""
+    if not state_entry:
+        return 1.5
+    explicit = state_entry.get("target_r")
+    if explicit:
+        return float(explicit)
+    uk = str(state_entry.get("unique_key", ""))
+    if "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
+        return 2.2
+    return 1.5
+
+
 def _get_execution_lock():
     global _global_execution_lock
     if _global_execution_lock is None:
@@ -339,17 +337,59 @@ class SharkExchangeExecutor:
     and trailing SL updates directly on Shark Exchange Native API (India).
     """
 
-    def __init__(self, name="Main_Account", api_key=None, api_secret=None, base_url=None, telegram_chat_id=None):
+    def __init__(
+        self,
+        name="Main_Account",
+        api_key=None,
+        api_secret=None,
+        base_url=None,
+        telegram_chat_id=None,
+        user_id=None,
+        account_id=None,
+        exchange="shark",
+        margin_mode="pct",
+        risk_pct=None,
+        fixed_margin_inr=None,
+        leverage=None,
+        max_concurrent_trades=None,
+        max_daily_loss_inr=0.0,
+        proxy_url=None,
+    ):
         self.name = name
-        self.api_key = api_key or os.getenv("SHARK_API_KEY", SHARK_API_KEY)
-        self.api_secret = api_secret or os.getenv("SHARK_API_SECRET", SHARK_API_SECRET)
+        self.user_id = int(user_id) if user_id is not None else None
+        self.account_id = int(account_id) if account_id is not None else None
+        self.exchange = (exchange or "shark").lower()
+        # Never inherit global admin keys for DB-backed customer accounts
+        if self.account_id is not None or api_key is not None:
+            self.api_key = (api_key or "").strip()
+            self.api_secret = (api_secret or "").strip()
+        else:
+            self.api_key = (os.getenv("SHARK_API_KEY", SHARK_API_KEY) or "").strip()
+            self.api_secret = (os.getenv("SHARK_API_SECRET", SHARK_API_SECRET) or "").strip()
+
         self.base_url = base_url or os.getenv("SHARK_BASE_URL", SHARK_BASE_URL)
-        self.telegram_chat_id = telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "771305593")
-        self.margin_inr = 1000.0
-        self.leverage = AUTO_TRADE_LEVERAGE
-        self.max_concurrent_trades = AUTO_TRADE_MAX_CONCURRENT
+        if self.account_id is not None or telegram_chat_id is not None:
+            self.telegram_chat_id = str(telegram_chat_id or "").strip()
+        else:
+            self.telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "771305593")
+
+        # Platform-defined uniform trading policy across all accounts:
+        # 10x fixed leverage & 2.0% available wallet margin per trade
+        self.margin_mode = "pct"
+        self.risk_pct = 0.02
+        self.fixed_margin_inr = float(AUTO_TRADE_MARGIN_INR or 1500.0)
+        self.margin_inr = self.fixed_margin_inr
+        self.leverage = int(AUTO_TRADE_LEVERAGE or 10)
+        self.max_concurrent_trades = 5
+        self.max_daily_loss_inr = float(max_daily_loss_inr or 0.0)
         self.excluded_symbols = AUTO_TRADE_EXCLUDED_SYMBOLS
         self.usd_inr_rate = USD_INR_RATE
+        self.adapter = SharkExchangeAdapter(
+            api_key=self.api_key,
+            api_secret=self.api_secret,
+            base_url=self.base_url,
+            proxy_url=proxy_url,
+        )
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
@@ -361,11 +401,79 @@ class SharkExchangeExecutor:
         self._notified_filled_positions = set()  # set of positionIds already notified of entry fill to Telegram
         self._last_positions_fetch_ok = True
         self._last_orders_fetch_ok = True
+        self._leverage_confirmed = {}  # symbol -> (leverage, monotonic_ts)
+        self._last_sync_at = 0.0
+        self._was_idle = False
+        self._last_order_placed_at = 0.0
+
+    def _audit(self, action: str, status: str, message: str, symbol: str = "", signal: str = "") -> None:
+        if not self.user_id:
+            return
+        try:
+            get_saas_db().log_audit(
+                user_id=self.user_id,
+                account_id=self.account_id,
+                symbol=symbol,
+                signal=signal,
+                action=action,
+                status=status,
+                message=message,
+            )
+        except Exception as e:
+            logger.debug(f"Audit log error for {self.name}: {e}")
+
+    def _load_account_symbol_state(self, symbol: str) -> dict:
+        clean_sym = to_shark_symbol(symbol)
+        if self.account_id is not None:
+            try:
+                row = get_saas_db().get_active_trade_state(self.account_id, clean_sym)
+                if row:
+                    return {
+                        "entry": row.get("entry_price") or 0.0,
+                        "entry_price": row.get("entry_price") or 0.0,
+                        "initial_sl": row.get("initial_sl") or 0.0,
+                        "cur_sl": row.get("cur_sl") or 0.0,
+                        "tp1": row.get("tp1") or 0.0,
+                        "tp2": row.get("tp2") or 0.0,
+                        "tp1_hit": bool(row.get("tp1_hit")),
+                        "tp1_hit_at": row.get("tp1_hit_at") or "",
+                        "direction": row.get("direction") or "",
+                        "signal": row.get("direction") or "",
+                        "total_qty": row.get("quantity") or 0.0,
+                        "shark_order_placed": True,
+                        "limit_placed_at": row.get("opened_at") or "",
+                    }
+            except Exception as e:
+                logger.debug(f"Tenant state read error for {clean_sym}: {e}")
+        # Only fall back to legacy global state file for unlinked/primary account
+        if self.user_id is None or self.account_id is None:
+            from state import get_latest_symbol_state
+            return get_latest_symbol_state(clean_sym)
+        return {}
+
+    def _persist_account_trade_state(self, symbol: str, direction: str, status: str, **kwargs) -> None:
+        clean_sym = to_shark_symbol(symbol)
+        if self.account_id is not None and self.user_id is not None:
+            try:
+                get_saas_db().upsert_trade_state(
+                    user_id=self.user_id,
+                    account_id=self.account_id,
+                    symbol=clean_sym,
+                    direction=direction,
+                    status=status,
+                    **kwargs,
+                )
+            except Exception as e:
+                logger.debug(f"Tenant state persist error for {clean_sym}: {e}")
 
     async def send_alert(self, message: str):
         """Sends isolated alert to this specific account's Telegram DM and CCs Master Admin."""
+        if not self.telegram_chat_id and self.user_id is not None:
+            return
         from telegram_bot import send_text_to_chat
-        target = str(self.telegram_chat_id or "771305593")
+        target = str(self.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+        if not target:
+            return
         acc_tag = f"👤 <b>Account:</b> <code>{self.name}</code>\n"
         tagged_msg = acc_tag + message
         try:
@@ -373,8 +481,8 @@ class SharkExchangeExecutor:
         except Exception as e:
             logger.error(f"Failed to send alert to {target} for {self.name}: {e}")
         
-        master_admin = str(os.getenv("TELEGRAM_CHAT_ID", "771305593"))
-        if target != master_admin:
+        master_admin = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+        if master_admin and target != master_admin:
             try:
                 cc_msg = f"📋 <b>[Admin CC: {self.name}]</b>\n" + message
                 await send_text_to_chat(master_admin, cc_msg)
@@ -384,21 +492,11 @@ class SharkExchangeExecutor:
     def is_configured(self) -> bool:
         """Returns True if API keys are configured and auto trading is enabled."""
         auto_enabled = os.getenv("AUTO_TRADING_ENABLED", "true").lower() in ("true", "1", "yes")
-        return (
-            auto_enabled
-            and bool(self.api_key)
-            and bool(self.api_secret)
-            and len(self.api_key) > 10
-            and len(self.api_secret) > 10
-        )
+        return auto_enabled and self.adapter.is_configured()
 
     def _get_headers(self, sig: str) -> dict:
         """Generates standard authenticated headers for Shark Exchange."""
-        return {
-            "api-key": self.api_key,
-            "signature": sig,
-            "Content-Type": "application/json"
-        }
+        return self.adapter._headers(sig)
 
     def clean_sym(self, obj) -> str:
         """Extract and clean symbol from a position or order dict, normalized to Shark contract format."""
@@ -424,79 +522,16 @@ class SharkExchangeExecutor:
         return 0.0
 
     async def shark_get(self, session: aiohttp.ClientSession, endpoint: str, params: dict = None) -> tuple:
-        """Executes an authenticated GET request to Shark Exchange."""
-        if params is None:
-            params = {}
-        params["timestamp"] = str(int(time.time() * 1000))
-        query_str = "&".join([f"{k}={v}" for k, v in sorted(params.items())])
-        sig = hmac.new(self.api_secret.encode('utf-8'), query_str.encode('utf-8'), hashlib.sha256).hexdigest()
-        headers = self._get_headers(sig)
-        url = f"{self.base_url}{endpoint}?{query_str}"
-        try:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                try:
-                    data = await resp.json()
-                except Exception:
-                    data = await resp.text()
-                return resp.status, data
-        except Exception as e:
-            logger.error(f"Shark GET {endpoint} error: {e}")
-            return 500, str(e)
+        """Executes an authenticated GET request via SharkExchangeAdapter."""
+        return await self.adapter.signed_get(session, endpoint, params)
 
     async def shark_post(self, session: aiohttp.ClientSession, endpoint: str, payload: dict, _retries: int = 3) -> tuple:
-        """Executes an authenticated POST request to Shark Exchange with Node.js sanitized floats.
-        Auto-retries up to 3 times on transient 3029 (Internal Server Error) from Shark."""
-        clean = sanitize_payload(payload)
-        clean["timestamp"] = int(time.time() * 1000)
-        body_str = json.dumps(clean, separators=(',', ':'))
-        sig = hmac.new(self.api_secret.encode('utf-8'), body_str.encode('utf-8'), hashlib.sha256).hexdigest()
-        headers = self._get_headers(sig)
-        url = f"{self.base_url}{endpoint}"
-        for attempt in range(1, _retries + 1):
-            try:
-                # Rebuild timestamp + signature on each retry (stale ts causes auth failure)
-                clean["timestamp"] = int(time.time() * 1000)
-                body_str = json.dumps(clean, separators=(',', ':'))
-                sig = hmac.new(self.api_secret.encode('utf-8'), body_str.encode('utf-8'), hashlib.sha256).hexdigest()
-                headers = self._get_headers(sig)
-                async with session.post(url, headers=headers, data=body_str, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    try:
-                        data = await resp.json()
-                    except Exception:
-                        data = await resp.text()
-                    # Retry on 3029 (Shark transient Internal Server Error)
-                    is_3029 = (resp.status == 500 or resp.status == 503) and "3029" in str(data)
-                    if is_3029 and attempt < _retries:
-                        backoff_delay = (1.5 * attempt) + random.uniform(0.1, 0.4)
-                        logger.warning(f"Shark POST {endpoint} → 3029 transient error (attempt {attempt}/{_retries}). Retrying in {backoff_delay:.2f}s...")
-                        await asyncio.sleep(backoff_delay)
-                        continue
-                    return resp.status, data
-            except Exception as e:
-                logger.error(f"Shark POST {endpoint} error (attempt {attempt}): {e}")
-                if attempt < _retries:
-                    backoff_delay = (1.5 * attempt) + random.uniform(0.1, 0.4)
-                    await asyncio.sleep(backoff_delay)
-        return 500, {"error": "3029", "message": "Max retries exceeded"}
+        """Executes an authenticated POST request via SharkExchangeAdapter."""
+        return await self.adapter.signed_post(session, endpoint, payload, _retries=_retries)
 
     async def shark_delete(self, session: aiohttp.ClientSession, endpoint: str, payload: dict) -> tuple:
-        """Executes an authenticated DELETE request to Shark Exchange."""
-        clean = sanitize_payload(payload)
-        clean["timestamp"] = int(time.time() * 1000)
-        body_str = json.dumps(clean, separators=(',', ':'))
-        sig = hmac.new(self.api_secret.encode('utf-8'), body_str.encode('utf-8'), hashlib.sha256).hexdigest()
-        headers = self._get_headers(sig)
-        url = f"{self.base_url}{endpoint}"
-        try:
-            async with session.request("DELETE", url, headers=headers, data=body_str, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                try:
-                    data = await resp.json()
-                except Exception:
-                    data = await resp.text()
-                return resp.status, data
-        except Exception as e:
-            logger.error(f"Shark DELETE {endpoint} error: {e}")
-            return 500, str(e)
+        """Executes an authenticated DELETE request via SharkExchangeAdapter."""
+        return await self.adapter.signed_delete(session, endpoint, payload)
 
     async def get_available_margin_inr(self, session: aiohttp.ClientSession) -> float:
         """Fetches available (free) margin in INR from Shark Exchange futures wallet for dynamic 2% sizing."""
@@ -524,10 +559,9 @@ class SharkExchangeExecutor:
         Returns (total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt).
         """
         clean_sym = clean_contract_symbol(symbol)
-        # USER DIRECTIVE: Exact 2.0% Dynamic Margin Sizing based on AVAILABLE (Free) Margin on Broker
-        # Trade Margin is strictly 2.0% of Available Margin (e.g. ₹1,500 on ₹75,000 free margin).
+        # Strict platform sizing rule: 2.0% of available (free) wallet margin (min ₹500 floor)
         if available_margin_inr and float(available_margin_inr) > 0:
-            margin_inr = round(max(500.0, float(available_margin_inr) * 0.02), 2)
+            margin_inr = round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * 0.02), 2)
         elif self.margin_inr and float(self.margin_inr) > 0:
             margin_inr = float(self.margin_inr)
         else:
@@ -567,15 +601,19 @@ class SharkExchangeExecutor:
         return total_qty, tp1_qty, 0.0, 0.0, margin_usdt, notional_usdt
 
     async def update_leverage(self, session: aiohttp.ClientSession, symbol: str, leverage: int = 10) -> bool:
-        """Configures symbol leverage to 10x on Shark Exchange."""
+        """Configures symbol leverage to 10x on Shark Exchange (cached for 6h per symbol/account)."""
         clean_sym = to_shark_symbol(symbol)
         if "PAXG" in clean_sym.upper():
             return False
+        cached = self._leverage_confirmed.get(clean_sym)
+        if cached and cached[0] == int(leverage) and (time.monotonic() - cached[1]) < 21600:
+            return True
         status, data = await self.shark_post(session, "/v1/exchange/update/leverage", {
             "contractName": clean_sym,
             "leverage": leverage
         })
         if status in (200, 201):
+            self._leverage_confirmed[clean_sym] = (int(leverage), time.monotonic())
             logger.info(f"Updated Shark leverage for {clean_sym} to {leverage}x")
             return True
         logger.warning(f"Failed to update Shark leverage for {clean_sym}: {data}")
@@ -583,55 +621,15 @@ class SharkExchangeExecutor:
 
     async def get_open_orders(self, session: aiohttp.ClientSession, symbol: str = None) -> list:
         """Queries active open orders from Shark Exchange. Returns list of orders, or [] if empty/failed."""
-        status, response = await self.shark_get(session, "/v1/order/open-orders")
-        self._last_orders_fetch_ok = (status == 200)
-        if status == 200:
-            if isinstance(response, list):
-                data = response
-            elif isinstance(response, dict):
-                data = response.get("data", [])
-            else:
-                data = []
-            if isinstance(data, list):
-                if symbol:
-                    clean_sym = clean_contract_symbol(symbol)
-                    return [o for o in data if clean_contract_symbol(o.get("symbol", "")) == clean_sym]
-                return data
-        logger.warning(f"Shark get_open_orders returned non-200 status {status}: {response}")
-        return []
+        ok, data = await self.adapter.get_open_orders(session, symbol=symbol)
+        self._last_orders_fetch_ok = ok
+        return data
 
     async def get_open_positions(self, session: aiohttp.ClientSession) -> list:
         """Queries active open positions from Shark Exchange. Returns list of open positions, or [] if empty/failed."""
-        status, response = await self.shark_get(session, "/v1/positions/OPEN")
-        self._last_positions_fetch_ok = (status == 200)
-        if status == 200:
-            if isinstance(response, list):
-                data = response
-            elif isinstance(response, dict):
-                data = response.get("data") or response.get("positions") or response.get("list") or []
-            else:
-                data = []
-            if isinstance(data, list):
-                result = []
-                for p in data:
-                    if not isinstance(p, dict): continue
-                    # Parse all possible position quantity keys used by Shark Exchange
-                    qty = 0.0
-                    for k in ("quantity", "holdQty", "positionAmount", "amount", "size", "volume", "openQty", "posQty"):
-                        val = p.get(k)
-                        if val is not None:
-                            try:
-                                v = float(val)
-                                if abs(v) > 0:
-                                    qty = abs(v)
-                                    break
-                            except Exception:
-                                pass
-                    if qty > 0:
-                        result.append(p)
-                return result
-        logger.warning(f"Shark get_open_positions returned non-200 status {status}: {response}")
-        return []
+        ok, data = await self.adapter.get_open_positions(session)
+        self._last_positions_fetch_ok = ok
+        return data
 
     async def get_open_position(self, session: aiohttp.ClientSession, symbol: str) -> dict:
         """Gets single active open position for symbol."""
@@ -980,13 +978,30 @@ class SharkExchangeExecutor:
                 self._tp_sl_heal_lock[clean_sym + "_continuation_trail"] = time.time()
                 if tp_updated:
                     self._tp_sl_heal_lock[clean_sym + "_tp1_realigned"] = True
-                from state import update_latest_shark_state
-                st_updates = {"continuation_trailed": True}
-                if sl_updated:
-                    st_updates["cur_sl"] = clean_new_sl
-                if tp_updated:
-                    st_updates["tp1"] = clean_new_tp
-                update_latest_shark_state(clean_sym, st_updates)
+                if self.account_id is not None:
+                    self._persist_account_trade_state(
+                        clean_sym,
+                        sig_dir,
+                        "open",
+                        cur_sl=clean_new_sl if sl_updated else 0.0,
+                        tp1=clean_new_tp if tp_updated else 0.0,
+                        quantity=pos_qty,
+                    )
+                    self._audit(
+                        "trail",
+                        "trailed",
+                        f"SL->{clean_new_sl if sl_updated else current_sl}, TP->{clean_new_tp if tp_updated else current_tp}",
+                        symbol=clean_sym,
+                        signal=sig_dir,
+                    )
+                if self.user_id is None or self.account_id is None:
+                    from state import update_latest_shark_state
+                    st_updates = {"continuation_trailed": True}
+                    if sl_updated:
+                        st_updates["cur_sl"] = clean_new_sl
+                    if tp_updated:
+                        st_updates["tp1"] = clean_new_tp
+                    update_latest_shark_state(clean_sym, st_updates)
 
                 from telegram_bot import send_text_alert
                 sl_info = f"🛡️ <b>SL Trailed:</b> ${current_sl} → <b>${clean_new_sl}</b> (Risk Locked)\n" if sl_updated else f"🛡️ <b>SL:</b> ${current_sl}\n"
@@ -1066,13 +1081,15 @@ class SharkExchangeExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False
     ) -> dict:
-        async with _get_execution_lock():
+        if not hasattr(self, "_exec_lock") or self._exec_lock is None:
+            self._exec_lock = asyncio.Lock()
+        async with self._exec_lock:
             res = await self._execute_signal_trade_internal(
                 session, symbol, signal, entry, sl, tp1, tp2, tp3,
                 aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
             )
-            # Mandatory 1.5s (1500ms) sequential execution pause between trade submissions
+            # Mandatory 1.5s (1500ms) per-account spacing between consecutive trade submissions
             await asyncio.sleep(1.5)
             return res
 
@@ -1141,7 +1158,32 @@ class SharkExchangeExecutor:
             logger.info(f"AUTO-TRADE EXCLUSION: {symbol} is a US Stock token. Skipping auto-trade per user directive. Telegram alert only.")
             return {"status": "skipped", "reason": f"{symbol} is a US stock (auto-trade disabled per directive, alerts only)"}
 
-        # 3. DAILY RISK CIRCUIT BREAKER & NIGHT MAINTENANCE PAUSE GUARD
+        # 3. GLOBAL KILL SWITCH, SUBSCRIPTION ENTITLEMENT, DAILY LOSS & MAINTENANCE GUARD
+        try:
+            if get_saas_db().is_global_trading_paused():
+                reason_gs = "Global Admin Kill Switch active — new entries paused."
+                self._audit("entry", "skipped", reason_gs, symbol=clean_sym, signal=signal)
+                return {"status": "skipped", "reason": reason_gs}
+        except Exception:
+            pass
+
+        if self.user_id is not None:
+            try:
+                db = get_saas_db()
+                ent = db.get_entitlements(self.user_id)
+                if not ent.get("has_autotrade"):
+                    reason_sub = f"Auto-Trade subscription inactive ({ent.get('status', 'expired')})."
+                    self._audit("entry", "skipped", reason_sub, symbol=clean_sym, signal=signal)
+                    return {"status": "skipped", "reason": reason_sub}
+                if self.max_daily_loss_inr > 0:
+                    today_loss = db.get_today_realized_loss_inr(self.user_id)
+                    if today_loss >= self.max_daily_loss_inr:
+                        reason_dl = f"Daily loss limit reached (₹{today_loss:,.0f} >= ₹{self.max_daily_loss_inr:,.0f})."
+                        self._audit("entry", "skipped", reason_dl, symbol=clean_sym, signal=signal)
+                        return {"status": "skipped", "reason": reason_dl}
+            except Exception as e_ent:
+                logger.debug(f"Entitlement check skipped for {self.name}: {e_ent}")
+
         if not allow_during_maintenance:
             from config import is_night_maintenance_window
             if is_night_maintenance_window():
@@ -1179,6 +1221,14 @@ class SharkExchangeExecutor:
 
             if await self.has_active_trade_on_exchange(session, clean_sym, signal=signal):
                 return {"status": "skipped", "reason": f"Active trade or orders already exist on Shark for {clean_sym}"}
+
+            if self.user_id is not None and self.max_concurrent_trades > 0:
+                slot_chk = await self.get_directional_risk_slots(
+                    session, signal=signal, max_at_risk=self.max_concurrent_trades
+                )
+                if not slot_chk.get("allowed", True):
+                    self._audit("entry", "skipped", slot_chk["reason"], symbol=clean_sym, signal=signal)
+                    return {"status": "skipped", "reason": slot_chk["reason"]}
         except Exception as e:
             logger.error(f"Error checking exchange state for {clean_sym}: {e}")
 
@@ -1251,7 +1301,10 @@ class SharkExchangeExecutor:
         if is_order_accepted:
             order_id = data.get("orderId") or data.get("id") or "CONFIRMED"
             actual_cid = data.get("clientOrderId") or ""
+            used_margin_inr = round(margin_usdt * self.usd_inr_rate, 2)
             logger.info(f"SHARK ORDER PLACED SUCCESSFULLY: {clean_sym} OrderID={order_id} ClientID={actual_cid}")
+            self._was_idle = False
+            self._last_order_placed_at = time.monotonic()
             self._tp_sl_heal_lock.pop(clean_sym + "_continuation_trail", None)
             self._tp_sl_heal_lock.pop(clean_sym + "_tp1_realigned", None)
             self._session_active_symbols[clean_sym] = time.time()
@@ -1264,6 +1317,25 @@ class SharkExchangeExecutor:
                 "side": side,
                 "qty": total_qty
             }
+            self._persist_account_trade_state(
+                clean_sym,
+                side,
+                "resting",
+                client_order_id=str(actual_cid),
+                entry_price=clean_entry,
+                initial_sl=clean_sl,
+                cur_sl=clean_sl,
+                tp1=clean_tp1,
+                tp2=clean_tp2,
+                quantity=total_qty,
+            )
+            self._audit(
+                "entry",
+                "success",
+                f"Placed limit {side} @ {clean_entry}, qty={total_qty}, SL={clean_sl}, TP={clean_tp1}",
+                symbol=clean_sym,
+                signal=side,
+            )
             logger.info(f"STRICT SLOT RESERVED: {clean_sym} added to local active slots set (Total active: {len(self._session_active_symbols)})")
 
             # Send Telegram Execution Alert
@@ -1279,7 +1351,7 @@ class SharkExchangeExecutor:
                 f"<b>Asset:</b> {clean_sym} [{side}]\n"
                 f"<b>Entry Limit:</b> {format_price(clean_entry)}\n"
                 f"<b>Position Qty:</b> {total_qty}\n"
-                f"<b>Margin Used:</b> ₹{self.margin_inr:,.0f} INR (~${margin_usdt:.2f} USDT)\n"
+                f"<b>Margin Used:</b> ₹{used_margin_inr:,.0f} INR (~${margin_usdt:.2f} USDT)\n"
                 f"<b>Leverage:</b> {self.leverage}x Fixed\n"
                 f"<b>Notional:</b> ~${notional_usdt:.2f} USDT\n\n"
                 f"🎯 <b>Take-Profit Target ({r_label}):</b> {format_price(clean_tp1)} (100% Full Booking)\n"
@@ -1306,14 +1378,16 @@ class SharkExchangeExecutor:
         else:
             err_msg = str(data)
             logger.error(f"Shark order placement failed for {clean_sym} (Status {status}): {err_msg}")
+            self._audit("entry", "error", f"HTTP {status}: {err_msg}", symbol=clean_sym, signal=side)
             
             # If rejected due to insufficient margin, notify account owner + Admin CC cleanly
             if "3018" in err_msg or "Insufficient margin" in err_msg:
+                req_margin_inr = round(margin_usdt * self.usd_inr_rate, 2)
                 msg = (
                     f"⚠️ <b>SHARK AUTO-ORDER MARGIN ALERT</b>\n\n"
                     f"Signal for <b>{clean_sym}</b> [{side}] could not be executed.\n"
                     f"<b>Reason:</b> Insufficient Margin in Shark Futures Wallet.\n"
-                    f"<b>Required:</b> ₹{self.margin_inr:,.0f} INR.\n"
+                    f"<b>Required:</b> ₹{req_margin_inr:,.0f} INR.\n"
                     f"<i>Please deposit/transfer funds into your Shark Exchange Futures Wallet.</i>"
                 )
                 await self.send_alert(msg)
@@ -1393,12 +1467,10 @@ class SharkExchangeExecutor:
                 live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
                 actual_sl = enforce_sl_above_liquidation(clean_sym, fill_price, actual_sl, pos_direction, self.leverage, live_liq)
 
-                # User Directive: Dynamic target policy (2.2R for Breakdown continuation, 1.5R for standard)
+                # User Directive: Dynamic target policy (2.2R for Breakdown continuation / RunawayChase, 1.5R for standard)
                 from state import get_latest_symbol_state
                 st_entry_check = get_latest_symbol_state(clean_sym)
-                target_r = 1.5
-                if st_entry_check:
-                    target_r = float(st_entry_check.get("target_r") or (2.2 if "1H_RangeBreak" in str(st_entry_check.get("unique_key", "")) or "Squeeze" in str(st_entry_check.get("unique_key", "")) else 1.5))
+                target_r = _resolve_target_r(st_entry_check)
 
                 is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
                 trailed_tp_candidate = float((st_entry_check.get("tp1") if st_entry_check else 0) or tp1 or 0)
@@ -1613,9 +1685,21 @@ class SharkExchangeExecutor:
             }
             await self.shark_post(session, "/v1/order/place-order", emergency_tp)
 
-        # 4. Safe Telegram Fill Alert (Fires only once per unique positionId on broker)
+        # 4. Safe Telegram Fill Alert & Tenant DB State Sync (Fires only once per unique positionId on broker)
         if pos_id and pos_id not in self._notified_filled_positions:
             self._notified_filled_positions.add(pos_id)
+            self._persist_account_trade_state(
+                clean_sym,
+                direction,
+                "open",
+                entry_price=fill_price or entry,
+                initial_sl=clean_sl,
+                cur_sl=clean_sl,
+                tp1=clean_tp1,
+                tp2=target_tp2,
+                quantity=actual_qty,
+            )
+            self._audit("fill", "open", f"Filled @ {fill_price or entry}, qty={actual_qty}, SL={clean_sl}, TP={clean_tp1}", symbol=clean_sym, signal=direction)
             try:
                 bal_summary = await self.get_wallet_balance_summary(session)
                 bal_block = f"\n\n{bal_summary}" if bal_summary else ""
@@ -1984,21 +2068,26 @@ class SharkExchangeExecutor:
             logger.error(f"Error in close_position_market for {clean_sym}: {e}")
             return False
 
-    async def sweep_expired_entry_orders(self, session: aiohttp.ClientSession, max_minutes: float = 30.0) -> None:
+    async def sweep_expired_entry_orders(
+        self,
+        session: aiohttp.ClientSession,
+        max_minutes: float = 30.0,
+        pre_fetched_orders: list = None,
+    ) -> set:
         """
         EXCHANGE-NATIVE 30-MIN ORDER SWEEPER:
-        Directly queries Shark Exchange for ALL open orders across the account.
+        Directly queries Shark Exchange for ALL open orders across the account (or reuses pre_fetched_orders).
         Identifies any non-position entry limit orders created > 30 minutes ago
         and cancels them directly via DELETE /v1/order/delete-order.
-        Completely independent of local JSON state files!
         """
+        cancelled_cids: set = set()
         if not self.is_configured() or not session:
-            return
+            return cancelled_cids
 
         try:
-            all_orders = await self.get_open_orders(session)
+            all_orders = pre_fetched_orders if pre_fetched_orders is not None else await self.get_open_orders(session)
             if not all_orders:
-                return
+                return cancelled_cids
 
             now_utc = datetime.now(timezone.utc)
             for o in all_orders:
@@ -2059,6 +2148,7 @@ class SharkExchangeExecutor:
                         if cid:
                             st, res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
                             if st in (200, 201):
+                                cancelled_cids.add(str(cid))
                                 logger.info(f"EXCHANGE SWEEPER: Cancelled expired entry order {cid} for {sym} (Age: {elapsed_mins:.1f} mins)")
                                 self._pending_entry_orders.pop(sym, None)
                                 self._session_active_symbols.pop(sym, None)
@@ -2074,15 +2164,15 @@ class SharkExchangeExecutor:
                                 logger.warning(f"EXCHANGE SWEEPER: Shark returned {st} when cancelling {cid} for {sym}: {res}")
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
+        return cancelled_cids
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """
         UNIFIED LIVE EXCHANGE LIFECYCLE MONITOR:
-        1. Cancels any over-cap pending entry orders (safe cleanup — never touches TP/SL).
-        2. Sweeps expired entry limit orders (> 30 min).
+        1. Fetches live positions & orders ONCE per cycle (zero redundant open-orders hits).
+        2. Sweeps expired entry limit orders (> 30 min) using the fetched orders snapshot.
         3. Monitors live positions & TP order counts to trigger step-trailing SL on genuine TP hits.
         4. Auto-heals missing Stop-Loss or missing TP limit orders on Shark Exchange.
-        Consolidates exchange state management into a single robust method.
         """
         if not self.is_configured() or not session:
             return
@@ -2093,10 +2183,7 @@ class SharkExchangeExecutor:
             # 0. Cancel any over-cap pending entry orders (SAFE — never touches TP/SL or live positions)
             await self.cancel_over_limit_pending_orders(session)
 
-            # 1. Sweep expired entry orders
-            await self.sweep_expired_entry_orders(session, max_minutes=30.0)
-
-            # 2. Fetch live positions and orders
+            # 1. Fetch live positions and orders ONCE
             positions  = await self.get_open_positions(session)
             all_orders = await self.get_open_orders(session)
 
@@ -2106,6 +2193,16 @@ class SharkExchangeExecutor:
                     f"orders_ok={self._last_orders_fetch_ok}). Skipping iteration to protect state integrity."
                 )
                 return
+
+            self._last_sync_at = time.monotonic()
+
+            # 2. Sweep expired entry orders using already-fetched orders (no duplicate GET)
+            if all_orders:
+                swept_cids = await self.sweep_expired_entry_orders(session, max_minutes=30.0, pre_fetched_orders=all_orders)
+                if swept_cids:
+                    all_orders = [o for o in all_orders if str(o.get("clientOrderId") or "") not in swept_cids]
+
+            self._was_idle = (not positions and not all_orders and not self._known_live_positions)
 
             # Sync local in-memory active symbols with live exchange positions + open orders + recent local entries
             live_syms = {clean_contract_symbol(self.clean_sym(p)) for p in positions}
@@ -2148,11 +2245,25 @@ class SharkExchangeExecutor:
                             pos_dir = str(matched.get("positionType") or "SHORT").upper()
                             entry_p = float(matched.get("entryPrice") or 0.0)
                             qty = abs(float(matched.get("quantity") or matched.get("positionAmount") or 0.0))
-                            from state import get_latest_symbol_state
-                            st_sym = get_latest_symbol_state(c_sym)
+                            st_sym = self._load_account_symbol_state(c_sym)
                             tp1_was_hit = bool(st_sym and st_sym.get("tp1_hit"))
                             tp2_was_hit = bool(st_sym and st_sym.get("tp2_hit"))
                             be_shield_hit = bool(st_sym and (st_sym.get("be_hit_time_shield") or st_sym.get("be_hit")))
+                            self._persist_account_trade_state(
+                                c_sym,
+                                pos_dir,
+                                "closed",
+                                realized_pnl_inr=pnl_inr,
+                                entry_price=entry_p,
+                                quantity=qty,
+                            )
+                            self._audit(
+                                "close",
+                                "closed",
+                                f"Closed {c_sym} [{pos_dir}] PnL=₹{pnl_inr:,.2f}",
+                                symbol=c_sym,
+                                signal=pos_dir,
+                            )
 
                             pnl_note = ""
                             is_sl_outcome = False
@@ -2216,8 +2327,8 @@ class SharkExchangeExecutor:
                 entry_price = float(pos.get("entryPrice") or pos.get("avgPrice") or 0)
                 pos_qty     = float(pos.get("quantity")   or pos.get("positionAmount") or pos.get("amount") or 0)
 
-                # Load state entry early for fallback entry price and metadata
-                state_entry = get_latest_symbol_state(sym)
+                # Load state entry early for fallback entry price and metadata (per-tenant DB first)
+                state_entry = self._load_account_symbol_state(sym)
 
                 if entry_price <= 0:
                     pos_sz = abs(float(pos.get("positionSize") or pos.get("size") or 0))
@@ -2329,9 +2440,9 @@ class SharkExchangeExecutor:
                 # Previously, moving SL to Breakeven after 2 hours suffocated 1H/4H swing positions before they had time to reach TP1.
                 # Now, structural SL (below swing low / EMA 26) is kept intact until TP1 (70%) is genuinely hit!
 
-                # Ensure state entry is loaded
+                # Ensure state entry is loaded (per-tenant DB first)
                 if not state_entry:
-                    state_entry = get_latest_symbol_state(sym)
+                    state_entry = self._load_account_symbol_state(sym)
 
                 # Seed cache on first run
                 is_first_run = sym not in self._tp_order_count_cache
@@ -2384,23 +2495,20 @@ class SharkExchangeExecutor:
                     target_r = float(state_entry.get("target_r") or (2.2 if "1H_RangeBreak" in str(state_entry.get("unique_key", "")) or "Squeeze" in str(state_entry.get("unique_key", "")) else 1.5))
 
                 if not (state_entry and state_entry.get("tp1_hit")):
+                    updated_tp1 = None
                     if direction == "BUY":
                         if not tp1 or tp1 < (entry_price + (target_r - 0.02) * risk_step):
-                            new_tp1 = round_price(sym, entry_price + target_r * risk_step)
-                            logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [BUY]: {sym} TP1 {tp1} brought to minimum {target_r}R: {new_tp1}")
-                            tp1 = new_tp1
-                            from state import _load, _save
-                            st_map = _load()
-                            for k_st in list(st_map.keys()):
-                                if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                    st_map[k_st]["tp1"] = tp1
-                                    _save(st_map)
-                                    break
+                            updated_tp1 = round_price(sym, entry_price + target_r * risk_step)
+                            logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [BUY]: {sym} TP1 {tp1} brought to minimum {target_r}R: {updated_tp1}")
                     else:
                         if not tp1 or tp1 > (entry_price - (target_r - 0.02) * risk_step):
-                            new_tp1 = round_price(sym, entry_price - target_r * risk_step)
-                            logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [SELL]: {sym} TP1 {tp1} brought to minimum {target_r}R: {new_tp1}")
-                            tp1 = new_tp1
+                            updated_tp1 = round_price(sym, entry_price - target_r * risk_step)
+                            logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [SELL]: {sym} TP1 {tp1} brought to minimum {target_r}R: {updated_tp1}")
+                    if updated_tp1 is not None:
+                        tp1 = updated_tp1
+                        if self.account_id is not None:
+                            self._persist_account_trade_state(sym, direction, "open", tp1=tp1, quantity=pos_qty_abs)
+                        if self.user_id is None or self.account_id is None:
                             from state import _load, _save
                             st_map = _load()
                             for k_st in list(st_map.keys()):
@@ -2606,9 +2714,7 @@ class SharkExchangeExecutor:
                     (st_heal and st_heal.get("continuation_trailed"))
                     or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
                 )
-                target_r = 1.5
-                if st_heal:
-                    target_r = float(st_heal.get("target_r") or (2.2 if "1H_RangeBreak" in str(st_heal.get("unique_key", "")) or "Squeeze" in str(st_heal.get("unique_key", "")) else 1.5))
+                target_r = _resolve_target_r(st_heal)
 
                 if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_continuation_trailed and not self._tp_sl_heal_lock.get(realigned_key):
                     valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
@@ -2758,16 +2864,27 @@ class SharkExchangeExecutor:
                 except Exception as e_c:
                     logger.warning(f"Error cleaning SL after 100% TP hit for {clean_sym}: {e_c}")
 
-            # 4. Update persistent state
-            st_map = _load()
-            for k_st in list(st_map.keys()):
-                if to_shark_symbol(k_st.split("|")[0]) == clean_sym and st_map[k_st].get("shark_order_placed"):
-                    st_map[k_st]["tp1_hit"] = True
-                    st_map[k_st]["cur_sl"] = safe_trailed_sl
-                    st_map[k_st]["trail_stage"] = 0
-                    st_map[k_st]["tp1_hit_at"] = datetime.now(timezone.utc).isoformat()
-                    _save(st_map)
-                    break
+            # 4. Update persistent state (per-tenant DB + legacy primary compat)
+            if self.account_id is not None:
+                self._persist_account_trade_state(
+                    clean_sym,
+                    direction,
+                    "open",
+                    cur_sl=safe_trailed_sl,
+                    tp1_hit=True,
+                    tp1_hit_at=datetime.now(timezone.utc).isoformat(),
+                    quantity=pos_qty_abs,
+                )
+            if self.user_id is None or self.account_id is None:
+                st_map = _load()
+                for k_st in list(st_map.keys()):
+                    if to_shark_symbol(k_st.split("|")[0]) == clean_sym and st_map[k_st].get("shark_order_placed"):
+                        st_map[k_st]["tp1_hit"] = True
+                        st_map[k_st]["cur_sl"] = safe_trailed_sl
+                        st_map[k_st]["trail_stage"] = 0
+                        st_map[k_st]["tp1_hit_at"] = datetime.now(timezone.utc).isoformat()
+                        _save(st_map)
+                        break
 
             bal_summary = await self.get_wallet_balance_summary(session)
             bal_block = f"\n\n{bal_summary}" if bal_summary else ""
@@ -2832,27 +2949,139 @@ class SharkExchangeExecutor:
 
 class MultiAccountExecutor:
     """
-    Multi-Account Copy-Trading Coordinator for Shark Exchange.
-    Wraps multiple SharkExchangeExecutor instances (Account 1, Account 2, etc.)
-    and executes trades, bracket orders, and live order management concurrently.
+    Multi-Tenant Copy-Trading Coordinator for Shark Exchange.
+    Seeds legacy env accounts into encrypted SaaS database and dynamically manages
+    all subscribed & enabled customer accounts with bounded execution concurrency.
     """
     def __init__(self):
         self.accounts: list[SharkExchangeExecutor] = []
+        self._max_concurrency: int = int(os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "10"))
         self._init_accounts()
 
     def _init_accounts(self):
-        from config import get_shark_accounts
-        configs = get_shark_accounts()
-        self.accounts = [
-            SharkExchangeExecutor(
-                name=cfg.get("name", f"Account_{i+1}"),
-                api_key=cfg.get("api_key"),
-                api_secret=cfg.get("api_secret"),
-                telegram_chat_id=cfg.get("telegram_chat_id")
+        from config import get_shark_accounts, TELEGRAM_CHAT_ID
+        db = get_saas_db()
+        admin_email = (os.getenv("ADMIN_EMAIL") or "admin@alphasniper.in").strip().lower()
+        admin_pw = (os.getenv("ADMIN_PASSWORD") or "Admin@AlphaSniper2026!").strip()
+        legacy_subs_file = "/data/user_subscriptions.json" if os.path.isdir("/data") else "user_subscriptions.json"
+        try:
+            db.seed_legacy_state(
+                admin_email=admin_email,
+                admin_password=admin_pw,
+                admin_tg_id=str(TELEGRAM_CHAT_ID or "").strip() or None,
+                legacy_accounts=get_shark_accounts(),
+                legacy_subscribers_file=legacy_subs_file,
             )
-            for i, cfg in enumerate(configs)
-        ]
-        logger.info(f"🚀 MultiAccountExecutor initialized with {len(self.accounts)} active account(s): {[a.name for a in self.accounts]}")
+        except Exception as e_seed:
+            logger.warning(f"Legacy SaaS seed note: {e_seed}")
+        self.reload_accounts()
+
+    def reload_accounts(self) -> None:
+        """Reloads active exchange accounts from encrypted SaaS database.
+        Accounts with expired/inactive subscriptions are unloaded automatically unless
+        they still hold an open/resting position that needs SL/TP bracket protection.
+        """
+        db = get_saas_db()
+        rows = db.get_all_configured_accounts(include_secrets=True, only_enabled=False)
+        existing_by_id = {acc.account_id: acc for acc in self.accounts if acc.account_id is not None}
+        loaded: list[SharkExchangeExecutor] = []
+        for row in rows:
+            acc_id = row["id"]
+            if not row.get("bot_enabled"):
+                continue
+            if not row.get("autotrade_allowed") and not db.has_open_or_resting_trades(acc_id):
+                continue
+            prev = existing_by_id.get(acc_id)
+            ex_obj = SharkExchangeExecutor(
+                name=row.get("label") or row.get("full_name") or f"Account_{acc_id}",
+                api_key=row.get("api_key", ""),
+                api_secret=row.get("api_secret", ""),
+                telegram_chat_id=row.get("telegram_chat_id"),
+                user_id=row.get("user_id"),
+                account_id=acc_id,
+                exchange=row.get("exchange", "shark"),
+                margin_mode=row.get("margin_mode", "pct"),
+                risk_pct=row.get("risk_pct", 0.02),
+                fixed_margin_inr=row.get("fixed_margin_inr", 1500.0),
+                leverage=row.get("leverage", 10),
+                max_concurrent_trades=row.get("max_concurrent_trades", 5),
+                max_daily_loss_inr=row.get("max_daily_loss_inr", 0.0),
+            )
+            if prev:
+                ex_obj._tp_order_count_cache = prev._tp_order_count_cache
+                ex_obj._tp_sl_heal_lock = prev._tp_sl_heal_lock
+                ex_obj._known_live_positions = prev._known_live_positions
+                ex_obj._notified_closed_ids = prev._notified_closed_ids
+                ex_obj._notified_filled_positions = prev._notified_filled_positions
+                ex_obj._session_active_symbols = prev._session_active_symbols
+                ex_obj._pending_entry_orders = prev._pending_entry_orders
+                ex_obj._leverage_confirmed = prev._leverage_confirmed
+                ex_obj._last_sync_at = prev._last_sync_at
+                ex_obj._was_idle = prev._was_idle
+                ex_obj._last_order_placed_at = prev._last_order_placed_at
+            loaded.append(ex_obj)
+
+        if not rows:
+            from config import get_shark_accounts
+            loaded = [
+                SharkExchangeExecutor(
+                    name=cfg.get("name", f"Account_{i+1}"),
+                    api_key=cfg.get("api_key"),
+                    api_secret=cfg.get("api_secret"),
+                    telegram_chat_id=cfg.get("telegram_chat_id"),
+                )
+                for i, cfg in enumerate(get_shark_accounts())
+            ]
+        self.accounts = loaded
+        logger.info(f"🚀 MultiAccountExecutor loaded {len(self.accounts)} active account(s): {[a.name for a in self.accounts]}")
+
+    def get_account_by_user_id(self, user_id: int) -> SharkExchangeExecutor:
+        for acc in self.accounts:
+            if acc.user_id == int(user_id):
+                return acc
+        # Load even if bot_enabled is paused so user can still view portfolio & wallet
+        rows = get_saas_db().get_user_exchange_accounts(int(user_id), include_secrets=True)
+        if rows:
+            r = rows[0]
+            return SharkExchangeExecutor(
+                name=r.get("label") or r.get("full_name") or f"User_{user_id}",
+                api_key=r.get("api_key", ""),
+                api_secret=r.get("api_secret", ""),
+                telegram_chat_id=r.get("telegram_chat_id"),
+                user_id=r.get("user_id"),
+                account_id=r.get("id"),
+                exchange=r.get("exchange", "shark"),
+                margin_mode=r.get("margin_mode", "pct"),
+                risk_pct=r.get("risk_pct", 0.02),
+                fixed_margin_inr=r.get("fixed_margin_inr", 1500.0),
+                leverage=r.get("leverage", 10),
+                max_concurrent_trades=r.get("max_concurrent_trades", 5),
+                max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
+            )
+        return None
+
+    def get_account_by_id(self, account_id: int) -> SharkExchangeExecutor:
+        for acc in self.accounts:
+            if acc.account_id == int(account_id):
+                return acc
+        r = get_saas_db().get_exchange_account(int(account_id), include_secrets=True)
+        if r:
+            return SharkExchangeExecutor(
+                name=r.get("label") or r.get("full_name") or f"Account_{account_id}",
+                api_key=r.get("api_key", ""),
+                api_secret=r.get("api_secret", ""),
+                telegram_chat_id=r.get("telegram_chat_id"),
+                user_id=r.get("user_id"),
+                account_id=r.get("id"),
+                exchange=r.get("exchange", "shark"),
+                margin_mode=r.get("margin_mode", "pct"),
+                risk_pct=r.get("risk_pct", 0.02),
+                fixed_margin_inr=r.get("fixed_margin_inr", 1500.0),
+                leverage=r.get("leverage", 10),
+                max_concurrent_trades=r.get("max_concurrent_trades", 5),
+                max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
+            )
+        return None
 
     @property
     def primary(self) -> SharkExchangeExecutor:
@@ -2978,14 +3207,17 @@ class MultiAccountExecutor:
 
         logger.info(f"⚡ MULTI-ACCOUNT DISPATCH: Executing {symbol} [{signal}] across {len(configured_accs)} account(s): {[a.name for a in configured_accs]}")
 
-        tasks = [
-            acc.execute_signal_trade(
-                session, symbol, signal, entry, sl, tp1, tp2,
-                tp3=tp3, aligned_count=aligned_count, adx=adx,
-                allow_during_maintenance=allow_during_maintenance,
-            )
-            for acc in configured_accs
-        ]
+        sem = asyncio.Semaphore(max(1, self._max_concurrency))
+
+        async def _run_acc(acc_obj):
+            async with sem:
+                return await acc_obj.execute_signal_trade(
+                    session, symbol, signal, entry, sl, tp1, tp2,
+                    tp3=tp3, aligned_count=aligned_count, adx=adx,
+                    allow_during_maintenance=allow_during_maintenance,
+                )
+
+        tasks = [_run_acc(acc) for acc in configured_accs]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         account_results = []
@@ -3046,11 +3278,22 @@ class MultiAccountExecutor:
         }
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
-        """Monitors, heals, and trails orders across ALL accounts concurrently."""
-        tasks = [
-            acc.sync_and_manage_live_orders(session)
-            for acc in self.accounts if acc.is_configured()
-        ]
+        """Monitors, heals, and trails orders across ALL accounts with bounded concurrency & idle throttling."""
+        sem = asyncio.Semaphore(max(1, self._max_concurrency))
+        idle_interval = max(5.0, float(os.getenv("SHARK_IDLE_SYNC_INTERVAL_SECONDS", "20")))
+        now_m = time.monotonic()
+
+        async def _sync_one(acc_obj):
+            if (
+                acc_obj._was_idle
+                and (now_m - acc_obj._last_sync_at) < idle_interval
+                and (now_m - acc_obj._last_order_placed_at) > 60.0
+            ):
+                return
+            async with sem:
+                return await acc_obj.sync_and_manage_live_orders(session)
+
+        tasks = [_sync_one(acc) for acc in self.accounts if acc.is_configured()]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 

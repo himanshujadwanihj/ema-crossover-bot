@@ -1,0 +1,314 @@
+"""
+saas_worker.py — Decoupled Multi-Tenant Signal Fan-Out Queue & Background Execution Worker.
+
+Prevents hundreds of customer broker calls from blocking the 1-minute market scanner loop.
+Enforces bounded concurrency, per-user error isolation, and audit logging.
+"""
+
+import os
+import asyncio
+import logging
+from typing import Any, Dict, List, Optional
+
+import aiohttp
+
+logger = logging.getLogger("saas_worker")
+
+MAX_EXECUTION_CONCURRENCY = int(os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "10"))
+
+
+class SignalFanoutWorker:
+    """Async background queue that processes ranked trade candidate batches across active tenants."""
+
+    def __init__(self, max_queue_size: int = 200):
+        self._queue: Optional[asyncio.Queue] = None
+        self._task: Optional[asyncio.Task] = None
+        self._expiry_task: Optional[asyncio.Task] = None
+        self._payment_task: Optional[asyncio.Task] = None
+        self._max_queue_size = max_queue_size
+        self._running = False
+        self._processed_batches = 0
+        self._last_error = ""
+
+    def ensure_started(self, session: aiohttp.ClientSession) -> None:
+        if self._queue is None:
+            self._queue = asyncio.Queue(maxsize=self._max_queue_size)
+        if not self._running or self._task is None or self._task.done():
+            self._running = True
+            self._task = asyncio.create_task(self._worker_loop(session))
+            logger.info("🚀 SaaS Signal Fan-Out Worker started.")
+        if self._expiry_task is None or self._expiry_task.done():
+            self._expiry_task = asyncio.create_task(self._expiry_watcher_loop())
+            logger.info("⏱️ SaaS Subscription Expiry Watcher started.")
+        if self._payment_task is None or self._payment_task.done():
+            self._payment_task = asyncio.create_task(self._payment_watcher_loop(session))
+            logger.info("💳 SaaS Background Payment Verifier started.")
+
+    async def stop(self) -> None:
+        self._running = False
+        for t in (self._task, self._expiry_task, self._payment_task):
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+
+    async def _payment_watcher_loop(self, session: aiohttp.ClientSession) -> None:
+        interval = max(10, int(os.getenv("SAAS_PAYMENT_POLL_INTERVAL_SECONDS", "15")))
+        while self._running:
+            try:
+                await process_pending_payments(session)
+            except asyncio.CancelledError:
+                break
+            except Exception as e_pay:
+                logger.warning(f"Background payment verifier error: {e_pay}")
+            await asyncio.sleep(interval)
+
+    async def _expiry_watcher_loop(self) -> None:
+        interval = max(15, int(os.getenv("SAAS_EXPIRY_CHECK_INTERVAL_SECONDS", "60")))
+        while self._running:
+            try:
+                await process_subscription_expiries()
+            except asyncio.CancelledError:
+                break
+            except Exception as e_exp:
+                logger.warning(f"Subscription expiry watcher error: {e_exp}")
+            await asyncio.sleep(interval)
+
+    async def enqueue_batch(
+        self,
+        candidates: List[Dict[str, Any]],
+        notify_rejection_cb=None,
+    ) -> bool:
+        if not candidates:
+            return False
+        if self._queue is None:
+            self._queue = asyncio.Queue(maxsize=self._max_queue_size)
+        if self._queue.full():
+            logger.warning("SaaS signal queue full; dropping oldest item to prioritize fresh signals.")
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except Exception:
+                pass
+        await self._queue.put({
+            "candidates": list(candidates),
+            "notify_rejection_cb": notify_rejection_cb,
+        })
+        return True
+
+    def get_metrics(self) -> Dict[str, Any]:
+        return {
+            "running": self._running,
+            "queue_depth": self._queue.qsize() if self._queue else 0,
+            "processed_batches": self._processed_batches,
+            "last_error": self._last_error,
+        }
+
+    async def _worker_loop(self, session: aiohttp.ClientSession) -> None:
+        while self._running:
+            try:
+                job = await self._queue.get()
+                try:
+                    await dispatch_candidate_batch(
+                        session=session,
+                        top_candidates=job["candidates"],
+                        notify_rejection_cb=job.get("notify_rejection_cb"),
+                    )
+                    self._processed_batches += 1
+                except Exception as e_job:
+                    self._last_error = str(e_job)
+                    logger.error(f"SaaS worker batch error: {e_job}", exc_info=True)
+                finally:
+                    self._queue.task_done()
+            except asyncio.CancelledError:
+                break
+            except Exception as e_loop:
+                self._last_error = str(e_loop)
+                logger.error(f"SaaS worker loop error: {e_loop}")
+                await asyncio.sleep(2.0)
+
+
+async def process_pending_payments(session: Optional[aiohttp.ClientSession] = None) -> List[Dict[str, Any]]:
+    """
+    Background payment verifier: checks pending Razorpay / Stripe checkouts,
+    grants the paid plan automatically on verification, reloads executor accounts,
+    and sends a Telegram activation confirmation with setup link.
+    """
+    from saas_db import get_saas_db
+    from billing import verify_checkout_session_status, notify_plan_activated_telegram
+    from executor import executor
+
+    db = get_saas_db()
+    pending = db.get_pending_checkout_sessions()
+    if not pending:
+        return []
+
+    activated: List[Dict[str, Any]] = []
+    own_session = False
+    if session is None:
+        session = aiohttp.ClientSession()
+        own_session = True
+
+    try:
+        for row in pending:
+            try:
+                res = await verify_checkout_session_status(session, row)
+                if res.get("status") == "activated":
+                    activated.append(res)
+            except Exception as e_chk:
+                logger.warning(f"Pending checkout verify error ({row.get('reference_id')}): {e_chk}")
+    finally:
+        if own_session:
+            await session.close()
+
+    if activated:
+        executor.reload_accounts()
+        for act in activated:
+            await notify_plan_activated_telegram(act["user_id"], act["plan_code"])
+        logger.info(f"Background verifier activated {len(activated)} paid subscription(s).")
+    return activated
+
+
+async def process_subscription_expiries() -> List[Dict[str, Any]]:
+    """
+    Checks for lapsed subscriptions, stops auto-trading automatically by reloading
+    MultiAccountExecutor, and notifies affected users on Telegram once.
+    """
+    from saas_db import get_saas_db
+    from executor import executor
+
+    db = get_saas_db()
+    expired_users = db.expire_lapsed_subscriptions()
+    if not expired_users:
+        return []
+
+    executor.reload_accounts()
+    base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    portal_url = f"{base_url}/portal" if base_url else "/portal"
+
+    for u in expired_users:
+        tg_cid = (u.get("telegram_chat_id") or "").strip()
+        if not tg_cid:
+            continue
+        msg = (
+            f"⏸️ <b>SUBSCRIPTION EXPIRED — AUTO-TRADING STOPPED</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Your <b>{u.get('plan_code')}</b> plan has ended.\n\n"
+            f"• <b>New Auto-Trades:</b> Stopped automatically\n"
+            f"• <b>Open Positions (if any):</b> SL/TP protection stays active until closed\n"
+            f"• <b>Renew anytime:</b> {portal_url}"
+        )
+        try:
+            from telegram_bot import send_text_to_chat
+            await send_text_to_chat(tg_cid, msg)
+        except Exception as e_tg:
+            logger.debug(f"Could not send expiry notice to Telegram {tg_cid}: {e_tg}")
+
+    logger.info(f"Processed {len(expired_users)} lapsed subscription(s); auto-trading halted for expired accounts.")
+    return expired_users
+
+
+async def dispatch_candidate_batch(
+    session: aiohttp.ClientSession,
+    top_candidates: List[Dict[str, Any]],
+    notify_rejection_cb=None,
+) -> List[Dict[str, Any]]:
+    """
+    Executes a ranked batch of signal candidates through MultiAccountExecutor
+    with per-account concurrency bounds and audit recording.
+    """
+    from executor import executor, to_shark_symbol
+    from state import update_trade_progress, _make_key
+
+    executor.reload_accounts()
+    results_summary: List[Dict[str, Any]] = []
+    batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
+
+    for cand in top_candidates:
+        sym = cand["symbol"]
+        sig = cand["signal"]
+        stars = cand.get("aligned_count", 0)
+        cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
+
+        # Continuation check on primary account for batch logging; per-account trail vs entry
+        # is evaluated independently inside MultiAccountExecutor & SharkExchangeExecutor.
+        active_pos = await executor.get_open_position(session, sym)
+        is_same_dir_continuation = False
+        if active_pos:
+            pos_qty = abs(float(active_pos.get("quantity") or active_pos.get("positionAmount") or 0))
+            if pos_qty > 0:
+                pos_dir_raw = str(active_pos.get("positionType") or active_pos.get("positionSide") or active_pos.get("side") or "").upper()
+                pos_dir = "BUY" if pos_dir_raw in ("LONG", "BUY") else "SELL"
+                if pos_dir == cand_dir:
+                    is_same_dir_continuation = True
+
+        if not is_same_dir_continuation:
+            slot_info = await executor.get_directional_risk_slots(
+                session,
+                signal=sig,
+                max_at_risk=5,
+                batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+            )
+            if not slot_info["allowed"]:
+                basket_reason = slot_info["reason"]
+                logger.info(f"Skipping {sym} — {basket_reason}")
+                if notify_rejection_cb:
+                    await notify_rejection_cb(sym, sig, basket_reason, cand=cand)
+                results_summary.append({"symbol": sym, "status": "skipped", "reason": basket_reason})
+                continue
+
+        if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):
+            dup_reason = f"Active trade or resting order already exists on Shark Exchange for {sym}."
+            logger.info(f"Skipping {sym} — {dup_reason}")
+            if notify_rejection_cb:
+                await notify_rejection_cb(sym, sig, dup_reason, cand=cand)
+            results_summary.append({"symbol": sym, "status": "skipped", "reason": dup_reason})
+            continue
+
+        try:
+            shark_res = await executor.execute_signal_trade(
+                session,
+                sym,
+                sig,
+                cand["entry"],
+                cand["sl"],
+                cand["tp1"],
+                cand["tp2"],
+                aligned_count=stars,
+                adx=cand.get("adx"),
+            )
+        except Exception as e_exec:
+            logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
+            if notify_rejection_cb:
+                await notify_rejection_cb(sym, sig, f"Broker Exception: {e_exec}", cand=cand)
+            results_summary.append({"symbol": sym, "status": "error", "reason": str(e_exec)})
+            continue
+
+        results_summary.append({"symbol": sym, **(shark_res if isinstance(shark_res, dict) else {"status": "unknown"})})
+
+        if shark_res and shark_res.get("status") in ("success", "partial_success"):
+            sh_sym = to_shark_symbol(sym)
+            if sh_sym not in batch_submitted_by_dir[cand_dir]:
+                batch_submitted_by_dir[cand_dir].append(sh_sym)
+            state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
+            t_qty = shark_res.get("total_qty", 0)
+            update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
+            failed_accs = shark_res.get("failed_accounts") or []
+            real_failures = [
+                f for f in failed_accs if "already exists" not in str(f.get("reason", "")).lower()
+            ]
+            if real_failures and notify_rejection_cb:
+                part_reason = " | ".join(f"{f['account']}: {f['reason']}" for f in real_failures)
+                await notify_rejection_cb(sym, sig, f"Partial Account Rejection: {part_reason}", cand=cand)
+        elif shark_res and shark_res.get("status") in ("skipped", "error") and notify_rejection_cb:
+            fail_reason = shark_res.get("reason", "Broker execution rejected")
+            await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
+
+        await asyncio.sleep(1.5)
+
+    return results_summary
+
+
+signal_worker = SignalFanoutWorker()

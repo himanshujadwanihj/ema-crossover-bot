@@ -1,0 +1,1195 @@
+"""
+saas_db.py — Multi-tenant SQLite WAL database for AlphaSniper SaaS Commercial Platform.
+
+Manages:
+- Users (Email/Password + Telegram identity + Admin/Customer roles)
+- Subscriptions & entitlements (Free Trial, Signals Only, Auto-Trade Pro, Quarterly, Enterprise)
+- Encrypted Exchange Accounts (Shark Exchange + extensible multi-exchange schema)
+- Per-user / per-account position & bracket state (eliminates global JSON collision)
+- Execution & rejection audit logs per customer
+- Idempotent payment webhook ledger
+- Global admin platform settings (kill switch)
+"""
+
+import os
+import json
+import sqlite3
+import logging
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+from typing import Optional, List, Dict, Any
+
+from saas_security import get_vault, hash_password, mask_secret
+
+logger = logging.getLogger("saas_db")
+
+
+def default_db_path() -> str:
+    env_path = (os.getenv("SAAS_DB_PATH") or "").strip()
+    if env_path:
+        return env_path
+    if os.path.isdir("/data"):
+        return "/data/saas_platform.db"
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_dir, "saas_platform.db")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(ts_str: Optional[str]) -> Optional[datetime]:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
+    "free_trial": {
+        "name": "7-Day Signals Trial",
+        "signals": True,
+        "autotrade": False,
+        "max_accounts": 0,
+        "duration_days": 7,
+        "price_inr": 0,
+        "price_usd": 0,
+    },
+    "signals_monthly": {
+        "name": "Signals Only (Monthly)",
+        "signals": True,
+        "autotrade": False,
+        "max_accounts": 0,
+        "duration_days": 30,
+        "price_inr": 1000,
+        "price_usd": 12,
+    },
+    "autotrade_monthly": {
+        "name": "Auto-Trade Monthly (1 Account)",
+        "signals": True,
+        "autotrade": True,
+        "max_accounts": 1,
+        "duration_days": 30,
+        "price_inr": 1800,
+        "price_usd": 22,
+    },
+    "autotrade_quarterly": {
+        "name": "Auto-Trade Quarterly (1 Account)",
+        "signals": True,
+        "autotrade": True,
+        "max_accounts": 1,
+        "duration_days": 90,
+        "price_inr": 4800,
+        "price_usd": 58,
+    },
+    "autotrade_yearly": {
+        "name": "Auto-Trade Yearly (1 Account)",
+        "signals": True,
+        "autotrade": True,
+        "max_accounts": 1,
+        "duration_days": 365,
+        "price_inr": 16800,
+        "price_usd": 199,
+    },
+}
+
+PUBLIC_PLAN_CODES = ("signals_monthly", "autotrade_monthly", "autotrade_quarterly", "autotrade_yearly")
+
+
+class SaaSStore:
+    """Thread-safe multi-tenant persistence layer backed by SQLite WAL."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or default_db_path()
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self):
+        os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            with self._connect() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT UNIQUE,
+                        password_hash TEXT,
+                        full_name TEXT NOT NULL DEFAULT '',
+                        role TEXT NOT NULL DEFAULT 'customer',
+                        telegram_chat_id TEXT UNIQUE,
+                        telegram_username TEXT DEFAULT '',
+                        referred_by TEXT DEFAULT '',
+                        shark_uid TEXT DEFAULT '',
+                        affiliate_status TEXT DEFAULT 'pending',
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS subscriptions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+                        plan_code TEXT NOT NULL DEFAULT 'free_trial',
+                        status TEXT NOT NULL DEFAULT 'trialing',
+                        provider TEXT NOT NULL DEFAULT 'manual',
+                        provider_customer_id TEXT DEFAULT '',
+                        provider_sub_id TEXT DEFAULT '',
+                        starts_at TEXT NOT NULL,
+                        valid_until TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS exchange_accounts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        label TEXT NOT NULL DEFAULT 'Shark Main',
+                        exchange TEXT NOT NULL DEFAULT 'shark',
+                        encrypted_api_key TEXT NOT NULL,
+                        encrypted_api_secret TEXT NOT NULL,
+                        api_key_masked TEXT NOT NULL DEFAULT '',
+                        bot_enabled INTEGER NOT NULL DEFAULT 1,
+                        margin_mode TEXT NOT NULL DEFAULT 'pct',
+                        risk_pct REAL NOT NULL DEFAULT 0.02,
+                        fixed_margin_inr REAL NOT NULL DEFAULT 1500.0,
+                        leverage INTEGER NOT NULL DEFAULT 10,
+                        max_concurrent_trades INTEGER NOT NULL DEFAULT 5,
+                        max_daily_loss_inr REAL NOT NULL DEFAULT 0.0,
+                        last_test_status TEXT DEFAULT '',
+                        last_test_message TEXT DEFAULT '',
+                        last_tested_at TEXT DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS user_trade_states (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        account_id INTEGER NOT NULL REFERENCES exchange_accounts(id) ON DELETE CASCADE,
+                        symbol TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'resting',
+                        client_order_id TEXT DEFAULT '',
+                        entry_price REAL DEFAULT 0.0,
+                        initial_sl REAL DEFAULT 0.0,
+                        cur_sl REAL DEFAULT 0.0,
+                        tp1 REAL DEFAULT 0.0,
+                        tp2 REAL DEFAULT 0.0,
+                        tp1_hit INTEGER NOT NULL DEFAULT 0,
+                        tp1_hit_at TEXT DEFAULT '',
+                        quantity REAL DEFAULT 0.0,
+                        realized_pnl_inr REAL DEFAULT 0.0,
+                        opened_at TEXT NOT NULL,
+                        closed_at TEXT DEFAULT '',
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_uts_lookup
+                        ON user_trade_states(account_id, symbol, status);
+
+                    CREATE TABLE IF NOT EXISTS execution_audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        account_id INTEGER,
+                        symbol TEXT DEFAULT '',
+                        signal TEXT DEFAULT '',
+                        action TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_audit_user_created
+                        ON execution_audit_logs(user_id, created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS payment_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        provider TEXT NOT NULL,
+                        event_id TEXT NOT NULL UNIQUE,
+                        user_id INTEGER,
+                        plan_code TEXT DEFAULT '',
+                        amount_minor INTEGER DEFAULT 0,
+                        currency TEXT DEFAULT 'INR',
+                        status TEXT NOT NULL,
+                        raw_payload TEXT DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS checkout_sessions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        plan_code TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        reference_id TEXT NOT NULL UNIQUE,
+                        checkout_url TEXT DEFAULT '',
+                        amount_minor INTEGER DEFAULT 0,
+                        currency TEXT DEFAULT 'INR',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_cs_status
+                        ON checkout_sessions(status, created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS platform_settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                # Non-destructive column upgrades for existing SQLite databases
+                for col_sql in (
+                    "ALTER TABLE users ADD COLUMN referred_by TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN shark_uid TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN affiliate_status TEXT DEFAULT 'pending'",
+                ):
+                    try:
+                        conn.execute(col_sql)
+                    except sqlite3.OperationalError:
+                        pass
+
+    # ── Platform Settings (Kill Switch, Egress Config, Affiliate Config) ────────
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM platform_settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO platform_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), now),
+            )
+
+    def is_global_trading_paused(self) -> bool:
+        return self.get_setting("global_trading_paused", "false").lower() in ("1", "true", "yes")
+
+    def set_global_trading_paused(self, paused: bool) -> None:
+        self.set_setting("global_trading_paused", "true" if paused else "false")
+
+    def get_affiliate_config(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM platform_settings WHERE key IN ('shark_affiliate_url', 'shark_affiliate_code', 'require_shark_uid')"
+            ).fetchall()
+            stored = {r["key"]: r["value"] for r in rows}
+        url = stored["shark_affiliate_url"].strip() if "shark_affiliate_url" in stored else (os.getenv("SHARK_AFFILIATE_URL") or "").strip()
+        code = stored["shark_affiliate_code"].strip() if "shark_affiliate_code" in stored else (os.getenv("SHARK_AFFILIATE_CODE") or "").strip()
+        req_raw = stored["require_shark_uid"] if "require_shark_uid" in stored else (os.getenv("SAAS_REQUIRE_SHARK_UID") or "false")
+        return {
+            "shark_affiliate_url": url,
+            "shark_affiliate_code": code,
+            "require_shark_uid": str(req_raw).lower() in ("1", "true", "yes"),
+        }
+
+    def set_affiliate_config(
+        self,
+        shark_affiliate_url: Optional[str] = None,
+        shark_affiliate_code: Optional[str] = None,
+        require_shark_uid: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if shark_affiliate_url is not None:
+            self.set_setting("shark_affiliate_url", shark_affiliate_url.strip())
+        if shark_affiliate_code is not None:
+            self.set_setting("shark_affiliate_code", shark_affiliate_code.strip())
+        if require_shark_uid is not None:
+            self.set_setting("require_shark_uid", "true" if require_shark_uid else "false")
+        return self.get_affiliate_config()
+
+    # ── Users & Auth ───────────────────────────────────────────────────────────
+    def create_user(
+        self,
+        email: Optional[str] = None,
+        password: Optional[str] = None,
+        full_name: str = "",
+        role: str = "customer",
+        telegram_chat_id: Optional[str] = None,
+        telegram_username: str = "",
+        default_plan: str = "free_trial",
+        trial_days: int = 7,
+        referred_by: str = "",
+        shark_uid: str = "",
+    ) -> Dict[str, Any]:
+        now = _utc_now_iso()
+        norm_email = email.strip().lower() if email else None
+        tg_cid = str(telegram_chat_id).strip() if telegram_chat_id else None
+        pw_hash = hash_password(password) if password else ""
+        aff_status = "verified" if role == "admin" else "pending"
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO users (email, password_hash, full_name, role, telegram_chat_id, telegram_username, referred_by, shark_uid, affiliate_status, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    norm_email,
+                    pw_hash,
+                    full_name.strip(),
+                    role,
+                    tg_cid,
+                    telegram_username.strip(),
+                    (referred_by or "").strip()[:64],
+                    (shark_uid or "").strip()[:64],
+                    aff_status,
+                    now,
+                    now,
+                ),
+            )
+            uid = cur.lastrowid
+            valid_until = (datetime.now(timezone.utc) + timedelta(days=max(0, int(trial_days)))).isoformat()
+            sub_status = "active" if default_plan != "free_trial" else "trialing"
+            conn.execute(
+                """
+                INSERT INTO subscriptions (user_id, plan_code, status, provider, starts_at, valid_until, updated_at)
+                VALUES (?, ?, ?, 'manual', ?, ?, ?)
+                """,
+                (uid, default_plan, sub_status, now, valid_until, now),
+            )
+        return self.get_user_by_id(uid)
+
+    def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_email(self, email: str) -> Optional[Dict[str, Any]]:
+        if not email:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_telegram(self, telegram_chat_id: str) -> Optional[Dict[str, Any]]:
+        if not telegram_chat_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE telegram_chat_id = ?", (str(telegram_chat_id).strip(),)).fetchone()
+            return dict(row) if row else None
+
+    def update_user_profile(
+        self,
+        user_id: int,
+        full_name: Optional[str] = None,
+        telegram_chat_id: Optional[str] = None,
+        telegram_username: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        shark_uid: Optional[str] = None,
+        affiliate_status: Optional[str] = None,
+        referred_by: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = _utc_now_iso()
+        fields = ["updated_at = ?"]
+        vals: List[Any] = [now]
+        if full_name is not None:
+            fields.append("full_name = ?")
+            vals.append(full_name.strip())
+        if telegram_chat_id is not None:
+            fields.append("telegram_chat_id = ?")
+            vals.append(str(telegram_chat_id).strip() or None)
+        if telegram_username is not None:
+            fields.append("telegram_username = ?")
+            vals.append(telegram_username.strip())
+        if is_active is not None:
+            fields.append("is_active = ?")
+            vals.append(1 if is_active else 0)
+        if shark_uid is not None:
+            fields.append("shark_uid = ?")
+            vals.append(str(shark_uid).strip()[:64])
+        if affiliate_status is not None:
+            norm_aff = str(affiliate_status).strip().lower()
+            if norm_aff in ("pending", "verified", "direct"):
+                fields.append("affiliate_status = ?")
+                vals.append(norm_aff)
+        if referred_by is not None:
+            fields.append("referred_by = ?")
+            vals.append(str(referred_by).strip()[:64])
+        vals.append(int(user_id))
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", vals)
+        return self.get_user_by_id(user_id)
+
+    def reset_user_password(self, user_id: int, new_password: str) -> Optional[Dict[str, Any]]:
+        if not new_password or len(new_password) < 6:
+            raise ValueError("Password must be at least 6 characters.")
+        now = _utc_now_iso()
+        pw_hash = hash_password(new_password)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (pw_hash, now, int(user_id)),
+            )
+            if cur.rowcount <= 0:
+                return None
+        return self.get_user_by_id(user_id)
+
+    def ensure_admin_user(
+        self,
+        email: str,
+        password: str,
+        telegram_chat_id: Optional[str] = None,
+        full_name: str = "Master Admin",
+    ) -> Dict[str, Any]:
+        existing = self.get_user_by_email(email)
+        if not existing and telegram_chat_id:
+            existing = self.get_user_by_telegram(telegram_chat_id)
+        if existing:
+            if existing.get("role") != "admin":
+                with self._lock, self._connect() as conn:
+                    conn.execute("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?", (_utc_now_iso(), existing["id"]))
+            return self.get_user_by_id(existing["id"])
+        return self.create_user(
+            email=email,
+            password=password,
+            full_name=full_name,
+            role="admin",
+            telegram_chat_id=telegram_chat_id,
+            default_plan="autotrade_yearly",
+            trial_days=3650,
+        )
+
+    # ── Subscriptions & Entitlements ───────────────────────────────────────────
+    def get_subscription(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (int(user_id),)).fetchone()
+            return dict(row) if row else None
+
+    def set_subscription(
+        self,
+        user_id: int,
+        plan_code: str,
+        status: str = "active",
+        provider: str = "manual",
+        duration_days: Optional[int] = None,
+        valid_until_iso: Optional[str] = None,
+        provider_customer_id: str = "",
+        provider_sub_id: str = "",
+    ) -> Dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        plan_meta = PLAN_ENTITLEMENTS.get(plan_code, PLAN_ENTITLEMENTS["signals_monthly"])
+        days = duration_days if duration_days is not None else int(plan_meta["duration_days"])
+
+        existing = self.get_subscription(user_id)
+        if valid_until_iso:
+            vu_iso = valid_until_iso
+        else:
+            base_dt = now_dt
+            if existing and existing.get("status") in ("active", "trialing") and status == "active":
+                prev_end = _parse_iso(existing.get("valid_until"))
+                if prev_end and prev_end > now_dt and existing.get("plan_code") == plan_code:
+                    base_dt = prev_end
+            vu_iso = (base_dt + timedelta(days=days)).isoformat()
+
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO subscriptions (user_id, plan_code, status, provider, provider_customer_id, provider_sub_id, starts_at, valid_until, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    plan_code = excluded.plan_code,
+                    status = excluded.status,
+                    provider = excluded.provider,
+                    provider_customer_id = CASE WHEN excluded.provider_customer_id != '' THEN excluded.provider_customer_id ELSE subscriptions.provider_customer_id END,
+                    provider_sub_id = CASE WHEN excluded.provider_sub_id != '' THEN excluded.provider_sub_id ELSE subscriptions.provider_sub_id END,
+                    valid_until = excluded.valid_until,
+                    updated_at = excluded.updated_at
+                """,
+                (int(user_id), plan_code, status, provider, provider_customer_id, provider_sub_id, now, vu_iso, now),
+            )
+        return self.get_subscription(user_id)
+
+    def get_entitlements(self, user_id: int) -> Dict[str, Any]:
+        user = self.get_user_by_id(user_id)
+        if not user or not user.get("is_active", 1):
+            return {"has_signals": False, "has_autotrade": False, "plan_code": "none", "status": "disabled", "valid_until": None, "days_left": 0, "max_accounts": 0}
+        if user.get("role") == "admin":
+            return {"has_signals": True, "has_autotrade": True, "plan_code": "autotrade_yearly", "plan_name": "Master Admin", "status": "active", "valid_until": None, "days_left": 9999, "max_accounts": 10}
+
+        sub = self.get_subscription(user_id)
+        if not sub:
+            return {"has_signals": False, "has_autotrade": False, "plan_code": "none", "status": "none", "valid_until": None, "days_left": 0, "max_accounts": 0}
+
+        now_dt = datetime.now(timezone.utc)
+        valid_dt = _parse_iso(sub.get("valid_until"))
+        is_valid_time = bool(valid_dt and valid_dt > now_dt)
+        is_active_status = sub.get("status") in ("active", "trialing")
+        active_now = is_valid_time and is_active_status
+        plan_code = sub.get("plan_code", "free_trial")
+        meta = PLAN_ENTITLEMENTS.get(plan_code, {})
+        days_left = max(0, int((valid_dt - now_dt).total_seconds() // 86400)) if valid_dt else 0
+
+        return {
+            "has_signals": bool(active_now and meta.get("signals", False)),
+            "has_autotrade": bool(active_now and meta.get("autotrade", False)),
+            "plan_code": plan_code,
+            "plan_name": meta.get("name", plan_code),
+            "status": sub.get("status") if active_now else ("expired" if is_active_status else sub.get("status")),
+            "valid_until": sub.get("valid_until"),
+            "days_left": days_left,
+            "max_accounts": int(meta.get("max_accounts", 1)) if active_now else 0,
+            "provider": sub.get("provider", "manual"),
+        }
+
+    def has_signal_access_by_telegram(self, telegram_chat_id: str) -> bool:
+        u = self.get_user_by_telegram(str(telegram_chat_id))
+        if not u:
+            return False
+        return self.get_entitlements(u["id"])["has_signals"]
+
+    # ── Encrypted Exchange Accounts ────────────────────────────────────────────
+    def upsert_exchange_account(
+        self,
+        user_id: int,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+        exchange: str = "shark",
+        label: str = "Shark Main",
+        bot_enabled: bool = True,
+        margin_mode: str = "pct",
+        risk_pct: float = 0.02,
+        fixed_margin_inr: float = 1500.0,
+        leverage: int = 10,
+        max_concurrent_trades: int = 5,
+        max_daily_loss_inr: float = 0.0,
+        account_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        vault = get_vault()
+        now = _utc_now_iso()
+        norm_exchange = (exchange or "shark").strip().lower()
+        # Platform-enforced uniform execution policy for all mass customers:
+        # 10x fixed leverage + 2.0% available wallet margin per trade (no per-user override)
+        norm_margin_mode = "pct"
+        clamped_risk = 0.02
+        fixed_margin_val = 1500.0
+        clamped_lev = 10
+        clamped_max_conc = 5
+        clamped_daily_loss = 0.0
+
+        with self._lock, self._connect() as conn:
+            if account_id:
+                existing = conn.execute(
+                    "SELECT * FROM exchange_accounts WHERE id = ? AND user_id = ?",
+                    (int(account_id), int(user_id)),
+                ).fetchone()
+                if not existing:
+                    raise ValueError("Exchange account not found")
+                enc_key = vault.encrypt(api_key.strip()) if api_key else existing["encrypted_api_key"]
+                enc_sec = vault.encrypt(api_secret.strip()) if api_secret else existing["encrypted_api_secret"]
+                masked = mask_secret(api_key.strip()) if api_key else existing["api_key_masked"]
+                conn.execute(
+                    """
+                    UPDATE exchange_accounts
+                    SET label = ?, exchange = ?, encrypted_api_key = ?, encrypted_api_secret = ?, api_key_masked = ?,
+                        bot_enabled = ?, margin_mode = ?, risk_pct = ?, fixed_margin_inr = ?, leverage = ?,
+                        max_concurrent_trades = ?, max_daily_loss_inr = ?, updated_at = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (
+                        label.strip() or "Shark Main",
+                        norm_exchange,
+                        enc_key,
+                        enc_sec,
+                        masked,
+                        1 if bot_enabled else 0,
+                        norm_margin_mode,
+                        clamped_risk,
+                        fixed_margin_val,
+                        clamped_lev,
+                        clamped_max_conc,
+                        clamped_daily_loss,
+                        now,
+                        int(account_id),
+                        int(user_id),
+                    ),
+                )
+                target_id = int(account_id)
+            else:
+                if not api_key or not api_secret:
+                    raise ValueError("API key and API secret are required")
+                enc_key = vault.encrypt(api_key.strip())
+                enc_sec = vault.encrypt(api_secret.strip())
+                masked = mask_secret(api_key.strip())
+                cur = conn.execute(
+                    """
+                    INSERT INTO exchange_accounts (
+                        user_id, label, exchange, encrypted_api_key, encrypted_api_secret, api_key_masked,
+                        bot_enabled, margin_mode, risk_pct, fixed_margin_inr, leverage,
+                        max_concurrent_trades, max_daily_loss_inr, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(user_id),
+                        label.strip() or "Shark Main",
+                        norm_exchange,
+                        enc_key,
+                        enc_sec,
+                        masked,
+                        1 if bot_enabled else 0,
+                        norm_margin_mode,
+                        clamped_risk,
+                        fixed_margin_val,
+                        clamped_lev,
+                        clamped_max_conc,
+                        clamped_daily_loss,
+                        now,
+                        now,
+                    ),
+                )
+                target_id = cur.lastrowid
+        return self.get_exchange_account(target_id, include_secrets=False)
+
+    def get_exchange_account(self, account_id: int, include_secrets: bool = False) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id
+                FROM exchange_accounts ea
+                JOIN users u ON u.id = ea.user_id
+                WHERE ea.id = ?
+                """,
+                (int(account_id),),
+            ).fetchone()
+            if not row:
+                return None
+            return self._hydrate_account(dict(row), include_secrets=include_secrets)
+
+    def get_user_exchange_accounts(self, user_id: int, include_secrets: bool = False) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id
+                FROM exchange_accounts ea
+                JOIN users u ON u.id = ea.user_id
+                WHERE ea.user_id = ?
+                ORDER BY ea.id ASC
+                """,
+                (int(user_id),),
+            ).fetchall()
+            return [self._hydrate_account(dict(r), include_secrets=include_secrets) for r in rows]
+
+    def delete_exchange_account(self, account_id: int, user_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM exchange_accounts WHERE id = ? AND user_id = ?",
+                (int(account_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+
+    def update_account_test_result(self, account_id: int, status: str, message: str) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE exchange_accounts SET last_test_status = ?, last_test_message = ?, last_tested_at = ?, updated_at = ? WHERE id = ?",
+                (status, message[:500], now, now, int(account_id)),
+            )
+
+    def get_all_configured_accounts(self, include_secrets: bool = True, only_enabled: bool = False) -> List[Dict[str, Any]]:
+        """Returns all exchange accounts with owner entitlement flags attached."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id, u.is_active AS user_active
+                FROM exchange_accounts ea
+                JOIN users u ON u.id = ea.user_id
+                ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, ea.id ASC
+                """
+            ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if only_enabled and not d.get("bot_enabled"):
+                continue
+            ent = self.get_entitlements(d["user_id"])
+            hydrated = self._hydrate_account(d, include_secrets=include_secrets)
+            hydrated["entitlements"] = ent
+            hydrated["autotrade_allowed"] = bool(ent.get("has_autotrade") and d.get("bot_enabled") and d.get("user_active", 1))
+            out.append(hydrated)
+        return out
+
+    def _hydrate_account(self, row: Dict[str, Any], include_secrets: bool = False) -> Dict[str, Any]:
+        vault = get_vault()
+        enc_k = row.pop("encrypted_api_key", "")
+        enc_s = row.pop("encrypted_api_secret", "")
+        if include_secrets:
+            try:
+                row["api_key"] = vault.decrypt(enc_k)
+                row["api_secret"] = vault.decrypt(enc_s)
+            except Exception as e:
+                logger.error(f"Failed decrypting credentials for account {row.get('id')}: {e}")
+                row["api_key"] = ""
+                row["api_secret"] = ""
+        row["bot_enabled"] = bool(row.get("bot_enabled", 1))
+        return row
+
+    # ── Per-User Trade States (Replaces Shared Global JSON Collision) ──────────
+    def upsert_trade_state(
+        self,
+        user_id: int,
+        account_id: int,
+        symbol: str,
+        direction: str,
+        status: str,
+        client_order_id: str = "",
+        entry_price: float = 0.0,
+        initial_sl: float = 0.0,
+        cur_sl: float = 0.0,
+        tp1: float = 0.0,
+        tp2: float = 0.0,
+        tp1_hit: bool = False,
+        tp1_hit_at: str = "",
+        quantity: float = 0.0,
+        realized_pnl_inr: float = 0.0,
+    ) -> None:
+        now = _utc_now_iso()
+        sym = str(symbol).upper()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
+                (int(account_id), sym),
+            ).fetchone()
+            closed_at = now if status in ("closed", "cancelled") else ""
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE user_trade_states
+                    SET direction = ?, status = ?,
+                        client_order_id = CASE WHEN ? != '' THEN ? ELSE client_order_id END,
+                        entry_price = CASE WHEN ? > 0 THEN ? ELSE entry_price END,
+                        initial_sl = CASE WHEN ? > 0 THEN ? ELSE initial_sl END,
+                        cur_sl = CASE WHEN ? > 0 THEN ? ELSE cur_sl END,
+                        tp1 = CASE WHEN ? > 0 THEN ? ELSE tp1 END,
+                        tp2 = CASE WHEN ? > 0 THEN ? ELSE tp2 END,
+                        tp1_hit = CASE WHEN ? = 1 THEN 1 ELSE tp1_hit END,
+                        tp1_hit_at = CASE WHEN ? != '' THEN ? ELSE tp1_hit_at END,
+                        quantity = CASE WHEN ? > 0 THEN ? ELSE quantity END,
+                        realized_pnl_inr = CASE WHEN ? != 0 THEN ? ELSE realized_pnl_inr END,
+                        closed_at = CASE WHEN ? != '' THEN ? ELSE closed_at END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        direction,
+                        status,
+                        client_order_id,
+                        client_order_id,
+                        float(entry_price or 0),
+                        float(entry_price or 0),
+                        float(initial_sl or 0),
+                        float(initial_sl or 0),
+                        float(cur_sl or 0),
+                        float(cur_sl or 0),
+                        float(tp1 or 0),
+                        float(tp1 or 0),
+                        float(tp2 or 0),
+                        float(tp2 or 0),
+                        1 if tp1_hit else 0,
+                        tp1_hit_at,
+                        tp1_hit_at,
+                        float(quantity or 0),
+                        float(quantity or 0),
+                        float(realized_pnl_inr or 0),
+                        float(realized_pnl_inr or 0),
+                        closed_at,
+                        closed_at,
+                        now,
+                        existing["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO user_trade_states (
+                        user_id, account_id, symbol, direction, status, client_order_id,
+                        entry_price, initial_sl, cur_sl, tp1, tp2, tp1_hit, tp1_hit_at,
+                        quantity, realized_pnl_inr, opened_at, closed_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(user_id),
+                        int(account_id),
+                        sym,
+                        direction,
+                        status,
+                        client_order_id,
+                        float(entry_price or 0),
+                        float(initial_sl or 0),
+                        float(cur_sl or initial_sl or 0),
+                        float(tp1 or 0),
+                        float(tp2 or 0),
+                        1 if tp1_hit else 0,
+                        tp1_hit_at,
+                        float(quantity or 0),
+                        float(realized_pnl_inr or 0),
+                        now,
+                        closed_at,
+                        now,
+                    ),
+                )
+
+    def has_open_or_resting_trades(self, account_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM user_trade_states WHERE account_id = ? AND status IN ('resting', 'open') LIMIT 1",
+                (int(account_id),),
+            ).fetchone()
+            return row is not None
+
+    def expire_lapsed_subscriptions(self) -> List[Dict[str, Any]]:
+        """
+        Transitions lapsed active/trialing subscriptions to 'expired' (excluding admin users),
+        logs an audit entry per user, and returns newly expired user records for 1-time notification.
+        """
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        newly_expired: List[Dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id AS sub_id, s.user_id, s.plan_code, s.status, s.valid_until,
+                       u.email, u.full_name, u.role, u.telegram_chat_id
+                FROM subscriptions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.status IN ('active', 'trialing') AND u.role != 'admin'
+                """
+            ).fetchall()
+            for r in rows:
+                vdt = _parse_iso(r["valid_until"])
+                if vdt is not None and vdt <= now_dt:
+                    conn.execute(
+                        "UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?",
+                        (now_iso, r["sub_id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO execution_audit_logs (user_id, account_id, symbol, signal, action, status, message, created_at)
+                        VALUES (?, NULL, '', '', 'billing', 'expired', ?, ?)
+                        """,
+                        (
+                            int(r["user_id"]),
+                            f"Subscription ({r['plan_code']}) expired — auto-trading & filtered signals stopped automatically.",
+                            now_iso,
+                        ),
+                    )
+                    newly_expired.append(dict(r))
+        return newly_expired
+
+    def get_active_trade_state(self, account_id: int, symbol: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
+                (int(account_id), str(symbol).upper()),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_today_realized_loss_inr(self, user_id: int) -> float:
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(realized_pnl_inr), 0.0) AS net_pnl
+                FROM user_trade_states
+                WHERE user_id = ? AND status = 'closed' AND closed_at LIKE ?
+                """,
+                (int(user_id), f"{today_prefix}%"),
+            ).fetchone()
+            net_pnl = float(row["net_pnl"] or 0.0) if row else 0.0
+            return abs(net_pnl) if net_pnl < 0 else 0.0
+
+    # ── Execution & Billing Audit Logs ─────────────────────────────────────────
+    def log_audit(
+        self,
+        user_id: int,
+        action: str,
+        status: str,
+        message: str,
+        account_id: Optional[int] = None,
+        symbol: str = "",
+        signal: str = "",
+    ) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO execution_audit_logs (user_id, account_id, symbol, signal, action, status, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(user_id), account_id, symbol, signal, action, status, str(message)[:1000], now),
+            )
+
+    def get_user_audit_logs(self, user_id: int, limit: int = 40) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM execution_audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (int(user_id), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Idempotent Payment Ledger ──────────────────────────────────────────────
+    def record_payment_event_if_new(
+        self,
+        provider: str,
+        event_id: str,
+        status: str,
+        user_id: Optional[int] = None,
+        plan_code: str = "",
+        amount_minor: int = 0,
+        currency: str = "INR",
+        raw_payload: str = "",
+    ) -> bool:
+        """Inserts event_id atomically. Returns True if newly recorded, False if duplicate."""
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO payment_events (provider, event_id, user_id, plan_code, amount_minor, currency, status, raw_payload, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (provider, event_id, user_id, plan_code, int(amount_minor), currency, status, raw_payload[:4000], now),
+                )
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    # ── Tracked Checkout Sessions (Background Auto-Verification) ───────────────
+    def create_checkout_session(
+        self,
+        user_id: int,
+        plan_code: str,
+        provider: str,
+        reference_id: str,
+        checkout_url: str = "",
+        amount_minor: int = 0,
+        currency: str = "INR",
+    ) -> Dict[str, Any]:
+        now = _utc_now_iso()
+        ref = str(reference_id).strip()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO checkout_sessions (user_id, plan_code, provider, reference_id, checkout_url, amount_minor, currency, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ON CONFLICT(reference_id) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                (int(user_id), plan_code, provider, ref, checkout_url, int(amount_minor), currency, now, now),
+            )
+            row = conn.execute("SELECT * FROM checkout_sessions WHERE reference_id = ?", (ref,)).fetchone()
+            return dict(row) if row else {}
+
+    def get_checkout_session(self, reference_id: str) -> Optional[Dict[str, Any]]:
+        if not reference_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM checkout_sessions WHERE reference_id = ?", (str(reference_id).strip(),)).fetchone()
+            return dict(row) if row else None
+
+    def get_latest_user_checkout(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM checkout_sessions WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (int(user_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_pending_checkout_sessions(self, user_id: Optional[int] = None, max_age_hours: int = 24) -> List[Dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(max_age_hours)))).isoformat()
+        with self._lock, self._connect() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM checkout_sessions WHERE status = 'pending' AND user_id = ? AND created_at >= ? ORDER BY id DESC LIMIT 20",
+                    (int(user_id), cutoff),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM checkout_sessions WHERE status = 'pending' AND created_at >= ? ORDER BY id ASC LIMIT 50",
+                    (cutoff,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def claim_pending_checkout_activation(self, reference_id: str) -> Optional[Dict[str, Any]]:
+        """Atomically marks a pending checkout session as 'paid' once; returns row only on first claim."""
+        if not reference_id:
+            return None
+        now = _utc_now_iso()
+        ref = str(reference_id).strip()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE checkout_sessions SET status = 'paid', updated_at = ? WHERE reference_id = ? AND status = 'pending'",
+                (now, ref),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM checkout_sessions WHERE reference_id = ?", (ref,)).fetchone()
+            return dict(row) if row else None
+
+    def mark_checkout_session_status(self, reference_id: str, status: str) -> None:
+        if not reference_id:
+            return
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE checkout_sessions SET status = ?, updated_at = ? WHERE reference_id = ?",
+                (str(status).strip().lower(), now, str(reference_id).strip()),
+            )
+
+    # ── Admin Aggregations ─────────────────────────────────────────────────────
+    def list_all_users_admin(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+        out = []
+        for r in rows:
+            u = dict(r)
+            u.pop("password_hash", None)
+            u["entitlements"] = self.get_entitlements(u["id"])
+            u["accounts"] = self.get_user_exchange_accounts(u["id"], include_secrets=False)
+            out.append(u)
+        return out
+
+    def get_admin_overview_stats(self) -> Dict[str, Any]:
+        users = self.list_all_users_admin()
+        total_users = len(users)
+        active_signals = sum(1 for u in users if u["entitlements"].get("has_signals"))
+        active_autotrade = sum(1 for u in users if u["entitlements"].get("has_autotrade"))
+        connected_bots = sum(1 for u in users for a in u["accounts"] if a.get("bot_enabled"))
+        with self._lock, self._connect() as conn:
+            recent_logs = conn.execute(
+                """
+                SELECT l.*, u.full_name, u.email
+                FROM execution_audit_logs l
+                JOIN users u ON u.id = l.user_id
+                ORDER BY l.id DESC LIMIT 30
+                """
+            ).fetchall()
+            recent_payments = conn.execute(
+                "SELECT id, provider, event_id, user_id, plan_code, amount_minor, currency, status, created_at FROM payment_events ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        return {
+            "total_users": total_users,
+            "active_signals_subscribers": active_signals,
+            "active_autotrade_subscribers": active_autotrade,
+            "connected_bots": connected_bots,
+            "global_trading_paused": self.is_global_trading_paused(),
+            "affiliate": self.get_affiliate_config(),
+            "users": users,
+            "recent_logs": [dict(r) for r in recent_logs],
+            "recent_payments": [dict(r) for r in recent_payments],
+        }
+
+    # ── One-time Legacy Seeding (Non-Destructive) ──────────────────────────────
+    def seed_legacy_state(
+        self,
+        admin_email: str,
+        admin_password: str,
+        admin_tg_id: Optional[str],
+        legacy_accounts: List[Dict[str, Any]],
+        legacy_subscribers_file: Optional[str] = None,
+    ) -> None:
+        """
+        Safely migrates legacy env-configured accounts and JSON subscribers into SQLite
+        on initial startup without duplicating existing users or accounts.
+        """
+        admin = self.ensure_admin_user(admin_email, admin_password, telegram_chat_id=admin_tg_id)
+        for idx, cfg in enumerate(legacy_accounts):
+            k = (cfg.get("api_key") or "").strip()
+            s = (cfg.get("api_secret") or "").strip()
+            if not k or not s or len(k) < 10:
+                continue
+            tg_cid = str(cfg.get("telegram_chat_id") or "").strip() or None
+            name = cfg.get("name") or f"Account_{idx+1}"
+            is_primary = idx == 0 or (admin_tg_id and tg_cid == str(admin_tg_id))
+            if is_primary:
+                owner = admin
+            else:
+                owner = self.get_user_by_telegram(tg_cid) if tg_cid else None
+                if not owner:
+                    synthetic_email = f"legacy_{tg_cid or idx+1}@alphasniper.local"
+                    owner = self.get_user_by_email(synthetic_email) or self.create_user(
+                        email=synthetic_email,
+                        password=None,
+                        full_name=name,
+                        role="customer",
+                        telegram_chat_id=tg_cid,
+                        default_plan="autotrade_monthly",
+                        trial_days=365,
+                    )
+            existing_accs = self.get_user_exchange_accounts(owner["id"], include_secrets=False)
+            masked = mask_secret(k)
+            if not any(a.get("api_key_masked") == masked for a in existing_accs):
+                self.upsert_exchange_account(
+                    user_id=owner["id"],
+                    api_key=k,
+                    api_secret=s,
+                    exchange="shark",
+                    label=name,
+                    bot_enabled=True,
+                    margin_mode="pct",
+                    risk_pct=float(cfg.get("risk_pct") or 0.02),
+                    leverage=int(cfg.get("leverage") or 10),
+                )
+
+        if legacy_subscribers_file and os.path.exists(legacy_subscribers_file):
+            try:
+                with open(legacy_subscribers_file, "r", encoding="utf-8") as f:
+                    subs = json.load(f)
+                if isinstance(subs, dict):
+                    grant_days = int(os.getenv("SAAS_LEGACY_SUB_TRIAL_DAYS", "30"))
+                    for cid, info in subs.items():
+                        cid_str = str(cid).strip()
+                        if not cid_str or self.get_user_by_telegram(cid_str):
+                            continue
+                        fname = (info.get("first_name") or info.get("username") or f"User {cid_str[-4:]}") if isinstance(info, dict) else f"User {cid_str[-4:]}"
+                        uname = (info.get("username") or "") if isinstance(info, dict) else ""
+                        self.create_user(
+                            email=None,
+                            password=None,
+                            full_name=fname,
+                            role="customer",
+                            telegram_chat_id=cid_str,
+                            telegram_username=uname,
+                            default_plan="signals_monthly",
+                            trial_days=grant_days,
+                        )
+            except Exception as e:
+                logger.warning(f"Legacy subscriber migration skipped: {e}")
+
+
+_saas_db_singleton: Optional[SaaSStore] = None
+
+
+def get_saas_db() -> SaaSStore:
+    global _saas_db_singleton
+    if _saas_db_singleton is None:
+        _saas_db_singleton = SaaSStore()
+    return _saas_db_singleton

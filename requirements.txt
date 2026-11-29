@@ -8,3 +8,5 @@ aiohttp>=3.10.5
 httpx>=0.27.2
 nest-asyncio>=1.6.0
 yfinance>=0.2.40
+cryptography>=42.0.0
+bcrypt>=4.1.0

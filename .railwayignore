@@ -4,8 +4,13 @@ railway.exe
 !runtime.txt
 *.pdf
 *.html
+!index.html
+!client_presentation_dashboard.html
+!client_dashboard.html
+!portal.html
 *.db
 *.json
+!railway.json
 !user_subscriptions.json
 scratch/
 __pycache__/
