@@ -137,7 +137,7 @@
           </div>
           <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 2% wallet margin &amp; 1 Shark account per subscription.</p>
         </div>
-        <div id="public-plans-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"></div>
+        <div id="public-plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
       </div>
 
       <!-- HOW AUTOMATED FLOW WORKS -->
@@ -149,7 +149,7 @@
         <div class="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
           <div class="glass rounded-2xl p-5 space-y-2">
             <div class="text-sky-400 font-black text-sm">STEP 1 • SELECT &amp; PAY PLAN</div>
-            <p class="text-slate-300 leading-relaxed">Create your account, pick <b>Signals Only (₹1,000)</b> or <b>Auto-Trade (₹1,800/mo, ₹4,800/3mo, ₹16,800/yr)</b>, and pay securely via Razorpay UPI / Card or Stripe USD.</p>
+            <p class="text-slate-300 leading-relaxed">Create your account, pick <b>Signals Only (₹1,000)</b> or <b>Auto-Trade (₹1,800/mo or ₹4,800/3mo)</b>, and pay securely via Razorpay UPI / Card or Stripe USD.</p>
           </div>
           <div class="glass rounded-2xl p-5 space-y-2">
             <div class="text-emerald-400 font-black text-sm">STEP 2 • AUTO-VERIFY &amp; CONNECT KEY</div>
@@ -377,7 +377,7 @@
 
       <!-- TAB 3: BILLING & PLANS -->
       <div id="tab-billing" class="tab-panel hidden space-y-5">
-        <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"></div>
+        <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
         <div id="billing-msg" class="hidden glass rounded-xl p-4 text-xs text-sky-300"></div>
       </div>
 
@@ -896,11 +896,10 @@
       `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No execution logs yet</td></tr>';
     }
 
-    const PLAN_DISPLAY_ORDER = ['signals_monthly', 'autotrade_monthly', 'autotrade_quarterly', 'autotrade_yearly'];
+    const PLAN_DISPLAY_ORDER = ['signals_monthly', 'autotrade_monthly', 'autotrade_quarterly'];
     const PLAN_SAVINGS_BADGES = {
       autotrade_monthly: 'BASE PLAN',
       autotrade_quarterly: '₹1,600/mo • SAVE ₹600',
-      autotrade_yearly: '₹1,400/mo • SAVE ₹4,800',
     };
 
     function buildPlanCardHtml(k, p, opts = {}) {
@@ -913,7 +912,7 @@
         : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2 rounded-xl text-xs font-bold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay INR (Razorpay / UPI)'}</button>
            <button onclick="startCheckout('${k}', 'stripe')" class="w-full py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200">Pay USD (Stripe)</button>`;
       return `
-        <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_yearly' ? 'border-emerald-500/50' : '')}">
+        <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_quarterly' ? 'border-emerald-500/50' : '')}">
           <div>
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-bold text-sky-400 uppercase">${k === 'signals_monthly' ? 'Signals Only' : 'Auto-Trade'}</span>
@@ -1047,7 +1046,6 @@
               <button onclick="grantSub(${u.id}, 'signals_monthly')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">Sig 1M</button>
               <button onclick="grantSub(${u.id}, 'autotrade_monthly')" class="px-2 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300">Auto 1M</button>
               <button onclick="grantSub(${u.id}, 'autotrade_quarterly')" class="px-2 py-1 rounded bg-sky-600/30 hover:bg-sky-600/50 text-sky-300">Auto 3M</button>
-              <button onclick="grantSub(${u.id}, 'autotrade_yearly')" class="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 text-purple-300">Auto 1Y</button>
               <button onclick="verifyUserAffiliate(${u.id}, 'verified')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✓ Partner</button>
               <button onclick="resetUserPassword(${u.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">🔑 PW</button>
             </td>

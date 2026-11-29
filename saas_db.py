@@ -88,18 +88,9 @@ PLAN_ENTITLEMENTS: Dict[str, Dict[str, Any]] = {
         "price_inr": 4800,
         "price_usd": 58,
     },
-    "autotrade_yearly": {
-        "name": "Auto-Trade Yearly (1 Account)",
-        "signals": True,
-        "autotrade": True,
-        "max_accounts": 1,
-        "duration_days": 365,
-        "price_inr": 16800,
-        "price_usd": 199,
-    },
 }
 
-PUBLIC_PLAN_CODES = ("signals_monthly", "autotrade_monthly", "autotrade_quarterly", "autotrade_yearly")
+PUBLIC_PLAN_CODES = ("signals_monthly", "autotrade_monthly", "autotrade_quarterly")
 
 
 class SaaSStore:
@@ -502,7 +493,7 @@ class SaaSStore:
             full_name=full_name,
             role="admin",
             telegram_chat_id=telegram_chat_id,
-            default_plan="autotrade_yearly",
+            default_plan="autotrade_quarterly",
             trial_days=3650,
         )
 
@@ -562,7 +553,7 @@ class SaaSStore:
         if not user or not user.get("is_active", 1):
             return {"has_signals": False, "has_autotrade": False, "plan_code": "none", "status": "disabled", "valid_until": None, "days_left": 0, "max_accounts": 0}
         if user.get("role") == "admin":
-            return {"has_signals": True, "has_autotrade": True, "plan_code": "autotrade_yearly", "plan_name": "Master Admin", "status": "active", "valid_until": None, "days_left": 9999, "max_accounts": 10}
+            return {"has_signals": True, "has_autotrade": True, "plan_code": "autotrade_quarterly", "plan_name": "Master Admin", "status": "active", "valid_until": None, "days_left": 9999, "max_accounts": 10}
 
         sub = self.get_subscription(user_id)
         if not sub:
