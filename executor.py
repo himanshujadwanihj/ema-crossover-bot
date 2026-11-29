@@ -3040,7 +3040,8 @@ class MultiAccountExecutor:
         tp3: float = None,
         aligned_count: int = 3,
         adx: float = None,
-        allow_during_maintenance: bool = False
+        allow_during_maintenance: bool = False,
+        force_market: bool = False
     ) -> dict:
         """
         Executes trade across ALL configured accounts concurrently (Copy Trading)!
