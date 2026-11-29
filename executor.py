@@ -1072,7 +1072,8 @@ class SharkExchangeExecutor:
         tp3: float = None,
         aligned_count: int = 4,
         adx: float = None,
-        allow_during_maintenance: bool = False
+        allow_during_maintenance: bool = False,
+        force_market: bool = False
     ) -> dict:
         async with _get_execution_lock():
             res = await self._execute_signal_trade_internal(
@@ -1096,7 +1097,8 @@ class SharkExchangeExecutor:
         tp3: float = None,
         aligned_count: int = 4,
         adx: float = None,
-        allow_during_maintenance: bool = False
+        allow_during_maintenance: bool = False,
+        force_market: bool = False
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -1224,12 +1226,13 @@ class SharkExchangeExecutor:
             "placeType": "ORDER_FORM",
             "symbol": clean_sym,
             "side": side,
-            "type": "LIMIT",
-            "price": clean_entry,
+            "type": "MARKET" if force_market else "LIMIT",
             "quantity": total_qty,
             "reduceOnly": False,
             "stopLossPrice": clean_sl
         }
+        if not force_market:
+            order_payload["price"] = clean_entry
 
         logger.info(
             f"SUBMITTING SHARK ORDER: {clean_sym} [{side}] Qty={total_qty} Price={clean_entry} "
@@ -2883,6 +2886,7 @@ class MultiAccountExecutor:
     """
     def __init__(self):
         self.accounts: list[SharkExchangeExecutor] = []
+        self._parity_synced_pos_ids: set[tuple[str, str]] = set()
         self._init_accounts()
 
     def _init_accounts(self):
@@ -3028,6 +3032,7 @@ class MultiAccountExecutor:
                 session, symbol, signal, entry, sl, tp1, tp2,
                 tp3=tp3, aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
+                force_market=force_market,
             )
             for acc in configured_accs
         ]
@@ -3098,6 +3103,110 @@ class MultiAccountExecutor:
         ]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self.sync_accounts_fill_parity(session)
+        except Exception as e_par:
+            logger.debug(f"Multi-account fill parity check error: {e_par}")
+
+    async def sync_accounts_fill_parity(self, session: aiohttp.ClientSession) -> None:
+        """
+        Ensures every configured account holds the exact same active positions.
+        If Account A filled a limit order and Account B still has an unfilled resting
+        entry order (or missed the fill within 15 min of Account A opening), cancel
+        Account B's resting entry and market-fill it immediately with matching SL/TP.
+        """
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if len(configured_accs) < 2:
+            return
+
+        pos_results, ord_results = await asyncio.gather(
+            asyncio.gather(*[acc.get_open_positions(session) for acc in configured_accs], return_exceptions=True),
+            asyncio.gather(*[acc.get_open_orders(session) for acc in configured_accs], return_exceptions=True),
+        )
+
+        acc_pos: dict[str, dict[str, dict]] = {}
+        acc_orders: dict[str, dict[str, list]] = {}
+        for idx, acc in enumerate(configured_accs):
+            p_map: dict[str, dict] = {}
+            if isinstance(pos_results[idx], list):
+                for p in pos_results[idx]:
+                    s = clean_contract_symbol(acc.clean_sym(p))
+                    if s and abs(float(p.get("quantity") or p.get("positionAmount") or 0)) > 0:
+                        p_map[s] = p
+            o_map: dict[str, list] = {}
+            if isinstance(ord_results[idx], list):
+                for o in ord_results[idx]:
+                    s = clean_contract_symbol(acc.clean_sym(o))
+                    if s:
+                        o_map.setdefault(s, []).append(o)
+            acc_pos[acc.name] = p_map
+            acc_orders[acc.name] = o_map
+
+        now_utc = datetime.now(timezone.utc)
+        for acc_a in configured_accs:
+            for sym, pos_a in acc_pos[acc_a.name].items():
+                pos_id = str(pos_a.get("positionId") or pos_a.get("id") or pos_a.get("createdAt") or sym)
+                created_raw = pos_a.get("createdAt")
+                age_sec = None
+                if created_raw:
+                    try:
+                        c_dt = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+                        if c_dt.tzinfo is None:
+                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        age_sec = (now_utc - c_dt).total_seconds()
+                    except Exception:
+                        pass
+
+                # Extract direction, mark/entry, SL, and TP from Account A
+                p_dir_raw = str(pos_a.get("positionType") or pos_a.get("positionSide") or pos_a.get("side") or "").upper()
+                direction = "BUY" if p_dir_raw in ("LONG", "BUY") else "SELL"
+                entry_a = float(pos_a.get("markPrice") or pos_a.get("lastPrice") or pos_a.get("entryPrice") or 0)
+                if entry_a <= 0:
+                    continue
+
+                sl_a, tp_a = 0.0, 0.0
+                for o in acc_orders[acc_a.name].get(sym, []):
+                    st_up = str(o.get("subType") or o.get("linkType") or "").upper()
+                    px_o = float(o.get("stopPrice") or o.get("price") or 0)
+                    if px_o <= 0:
+                        continue
+                    if "STOP_LOSS" in st_up or "SL" in st_up or str(o.get("type", "")).upper() == "STOP_MARKET":
+                        sl_a = px_o
+                    elif o.get("placeType") == "POSITION" and str(o.get("type", "")).upper() == "LIMIT":
+                        tp_a = px_o
+                if sl_a <= 0:
+                    sl_a = entry_a * (0.985 if direction == "BUY" else 1.015)
+                if tp_a <= 0:
+                    risk_a = abs(entry_a - sl_a) or (entry_a * 0.015)
+                    tp_a = entry_a + (1.5 * risk_a if direction == "BUY" else -1.5 * risk_a)
+
+                for acc_b in configured_accs:
+                    if acc_b.name == acc_a.name or sym in acc_pos[acc_b.name]:
+                        continue
+                    sync_key = (acc_b.name, pos_id)
+                    if sync_key in self._parity_synced_pos_ids:
+                        continue
+
+                    b_entry_orders = [
+                        o for o in acc_orders[acc_b.name].get(sym, [])
+                        if o.get("placeType") != "POSITION" and not o.get("reduceOnly")
+                    ]
+                    if not b_entry_orders and (age_sec is None or age_sec > 900):
+                        continue
+
+                    self._parity_synced_pos_ids.add(sync_key)
+                    for o_ent in b_entry_orders:
+                        cid = o_ent.get("clientOrderId")
+                        if cid:
+                            await acc_b.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                    logger.info(
+                        f"🔄 MULTI-ACCOUNT PARITY SYNC: {sym} [{direction}] open on [{acc_a.name}] "
+                        f"but missing on [{acc_b.name}] — submitting MARKET fill for parity!"
+                    )
+                    res_sync = await acc_b.execute_signal_trade(
+                        session, sym, direction, entry_a, sl_a, tp_a, tp2=tp_a, force_market=True
+                    )
+                    logger.info(f"🔄 PARITY SYNC RESULT [{acc_b.name}] {sym}: {res_sync}")
 
     async def get_wallet_balance_summary(self, session: aiohttp.ClientSession) -> str:
         summaries = []
