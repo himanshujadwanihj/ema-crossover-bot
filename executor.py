@@ -2887,7 +2887,19 @@ class MultiAccountExecutor:
     def __init__(self):
         self.accounts: list[SharkExchangeExecutor] = []
         self._parity_synced_pos_ids: set[tuple[str, str]] = set()
+        self._dispatch_sem = asyncio.Semaphore(15)
         self._init_accounts()
+
+    async def _run_bounded(self, coro_fn, max_retries: int = 2):
+        """Executes an account coroutine under concurrency cap with jittered retry for high-scale stability."""
+        async with self._dispatch_sem:
+            for attempt in range(max_retries + 1):
+                try:
+                    return await coro_fn()
+                except Exception as e:
+                    if attempt >= max_retries:
+                        raise e
+                    await asyncio.sleep(0.25 * (attempt + 1))
 
     def _init_accounts(self):
         from config import get_shark_accounts
@@ -3028,12 +3040,12 @@ class MultiAccountExecutor:
         logger.info(f"⚡ MULTI-ACCOUNT DISPATCH: Executing {symbol} [{signal}] across {len(configured_accs)} account(s): {[a.name for a in configured_accs]}")
 
         tasks = [
-            acc.execute_signal_trade(
+            self._run_bounded(lambda a=acc: a.execute_signal_trade(
                 session, symbol, signal, entry, sl, tp1, tp2,
                 tp3=tp3, aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
-            )
+            ))
             for acc in configured_accs
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -3096,9 +3108,9 @@ class MultiAccountExecutor:
         }
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
-        """Monitors, heals, and trails orders across ALL accounts concurrently."""
+        """Monitors, heals, and trails orders across ALL accounts with bounded concurrency."""
         tasks = [
-            acc.sync_and_manage_live_orders(session)
+            self._run_bounded(lambda a=acc: a.sync_and_manage_live_orders(session), max_retries=1)
             for acc in self.accounts if acc.is_configured()
         ]
         if tasks:
@@ -3120,8 +3132,8 @@ class MultiAccountExecutor:
             return
 
         pos_results, ord_results = await asyncio.gather(
-            asyncio.gather(*[acc.get_open_positions(session) for acc in configured_accs], return_exceptions=True),
-            asyncio.gather(*[acc.get_open_orders(session) for acc in configured_accs], return_exceptions=True),
+            asyncio.gather(*[self._run_bounded(lambda a=acc: a.get_open_positions(session), max_retries=1) for acc in configured_accs], return_exceptions=True),
+            asyncio.gather(*[self._run_bounded(lambda a=acc: a.get_open_orders(session), max_retries=1) for acc in configured_accs], return_exceptions=True),
         )
 
         acc_pos: dict[str, dict[str, dict]] = {}
