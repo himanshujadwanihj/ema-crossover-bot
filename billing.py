@@ -97,7 +97,7 @@ async def create_checkout_link(
         return {"ok": False, "error": f"Invalid purchasable plan: {plan_code}"}
     meta = PLAN_ENTITLEMENTS[plan_code]
     prov = (provider or "razorpay").strip().lower()
-    clean_base = (base_url or os.getenv("PUBLIC_BASE_URL", "")).rstrip("/")
+    clean_base = (os.getenv("PUBLIC_BASE_URL", "").strip() or base_url).rstrip("/")
 
     if prov == "razorpay":
         key_id = (os.getenv("RAZORPAY_KEY_ID") or "").strip()

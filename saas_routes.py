@@ -535,7 +535,9 @@ async def api_billing_checkout(request: web.Request) -> web.Response:
         return err
     plan_code = (body.get("plan_code") or "autotrade_monthly").strip()
     provider = (body.get("provider") or "razorpay").strip().lower()
-    base_url = f"{request.scheme}://{request.host}" if request.host else ""
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+    scheme = fwd_proto or request.scheme or "https"
+    base_url = f"{scheme}://{request.host}" if request.host else ""
     async with aiohttp.ClientSession() as s:
         res = await create_checkout_link(s, user, plan_code=plan_code, provider=provider, base_url=base_url)
     return json_ok(res, status=200 if res.get("ok") or res.get("mode") == "manual_fallback" else 400)
