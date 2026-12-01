@@ -2195,6 +2195,62 @@ class SharkExchangeExecutor:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
             await self._alert_critical_worker_error("sweep_outer", "sweep_expired_entry_orders", e)
 
+    @staticmethod
+    def _is_sl_at_breakeven(direction: str, sl_price: float, entry_price: float) -> bool:
+        """Returns True if this account's live exchange SL is already at or beyond Entry (0.05% tick tolerance)."""
+        if sl_price <= 0 or entry_price <= 0:
+            return False
+        if direction == "BUY":
+            return sl_price >= entry_price * 0.9995
+        return sl_price <= entry_price * 1.0005
+
+    async def _apply_breakeven_shield(
+        self,
+        session: aiohttp.ClientSession,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        live_sl_order_p: float,
+        pos_qty_abs: float,
+        state_entry: dict | None,
+        lock_suffix: str,
+        buf_pct: float,
+        state_updates: dict,
+        sl_orders: list,
+        alert_msg: str | None = None,
+    ) -> tuple[bool, float, list]:
+        """Moves live SL to fee-buffered breakeven once per lock cooldown and refreshes this account's SL orders."""
+        if self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+            return False, live_sl_order_p, sl_orders
+        if state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0):
+            return False, live_sl_order_p, sl_orders
+        if time.time() - self._tp_sl_heal_lock.get(sym + lock_suffix, 0) <= 120:
+            return False, live_sl_order_p, sl_orders
+
+        be_mult = (1.0 + buf_pct) if direction == "BUY" else (1.0 - buf_pct)
+        be_sl = round_price(sym, entry_price * be_mult)
+        if not await self.modify_stop_loss(session, sym, direction, be_sl, pos_qty_abs, is_trailed=True):
+            return False, live_sl_order_p, sl_orders
+
+        self._tp_sl_heal_lock[sym + lock_suffix] = time.time()
+        from state import update_latest_shark_state
+        updates = dict(state_updates)
+        updates["cur_sl"] = be_sl
+        update_latest_shark_state(sym, updates)
+        if state_entry is not None:
+            state_entry.update(updates)
+        fresh_sl_orders = [
+            o for o in (await self.get_open_orders(session, symbol=sym))
+            if (
+                o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+                or o.get("subType") == "STOP_LOSS"
+                or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
+            ) and not (str(o.get("placeType") or "").upper() == "ORDER_FORM" and str(o.get("type") or "").upper() == "LIMIT")
+        ]
+        if alert_msg:
+            await self.send_alert(alert_msg.format(be_sl=format_price(be_sl)))
+        return True, be_sl, fresh_sl_orders
+
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """
         UNIFIED LIVE EXCHANGE LIFECYCLE MONITOR:
@@ -2513,79 +2569,51 @@ class SharkExchangeExecutor:
                             and not is_commodity_symbol(sym)
                             and not is_stock_symbol(sym)
                         ):
-                            already_trailed = bool(
-                                (state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0 or state_entry.get("be_hit_time_shield")))
-                                or (direction == "BUY" and live_sl_order_p >= entry_price * 0.9995)
-                                or (direction == "SELL" and live_sl_order_p > 0 and live_sl_order_p <= entry_price * 1.0005)
-                            )
                             reached_shock_be = (
                                 (direction == "BUY" and mark_p >= entry_price + 0.70 * risk_step)
                                 or (direction == "SELL" and mark_p <= entry_price - 0.70 * risk_step)
                             )
-                            if not already_trailed and reached_shock_be and (time.time() - self._tp_sl_heal_lock.get(sym + "_shock_be", 0) > 120):
-                                be_sl = round_price(sym, entry_price * (1.0005 if direction == "BUY" else 0.9995))
-                                logger.warning(f"🛡️ ANTI-SHOCK BE SHIELD: BTC shocked {shock_ctx.get('direction')} while {sym} [{direction}] >= +0.7R -> moving SL to BE {be_sl}")
-                                ok_be = await self.modify_stop_loss(session, sym, direction, be_sl, pos_qty_abs, is_trailed=True)
-                                if ok_be:
-                                    self._tp_sl_heal_lock[sym + "_shock_be"] = time.time()
-                                    from state import update_latest_shark_state
-                                    update_latest_shark_state(sym, {"be_hit_time_shield": True, "cur_sl": be_sl})
-                                    if state_entry is not None:
-                                        state_entry["be_hit_time_shield"] = True
-                                        state_entry["cur_sl"] = be_sl
-                                    live_sl_order_p = be_sl
-                                    sl_orders = [
-                                        o for o in (await self.get_open_orders(session, symbol=sym))
-                                        if (
-                                            o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                                            or o.get("subType") == "STOP_LOSS"
-                                            or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
-                                        ) and not (str(o.get("placeType") or "").upper() == "ORDER_FORM" and str(o.get("type") or "").upper() == "LIMIT")
-                                    ]
+                            if reached_shock_be:
+                                if not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                                    logger.warning(f"🛡️ ANTI-SHOCK BE SHIELD: BTC shocked {shock_ctx.get('direction')} while {sym} [{direction}] >= +0.7R -> moving SL to BE")
+                                _, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                    session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                    state_entry, "_shock_be", 0.0005, {"be_hit_time_shield": True}, sl_orders,
+                                )
                     except Exception as e_sbe:
                         logger.debug(f"Anti-shock BE check error for {sym}: {e_sbe}")
 
-                # Profit-Triggered Auto-Breakeven (+1.2R) for BTC & ETH 1H Squeeze trades (PF 1.52 -> 1.79 backtested)
+                # Global Auto-Breakeven (+1.15R -> Fee-Buffered CTC) across all trades
+                # Preserves +1.2R for BTC/ETH 1H Squeeze and 0.0 (disabled) for ETH 15M Tight Squeeze.
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
                     try:
                         from config import is_btc_or_eth_symbol
                         uk_be = str((state_entry or {}).get("unique_key") or "")
+                        is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
                         auto_be_r = float((state_entry or {}).get("auto_be_r") or 0.0)
-                        if (
-                            auto_be_r <= 0.0
-                            and "15M_TightSqueeze" not in uk_be
-                            and is_btc_or_eth_symbol(sym)
-                            and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be)
-                        ):
-                            auto_be_r = 1.2
-                        already_be_trailed = bool(
-                            (state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0 or state_entry.get("be_hit_time_shield") or state_entry.get("be_hit")))
-                            or (direction == "BUY" and live_sl_order_p >= entry_price * 0.9995)
-                            or (direction == "SELL" and live_sl_order_p > 0 and live_sl_order_p <= entry_price * 1.0005)
-                        )
+                        if auto_be_r <= 0.0 and not is_eth_tight_sq:
+                            if is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be):
+                                auto_be_r = 1.2
+                            else:
+                                auto_be_r = 1.15
                         reached_auto_be = auto_be_r > 0 and (
                             (direction == "BUY" and mark_p >= entry_price + auto_be_r * orig_risk_step)
                             or (direction == "SELL" and mark_p <= entry_price - auto_be_r * orig_risk_step)
                         )
-                        if not already_be_trailed and reached_auto_be and (time.time() - self._tp_sl_heal_lock.get(sym + "_auto_be", 0) > 120):
-                            be_sl = round_price(sym, entry_price * (1.0008 if direction == "BUY" else 0.9992))
-                            logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:.1f}R): {sym} [{direction}] Mark={mark_p} -> SL {live_sl_order_p} → {be_sl}")
-                            ok_abe = await self.modify_stop_loss(session, sym, direction, be_sl, pos_qty_abs, is_trailed=True)
-                            if ok_abe:
-                                self._tp_sl_heal_lock[sym + "_auto_be"] = time.time()
-                                from state import update_latest_shark_state
-                                update_latest_shark_state(sym, {"be_hit": True, "be_hit_time_shield": True, "cur_sl": be_sl})
-                                if state_entry is not None:
-                                    state_entry["be_hit"] = True
-                                    state_entry["be_hit_time_shield"] = True
-                                    state_entry["cur_sl"] = be_sl
-                                live_sl_order_p = be_sl
-                                await self.send_alert(
-                                    f"🛡️ <b>AUTO-BREAKEVEN ARMED (+{auto_be_r:.1f}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"<b>Asset:</b> {sym} [{direction}]\n"
-                                    f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
-                                    f"<b>SL Protected:</b> <code>{format_price(be_sl)}</code> (Fee-Buffered BE)"
-                                )
+                        if reached_auto_be:
+                            alert_tmpl = (
+                                f"🛡️ <b>AUTO-BREAKEVEN ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                f"<b>Asset:</b> {sym} [{direction}]\n"
+                                f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
+                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> (Fee-Buffered BE)"
+                            )
+                            moved_be, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                state_entry, "_auto_be", 0.0008, {"be_hit": True, "be_hit_time_shield": True}, sl_orders,
+                                alert_msg=alert_tmpl,
+                            )
+                            if moved_be:
+                                logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
                     except Exception as e_abe:
                         logger.debug(f"Auto-BE check error for {sym}: {e_abe}")
 
@@ -2781,9 +2809,9 @@ class SharkExchangeExecutor:
                             # Strict Liquidation Check: Is SL on or beyond liquidation price?
                             is_beyond_liq = (direction == "BUY" and live_liq > 0 and sl_p_raw <= live_liq) or                                             (direction == "SELL" and live_liq > 0 and sl_p_raw >= live_liq)
                             # Noise check: Is SL too tight on an UNTRAILED / FRESH trade?
-                            # IMPORTANT: If TP1 has already hit, or trade is at Cost-to-Cost / Breakeven, do NOT touch SL!
-                            is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0 or state_entry.get("be_hit_time_shield")))
-                            is_at_or_in_profit_sl = (direction == "BUY" and sl_p_raw >= entry_price) or (direction == "SELL" and sl_p_raw <= entry_price)
+                            # Check per-account live BE/profit SL directly so shared state_entry never skips Account 2 healing!
+                            is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0))
+                            is_at_or_in_profit_sl = self._is_sl_at_breakeven(direction, sl_p_raw, entry_price) or self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
                             is_protected = is_trailed or is_at_or_in_profit_sl
                             min_dist_threshold = round_price(sym, entry_price * (1.0 - min_sl_pct if direction == "BUY" else 1.0 + min_sl_pct))
                             is_too_tight = not is_protected and ((direction == "BUY" and sl_p_raw > min_dist_threshold) or (direction == "SELL" and sl_p_raw < min_dist_threshold))

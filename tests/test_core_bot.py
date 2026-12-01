@@ -596,6 +596,100 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             pt.logger.removeHandler(h2)
             pt.logger.setLevel(old_l2)
 
+    async def test_global_auto_breakeven_115r_multi_account_and_auto_heal_guard(self):
+        ex1 = SharkExchangeExecutor("Acc1", "key1_1234567890", "sec1_1234567890", "http://127.0.0.1")
+        ex2 = SharkExchangeExecutor("Acc2", "key2_1234567890", "sec2_1234567890", "http://127.0.0.1")
+        for ex in (ex1, ex2):
+            ex.enabled = True
+            ex.leverage = 10
+            ex._tp_order_count_cache = {"SOLUSDT": 1}
+            ex._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+            ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+            ex.cancel_over_limit_pending_orders = AsyncMock()
+            ex.sweep_expired_entry_orders = AsyncMock()
+            ex.modify_stop_loss = AsyncMock(return_value=True)
+            ex.place_tp_limits = AsyncMock(return_value=True)
+            ex.send_alert = AsyncMock()
+
+        def _make_state(extra=None):
+            d = {
+                "symbol": "SOLUSDT", "side": "BUY", "direction": "BUY",
+                "initial_sl": 98.5, "cur_sl": 98.5, "tp1": 102.25,
+                "tp1_hit": False, "tp2_hit": False, "status": "OPEN",
+                "target_r": 1.5, "unique_key": "1H_EMA26_SupportRetest", "auto_be_r": 0.0,
+            }
+            if extra:
+                d.update(extra)
+            return d
+
+        pos_below = {"symbol": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "101.55", "liquidationPrice": "90.0"}
+        sl_ord_1 = {"symbol": "SOLUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "98.5", "stopLossPrice": "98.5", "qty": "10"}
+        tp_ord_1 = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.55"}
+        shared_state = _make_state()
+
+        # 1. +1.03R (< 1.15R threshold 101.725) must NOT arm Auto-BE
+        ex1.get_open_positions = AsyncMock(return_value=[pos_below])
+        ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, tp_ord_1])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        ex1.modify_stop_loss.assert_not_awaited()
+
+        # 2. +1.16R (101.74 >= 101.725) arms fee-buffered BE (100.08) and Auto-Heal does NOT revert SL to 98.8
+        pos_hit = dict(pos_below, markPrice="101.74")
+        tp_ord_hit = dict(tp_ord_1, curMarketPrice="101.74")
+        sl_ord_be = dict(sl_ord_1, stopPrice="100.08", stopLossPrice="100.08")
+        ex1.get_open_positions = AsyncMock(return_value=[pos_hit])
+        ex1.get_open_orders = AsyncMock(side_effect=[[sl_ord_1, tp_ord_hit], [sl_ord_be]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex1.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex1.modify_stop_loss.call_args[0][3], 100.08, places=4)
+        self.assertIn("+1.15R PROFIT LOCK", ex1.send_alert.call_args[0][0])
+
+        # 3. Account 2 still has live SL=99.0 while shared_state["be_hit"]=True -> Account 2 MUST ALSO arm BE!
+        sl_ord_2 = dict(sl_ord_1)
+        ex2.get_open_positions = AsyncMock(return_value=[pos_hit])
+        ex2.get_open_orders = AsyncMock(side_effect=[[sl_ord_2, tp_ord_hit], [sl_ord_be]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex2.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex2.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex2.modify_stop_loss.call_args[0][3], 100.08, places=4)
+
+        # 4. ETH 15M Tight Squeeze remains exempt (No Auto-BE)
+        ex1.modify_stop_loss.reset_mock()
+        ex1._tp_sl_heal_lock.clear()
+        eth_pos = {"symbol": "ETHUSDT", "positionType": "SHORT", "quantity": "0.1", "entryPrice": "2000.0", "markPrice": "1976.0", "liquidationPrice": "2200.0"}
+        eth_sl = {"symbol": "ETHUSDT", "orderId": "esl", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "2020.0", "stopLossPrice": "2020.0", "qty": "0.1"}
+        eth_tp = {"symbol": "ETHUSDT", "orderId": "etp", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "1956.0", "qty": "0.1", "curMarketPrice": "1976.0"}
+        eth_state = _make_state({"symbol": "ETHUSDT", "side": "SELL", "direction": "SELL", "initial_sl": 2020.0, "tp1": 1956.0, "target_r": 2.2, "unique_key": "15M_TightSqueeze_SELL_x", "is_eth_tight_squeeze": True})
+        ex1._tp_order_count_cache = {"ETHUSDT": 1}
+        ex1._known_live_positions = {"ETHUSDT": {"symbol": "ETHUSDT"}}
+        ex1.get_open_positions = AsyncMock(return_value=[eth_pos])
+        ex1.get_open_orders = AsyncMock(return_value=[eth_sl, eth_tp])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: eth_state), \
+             patch("state.update_latest_shark_state", return_value=True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 2)), \
+             patch("indicators.get_min_sl_percent", return_value=0.007), \
+             patch("indicators.get_sl_cap_percent", return_value=0.016), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        ex1.modify_stop_loss.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
