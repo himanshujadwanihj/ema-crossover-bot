@@ -101,7 +101,7 @@ def get_sl_cap_percent(symbol: str) -> float:
         return 0.0220
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0080 # 0.80% max SL for Gold ($32 max at $4000)
+        return 0.0090 # 0.90% max SL for Gold (~$33 max at $3650)
     elif "XAG" in sym or "SILVER" in sym:
         return 0.0150 # 1.50% max SL for Silver
     elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
@@ -122,7 +122,7 @@ def get_min_sl_percent(symbol: str) -> float:
         return 0.0120
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0035 # 0.35% min SL for Gold (~$14 buffer at $4000)
+        return 0.0050 # 0.50% min SL for Gold (protects 5M/15M/1H against micro-wick stopouts)
     elif "XAG" in sym or "SILVER" in sym:
         return 0.0060 # 0.60% min SL for Silver
     elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
@@ -259,9 +259,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         else:
             candidate_sl = sweep_sl
 
-        # Enforce Minimum 0.80% Stop-Loss Floor (protects against micro-wick noise / spread stopouts)
+        # Enforce Minimum Stop-Loss Floor (protects against micro-wick noise / spread stopouts)
         min_sl_dist_floor = entry * (1.0 - min_sl_pct)
         sl = min(candidate_sl, min_sl_dist_floor)
+
+        sym_u = str(symbol or "").upper()
+        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
+            sl = min(sl, entry - atr_val)
 
         if sl >= entry: sl = np.min(lows[-5:]) * 0.998
         
@@ -271,7 +275,7 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         if ema_26_val:
             ema_sl_bound = ema_26_val - (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
             sl = min(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.2% max)
+        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
         sl = max(sl, min_sl_floor)
         if sl >= entry:
             sl = entry * 0.990
@@ -330,9 +334,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         else:
             candidate_sl = sweep_sl
 
-        # Enforce Minimum 0.80% Stop-Loss Ceiling (protects against micro-wick noise / spread stopouts)
+        # Enforce Minimum Stop-Loss Ceiling (protects against micro-wick noise / spread stopouts)
         max_sl_dist_ceiling = entry * (1.0 + min_sl_pct)
         sl = max(candidate_sl, max_sl_dist_ceiling)
+
+        sym_u = str(symbol or "").upper()
+        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
+            sl = max(sl, entry + atr_val)
 
         if sl <= entry: sl = np.max(highs[-5:]) * 1.002
 
@@ -342,7 +350,7 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         if ema_26_val:
             ema_sl_bound = ema_26_val + (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
             sl = max(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.2% max)
+        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
         sl = min(sl, entry * (1 + sl_cap_pct))
         if sl <= entry:
             sl = entry * 1.010
@@ -399,10 +407,10 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         if sell_sl <= row['close']:
             sell_sl = row['close'] * 1.04
     
-    # 0. Core Strategy Filters (Volume + Trend Strength - Dynamically tuned)
+    # 0. Core Strategy Filters (Volume + Trend Strength - Universal ADX >= 20 floor)
     cfg = get_dyn_config()
     vol_thresh = cfg.get('VOLUME_MULTIPLIER', 1.2)
-    adx_thresh = cfg.get('ADX_THRESHOLD', 15.0)
+    adx_thresh = max(float(cfg.get('ADX_THRESHOLD', 20.0) or 20.0), 20.0)
 
     vol_sma = row.get('vol_sma_20', 0) if not pd.isna(row.get('vol_sma_20')) else 0
     prev_vol_sma = prev.get('vol_sma_20', 0) if not pd.isna(prev.get('vol_sma_20')) else 0
@@ -412,7 +420,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         vol_valid = (row['volume'] > vol_sma * vol_thresh) or (prev_vol_sma > 0 and prev['volume'] > prev_vol_sma * vol_thresh)
 
     adx_val = row.get('adx', 25.0)
-    adx_valid = True if pd.isna(adx_val) else (adx_val > adx_thresh)
+    adx_valid = True if pd.isna(adx_val) else (adx_val >= adx_thresh)
 
     # Candle Expansion Check (Reject Dojis/High Wicks - Body must be >= X% of total candle range)
     candle_range = max(row['high'] - row['low'], 1e-9)

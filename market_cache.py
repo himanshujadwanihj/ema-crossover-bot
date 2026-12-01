@@ -139,6 +139,10 @@ def update_btc_pulse(tf_data: dict) -> None:
 
         btc_1h_bullish = False
         btc_1h_bearish = False
+        btc_1h_reclaimed_bull = False
+        btc_1h_reclaimed_bear = False
+        btc_1h_rsi = None
+        btc_1h_live_rsi = None
         if df_1h is not None and len(df_1h) >= 26:
             df_1h_ind = _compute_indicators(df_1h)
             c1 = df_1h_ind.iloc[-1]
@@ -149,6 +153,29 @@ def update_btc_pulse(tf_data: dict) -> None:
                 btc_1h_bullish = True
             elif c1_close < c1_ema26 and c1_ema9 <= c1_ema26:
                 btc_1h_bearish = True
+
+            raw_live_rsi = c1.get('rsi')
+            if raw_live_rsi is not None and raw_live_rsi == raw_live_rsi:
+                btc_1h_live_rsi = float(raw_live_rsi)
+
+            c1_closed = df_1h_ind.iloc[-2] if len(df_1h_ind) >= 2 else c1
+            raw_closed_rsi = c1_closed.get('rsi')
+            if raw_closed_rsi is not None and raw_closed_rsi == raw_closed_rsi:
+                btc_1h_rsi = float(raw_closed_rsi)
+            elif btc_1h_live_rsi is not None:
+                btc_1h_rsi = btc_1h_live_rsi
+
+            # 2-bar confirmed 1H EMA26 reclaim detects V-reversals / top breakdowns before lagging EMA9/26 cross
+            if len(df_1h_ind) >= 3:
+                c1_prev = df_1h_ind.iloc[-3]
+                cc_cl = float(c1_closed['close'])
+                cc_e26 = float(c1_closed.get('ema_26', cc_cl))
+                pc_cl = float(c1_prev['close'])
+                pc_e26 = float(c1_prev.get('ema_26', pc_cl))
+                if cc_cl > cc_e26 and pc_cl > pc_e26:
+                    btc_1h_reclaimed_bull = True
+                elif cc_cl < cc_e26 and pc_cl < pc_e26:
+                    btc_1h_reclaimed_bear = True
 
         btc_2h_ret = 0.0
         if df_1h is not None and len(df_1h) >= 3:
@@ -166,10 +193,31 @@ def update_btc_pulse(tf_data: dict) -> None:
             "btc_15m_pumping": pumping_15m,
             "btc_1h_bullish": btc_1h_bullish,
             "btc_1h_bearish": btc_1h_bearish,
+            "btc_1h_reclaimed_bull": btc_1h_reclaimed_bull,
+            "btc_1h_reclaimed_bear": btc_1h_reclaimed_bear,
+            "btc_1h_rsi": btc_1h_rsi,
+            "btc_1h_live_rsi": btc_1h_live_rsi,
             "btc_2h_ret": btc_2h_ret,
             "btc_4h_ret": btc_4h_ret,
             "updated_at": datetime.now(timezone.utc)
         }
+    except Exception:
+        pass
+
+
+async def refresh_btc_pulse_async(session, semaphore) -> None:
+    """Refreshes _BTC_PULSE sequentially before parallel altcoin scans so no symbol reads stale BTC state."""
+    try:
+        import asyncio
+        from config import OHLCV_LIMIT
+        from fetcher import fetch_ohlcv_async
+
+        df_15m, df_1h, df_4h = await asyncio.gather(
+            fetch_ohlcv_async(session, "BTC/USDT", "15m", OHLCV_LIMIT, semaphore),
+            fetch_ohlcv_async(session, "BTC/USDT", "1h", OHLCV_LIMIT, semaphore),
+            fetch_ohlcv_async(session, "BTC/USDT", "4h", OHLCV_LIMIT, semaphore),
+        )
+        update_btc_pulse({"15M": df_15m, "1H": df_1h, "4H": df_4h})
     except Exception:
         pass
 
@@ -241,22 +289,34 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
 
     sig_clean = str(signal).upper()
 
-    # Rule 1: BTC Micro-Gate (15M Correlation) & 2H Velocity Reversal Shield
+    # Rule 1: BTC Micro-Gate (15M Correlation), 2H Velocity, 2-Bar Reclaim & 1H RSI Exhaustion Shield
     btc_2h_ret = float(pulse.get("btc_2h_ret", 0.0))
+    btc_1h_rsi = pulse.get("btc_1h_rsi")
+    btc_live_rsi = pulse.get("btc_1h_live_rsi")
     if sig_clean in ["BUY", "LONG"]:
         if pulse.get("btc_15m_dumping", False):
             return False, "BTC currently dumping below 15M 9 EMA"
         if pulse.get("btc_1h_bearish", False):
             return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
+        if pulse.get("btc_1h_reclaimed_bear", False):
+            return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
         if btc_2h_ret <= -0.8:
             return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -0.8% — Altcoin Longs blocked"
+        if (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0):
+            disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
+            return False, f"BTC 1H RSI exhausted overbought ({disp_rsi:.1f}) — Altcoin Longs blocked"
     elif sig_clean in ["SELL", "SHORT"]:
         if pulse.get("btc_15m_pumping", False):
             return False, "BTC currently pumping above 15M 9 EMA"
         if pulse.get("btc_1h_bullish", False):
             return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
+        if pulse.get("btc_1h_reclaimed_bull", False):
+            return False, "BTC closed 2 consecutive 1H bars above 26 EMA — Altcoin Shorts blocked"
         if btc_2h_ret >= 0.8:
             return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +0.8% — Altcoin Shorts blocked"
+        if (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0):
+            disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
+            return False, f"BTC 1H RSI extreme oversold ({disp_rsi:.1f}) — Altcoin Shorts blocked (Short Squeeze risk)"
 
     # Rule 2: Altcoin Relative Strength (vs BTC 4H)
     if sig_clean in ["BUY", "LONG"] and alt_tf_data:

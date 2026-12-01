@@ -938,6 +938,13 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 eth_sq_sig = "SELL"
 
                         if eth_sq_sig:
+                            from market_cache import is_btc_safe_for_altcoins
+                            is_btc_eth_ok, btc_eth_reason = is_btc_safe_for_altcoins(eth_sq_sig, symbol, tf_data)
+                            if not is_btc_eth_ok:
+                                logger.info(f"FILTERED ETH 15M SQUEEZE: {symbol} {eth_sq_sig} rejected by BTC Shield ({btc_eth_reason}).")
+                                eth_sq_sig = None
+
+                        if eth_sq_sig:
                             candle_15_ts_sq = str(df_15m_rc.index[-2])
                             unique_eth_sq_key = f"15M_TightSqueeze_{eth_sq_sig}_{candle_15_ts_sq}"
                             if not is_already_sent(symbol, unique_eth_sq_key, eth_sq_sig, candle_15_ts_sq):
@@ -1862,6 +1869,9 @@ async def main_loop():
                                 await asyncio.sleep(15)
                                 continue
 
+                        from market_cache import refresh_btc_pulse_async
+                        await refresh_btc_pulse_async(session, semaphore)
+
                         tasks = [scan_single_symbol_async(session, sym, semaphore, shock_ctx=shock_ctx) for sym in active_pairs]
                         results = await asyncio.gather(*tasks)
 
@@ -2335,7 +2345,7 @@ if __name__ == "__main__":
     from dynamic_config import set_dyn_config
     
     new_cfg = {
-        "ADX_THRESHOLD": 15.0, 
+        "ADX_THRESHOLD": 20.0, 
         "VOLUME_MULTIPLIER": 1.2,
         "BODY_RATIO": 0.25,
         "RSI_MIN": 45.0,

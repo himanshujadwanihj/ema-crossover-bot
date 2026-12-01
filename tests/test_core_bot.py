@@ -463,6 +463,139 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             pt.logger.removeHandler(h)
             pt.logger.setLevel(old_lvl)
 
+    async def test_btc_exhaustion_reclaim_gold_sl_and_universal_adx20(self):
+        import indicators as ind
+        import market_cache as mc
+
+        # 1. BTC 1H RSI oversold exhaustion (<=32) & 2-bar EMA26 reclaim block altcoin SHORTS; Gold exempt
+        n = 50
+        base_idx = pd.date_range("2026-12-01 00:00", periods=n, freq="1h", tz="UTC")
+        closes_down = [62000.0 - i * 80.0 for i in range(n)]
+        df_15m = pd.DataFrame({
+            "open": [100.0] * n, "high": [101.0] * n, "low": [99.0] * n,
+            "close": [100.0] * n, "volume": [500.0] * n,
+        }, index=pd.date_range("2026-12-01 00:00", periods=n, freq="15min", tz="UTC"))
+        df_1h_oversold = pd.DataFrame({
+            "open": closes_down, "high": [c + 40.0 for c in closes_down],
+            "low": [c - 40.0 for c in closes_down], "close": closes_down,
+            "volume": [1000.0] * n,
+        }, index=base_idx)
+        df_4h = df_1h_oversold.iloc[::4].copy()
+        mc.update_btc_pulse({"15M": df_15m, "1H": df_1h_oversold, "4H": df_4h})
+        ok_alt_sell, r_alt = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT")
+        self.assertFalse(ok_alt_sell)
+        self.assertIn("oversold", r_alt.lower())
+        ok_gold_sell, _ = mc.is_btc_safe_for_altcoins("SELL", "XAU/USDT")
+        self.assertTrue(ok_gold_sell)
+
+        # 2-bar closed reclaim above EMA26 before EMA9>EMA26 cross must block altcoin SELL
+        mc._BTC_PULSE = {
+            "btc_15m_dumping": False, "btc_15m_pumping": False,
+            "btc_1h_bullish": False, "btc_1h_bearish": False,
+            "btc_1h_reclaimed_bull": True, "btc_1h_reclaimed_bear": False,
+            "btc_1h_rsi": 48.0, "btc_1h_live_rsi": 49.0,
+            "btc_2h_ret": 0.4, "btc_4h_ret": 0.2,
+        }
+        ok_reclaim, r_rec = mc.is_btc_safe_for_altcoins("SELL", "ADA/USDT")
+        self.assertFalse(ok_reclaim)
+        self.assertIn("2 consecutive 1H bars above 26 EMA", r_rec)
+
+        # Overbought exhaustion (>=72) blocks altcoin BUY
+        mc._BTC_PULSE["btc_1h_reclaimed_bull"] = False
+        mc._BTC_PULSE["btc_1h_rsi"] = 74.0
+        ok_ob, _ = mc.is_btc_safe_for_altcoins("BUY", "ETH/USDT")
+        self.assertFalse(ok_ob)
+
+        # 2. Gold min SL (0.50%), cap (0.90%), and 1.0x ATR floor
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0050)
+        self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0090)
+        gold_idx = pd.date_range("2026-12-01 00:00", periods=60, freq="1h", tz="UTC")
+        gold_df = pd.DataFrame({
+            "open": [3635.0] * 60, "high": [3641.0] * 60, "low": [3632.0] * 60,
+            "close": [3636.0] * 60, "volume": [100.0] * 60,
+            "ema_9": [3635.0] * 60, "ema_26": [3636.0] * 60, "atr": [24.0] * 60,
+        }, index=gold_idx)
+        sl_gold_sell, _, _, _ = ind.find_liquidity_pool_targets(
+            gold_df, "SELL", 3636.86, 3638.0, symbol="XAU/USDT"
+        )
+        # 1.0x ATR (24.0 -> 0.66%) exceeds 0.50% floor and stays under 0.90% cap
+        self.assertGreaterEqual(sl_gold_sell, 3636.86 + 24.0 - 1e-6)
+        self.assertLessEqual(sl_gold_sell, 3636.86 * 1.009 + 1e-6)
+
+        sl_gold_buy, _, _, _ = ind.find_liquidity_pool_targets(
+            gold_df, "BUY", 3636.86, 3635.0, symbol="XAU/USDT"
+        )
+        self.assertLessEqual(sl_gold_buy, 3636.86 - 24.0 + 1e-6)
+        self.assertGreaterEqual(sl_gold_buy, 3636.86 * 0.991 - 1e-6)
+
+        # 3. Universal ADX >= 20 in analyze_crossovers (overrides stale config ADX_THRESHOLD=15.0)
+        cross_df = pd.DataFrame({
+            "open": [100.0] * 55, "high": [101.0] * 55, "low": [99.0] * 55,
+            "close": [100.5] * 55, "volume": [2000.0] * 55, "vol_sma_20": [1000.0] * 55,
+            "ema_9": [99.5] * 53 + [100.8, 101.0],
+            "ema_26": [100.0] * 55,
+            "rsi": [52.0] * 55, "adx": [17.5] * 55, "macd_line": [0.4] * 55, "macd_signal": [0.1] * 55,
+        }, index=pd.date_range("2026-12-01 00:00", periods=55, freq="1h", tz="UTC"))
+        with patch("indicators.get_dyn_config", return_value={"ADX_THRESHOLD": 15.0, "VOLUME_MULTIPLIER": 1.2, "BODY_RATIO": 0.25}):
+            sigs_low_adx = ind.analyze_crossovers(cross_df, symbol="CL/USDT")
+            self.assertEqual(sigs_low_adx, [])
+            cross_df["adx"] = 21.0
+            sigs_ok_adx = ind.analyze_crossovers(cross_df, symbol="CL/USDT")
+            self.assertEqual(len(sigs_ok_adx), 1)
+
+        # 4. Pullback tracker enforces ADX >= 20 on commodities & skips lagging 4H block only for Gold 1H
+        now_u = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        idx_pb = pd.DatetimeIndex([now_u - timedelta(minutes=45) - timedelta(minutes=60 * i) for i in range(49, -1, -1)])
+        rows_pb = [{
+            "open": 84.0, "high": 84.5, "low": 83.5, "close": 84.0,
+            "volume": 1000.0, "ema_9": 84.2, "ema_26": 83.8, "rsi": 52.0,
+            "adx": 16.5, "atr": 0.6, "vol_sma": 800.0, "macd_line": 0.2, "macd_signal": 0.1,
+        } for _ in range(50)]
+        rows_pb[-2].update({"open": 84.3, "close": 83.95})
+        rows_pb[-1].update({"open": 83.95, "close": 84.15, "low": 83.7, "high": 84.2, "volume": 900.0})
+        df_cl_pb = pd.DataFrame(rows_pb, index=idx_pb)
+
+        log_pb = []
+        class _H(logging.Handler):
+            def emit(self, r): log_pb.append(self.format(r))
+        h2 = _H()
+        pt.logger.addHandler(h2)
+        old_l2 = pt.logger.level
+        pt.logger.setLevel(logging.INFO)
+        try:
+            with patch("pullback_tracker._compute_indicators", return_value=df_cl_pb), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(5, 83.5, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bullish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq2:
+                await pt.check_symbol_pullbacks("CL/USDT", {"1H": df_cl_pb, "4H": df_cl_pb})
+                self.assertTrue(any("Weak Trend ADX 16.5 < 20.0" in m for m in log_pb))
+                mq2.assert_not_awaited()
+
+            # Gold 1H retest skips lagging 4H block when ADX >= 20 and elapsed >= 40m
+            df_gold_pb = df_cl_pb.copy()
+            df_gold_pb["adx"] = 28.0
+            with patch("pullback_tracker._compute_indicators", return_value=df_gold_pb), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(5, 83.5, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bearish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq3:
+                await pt.check_symbol_pullbacks("XAU/USDT", {"1H": df_gold_pb, "4H": df_gold_pb})
+                mq3.assert_awaited_once()
+        finally:
+            pt.logger.removeHandler(h2)
+            pt.logger.setLevel(old_l2)
+
 
 if __name__ == "__main__":
     unittest.main()

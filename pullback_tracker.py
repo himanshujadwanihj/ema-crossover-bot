@@ -198,7 +198,6 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
             from market_cache import is_commodity_symbol, is_stock_symbol
             tf_elapsed_ratio = 1.0
             tf_upper = str(tf).upper()
-            is_comm_or_eq = is_commodity_symbol(symbol) or is_stock_symbol(symbol)
             if tf_upper in ("1H", "4H"):
                 try:
                     c_ts = pd.Timestamp(candle_time_utc)
@@ -209,7 +208,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     elapsed_mins = max(0.0, (pd.Timestamp.now(tz="UTC") - c_ts).total_seconds() / 60.0)
                     tf_total_mins = 60.0 if tf_upper == "1H" else 240.0
                     min_late_mins = 40.0 if tf_upper == "1H" else 200.0
-                    if not is_comm_or_eq and elapsed_mins < min_late_mins:
+                    if not is_stock_symbol(symbol) and elapsed_mins < min_late_mins:
                         logger.info(f"FILTERED RETEST: {symbol} [{tf}] skipped early forming candle ({elapsed_mins:.1f}m < {min_late_mins:.0f}m needed).")
                         continue
                     tf_elapsed_ratio = max(0.15, min(1.0, elapsed_mins / tf_total_mins))
@@ -330,7 +329,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 # ─── HIGH-WINRATE UPGRADES (58% WIN RATE ENGINE) ───────────────────
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
-                if tf_label == "1H":
+                if tf_label == "1H" and not is_gold_asset:
                     h4_trend = get_trend_state(tf_data.get("4H"))
                     if h4_trend and h4_trend.lower() != target_trend:
                         logger.info(f"FILTERED 1H RETEST: {symbol} {sig_type} rejected due to opposing 4H trend ({h4_trend}).")
@@ -406,18 +405,18 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected by BTC Micro-Gate ({btc_reason}).")
                     continue
 
-                # G. HARD ADX >= 20 & TREND-AGE (<= 24 BARS) FILTER FOR CRYPTO HTF RETESTS
-                # Eliminates weak/sideways ADX 14-18 chop coins and stale/exhausted (>24h) 1H trends.
+                # G. HARD ADX >= 20 FOR ALL CRYPTO & COMMODITIES + TREND-AGE (<= 24 BARS) FOR CRYPTO 1H RETESTS
+                # Eliminates weak/sideways ADX 12-19 chop across Crypto, Gold (5M/15M/1H+), Oil, Silver & Gas.
                 adx_val_chk = (
                     float(prev_row['adx']) if ('adx' in prev_row and not pd.isna(prev_row['adx']))
                     else (float(row['adx']) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
                 )
                 from market_cache import is_commodity_symbol, is_stock_symbol
-                if tf_label not in ("5M", "15M") and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol):
+                if not is_stock_symbol(symbol):
                     if adx_val_chk < 20.0:
                         logger.info(f"FILTERED RETEST: {symbol} {tf_label} {sig_type} rejected — Weak Trend ADX {adx_val_chk:.1f} < 20.0 (Chop).")
                         continue
-                    if tf_label == "1H" and (bars_ago is None or bars_ago < 0 or bars_ago > 24):
+                    if (not is_commodity_symbol(symbol)) and tf_label == "1H" and (bars_ago is None or bars_ago < 0 or bars_ago > 24):
                         logger.info(f"FILTERED RETEST: {symbol} 1H {sig_type} rejected — Exhausted Trend ({bars_ago} bars > 24 since 1H EMA cross).")
                         continue
 
