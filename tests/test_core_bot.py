@@ -942,6 +942,96 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             ok_sq, _ = await check_elig(dict(sq_cand))
             self.assertTrue(ok_sq)
 
+    async def test_execution_safety_margin_zero_fail_closed_sl_restore_and_close_qty(self):
+        from config import AUTO_TRADE_MARGIN_INR
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_wallet_balance_summary = AsyncMock(return_value="")
+
+        # 1. Default margin_inr matches AUTO_TRADE_MARGIN_INR (₹2,000), not stale ₹1,000
+        self.assertEqual(ex.margin_inr, float(AUTO_TRADE_MARGIN_INR))
+        self.assertEqual(ex.margin_inr, 2000.0)
+
+        # 2. Explicit 0.0 marginBalance does NOT fall through to walletBalance (50000)
+        ex.shark_get = AsyncMock(return_value=(200, {"marginAsset": "INR", "marginBalance": "0", "walletBalance": "50000"}))
+        avail_zero = await ex.get_available_margin_inr(MagicMock())
+        self.assertEqual(avail_zero, 0.0)
+
+        # 3. Wallet API error returns None and execute_signal_trade fails CLOSED (zero fake deposit alert, zero order)
+        ex._positions_cache = (0.0, None)
+        ex.get_open_position = AsyncMock(return_value=None)
+        ex._last_positions_fetch_ok = True
+        ex.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        ex.shark_get = AsyncMock(return_value=(500, {"error": "timeout"}))
+        ex.shark_post = AsyncMock()
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")):
+            res_api_fail = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+        self.assertEqual(res_api_fail["status"], "skipped")
+        self.assertIn("fail-closed", res_api_fail["reason"])
+        ex.shark_post.assert_not_awaited()
+        ex.send_alert.assert_not_awaited()
+
+        # 4. Concentration Shield (AUTO_TRADE_MAX_MARGIN_PCT=20%): BTC min_lot (~₹2,000) blocked on ₹3,000 free wallet
+        ex.get_available_margin_inr = AsyncMock(return_value=3000.0)
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")):
+            res_conc = await ex.execute_signal_trade(MagicMock(), "BTC/USDT", "BUY", 95000.0, 93500.0, 97250.0, 97250.0)
+        self.assertEqual(res_conc["status"], "skipped")
+        self.assertIn("concentration cap", res_conc["reason"])
+        ex.shark_post.assert_not_awaited()
+
+        # 5. modify_stop_loss restores old SL if new SL + fallback both fail (never leave naked position)
+        ex.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_old", "clientOrderId": "cid_old",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+            "stopLossPrice": "98.5", "stopPrice": "98.5",
+        }])
+        ex.get_open_position = AsyncMock(return_value={
+            "symbol": "SOLUSDT", "positionId": "pos1", "quantity": "2.0",
+            "entryPrice": "100.0", "liquidationPrice": "90.0",
+        })
+        ex.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex.shark_post = AsyncMock(side_effect=[
+            (400, {"error": "3011", "message": "activated instantly"}),
+            (400, {"error": "3011", "message": "still invalid"}),
+            (200, {"orderId": "sl_restored"}),
+        ])
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: float(q)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq, is_trailed=False: sl):
+            mod_ok = await ex.modify_stop_loss(MagicMock(), "SOLUSDT", "BUY", 101.0, 2.0, is_trailed=True)
+        self.assertFalse(mod_ok)
+        self.assertEqual(ex.shark_post.await_count, 3)
+        self.assertAlmostEqual(ex.shark_post.call_args_list[2][0][2]["stopLossPrice"], 98.5, places=4)
+
+        # 6. close_position_market passes live price to round_coin_qty (keeps 1.6 for TRB @ $40, never clamps to 2)
+        # and cancels locking TP limit order to retry on Error 3025
+        ex.get_open_position = AsyncMock(return_value={
+            "symbol": "TRBUSDT", "positionId": "pos_trb", "positionType": "LONG",
+            "quantity": "1.6", "entryPrice": "40.0", "markPrice": "41.0",
+        })
+        ex.cancel_all_open_orders = AsyncMock(return_value=True)
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "TRBUSDT", "clientOrderId": "tp_lock", "type": "LIMIT", "subType": "TAKE_PROFIT", "placeType": "POSITION"},
+            {"symbol": "TRBUSDT", "clientOrderId": "sl_keep", "type": "STOP_MARKET", "subType": "STOP_LOSS", "placeType": "POSITION"},
+        ])
+        ex.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex.shark_post = AsyncMock(side_effect=[
+            (400, {"error": "3025", "message": "exceeds remaining position size"}),
+            (200, {"orderId": "closed_trb"}),
+        ])
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            closed_ok = await ex.close_position_market(MagicMock(), "TRBUSDT", reason="TP1 REVERSAL PROTECTION")
+        self.assertTrue(closed_ok)
+        self.assertEqual(ex.shark_post.call_args_list[0][0][2]["quantity"], 1.6)
+        ex.shark_delete.assert_awaited_once_with(
+            ex.shark_delete.call_args[0][0], "/v1/order/delete-order", {"clientOrderId": "tp_lock"}
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()

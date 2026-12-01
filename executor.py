@@ -420,7 +420,7 @@ class SharkExchangeExecutor:
         self.api_secret = api_secret or os.getenv("SHARK_API_SECRET", SHARK_API_SECRET)
         self.base_url = base_url or os.getenv("SHARK_BASE_URL", SHARK_BASE_URL)
         self.telegram_chat_id = telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "771305593")
-        self.margin_inr = 1000.0
+        self.margin_inr = float(AUTO_TRADE_MARGIN_INR)
         self.leverage = AUTO_TRADE_LEVERAGE
         self.max_concurrent_trades = AUTO_TRADE_MAX_CONCURRENT
         self.excluded_symbols = AUTO_TRADE_EXCLUDED_SYMBOLS
@@ -619,21 +619,42 @@ class SharkExchangeExecutor:
             self._invalidate_order_caches()
             return 500, str(e)
 
-    async def get_available_margin_inr(self, session: aiohttp.ClientSession) -> float:
-        """Fetches available (free) margin in INR from Shark Exchange futures wallet for dynamic 2% sizing."""
+    @staticmethod
+    def _extract_numeric_field(data: dict, keys: tuple, default: float = 0.0) -> float:
+        """Reads first non-empty field without letting an explicit 0.0 fall through to later keys."""
+        if not isinstance(data, dict):
+            return default
+        for k in keys:
+            val = data.get(k)
+            if val is not None and str(val).strip() != "":
+                try:
+                    return float(val)
+                except (ValueError, TypeError):
+                    continue
+        return default
+
+    async def get_available_margin_inr(self, session: aiohttp.ClientSession) -> float | None:
+        """Fetches available (free) margin in INR from Shark Exchange futures wallet for dynamic 4.0% sizing.
+        Returns None on API/network failure so execution fails closed instead of misreporting ₹0.00.
+        """
         if not self.is_configured() or not session:
-            return 0.0
+            return None
         try:
             status, resp = await self.shark_get(session, "/v1/wallet/futures-wallet/details")
             if status == 200 and isinstance(resp, dict):
                 data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
                 is_inr = str(data.get("marginAsset", "")).upper() == "INR" or "inrBalance" in data
-                raw_avail = float(data.get("marginBalance") or data.get("withdrawableBalance") or data.get("availableBalance") or data.get("walletBalance") or data.get("inrBalance") or 0.0)
-                if raw_avail > 0:
-                    return raw_avail if is_inr else (raw_avail * self.usd_inr_rate)
+                raw_avail = self._extract_numeric_field(
+                    data,
+                    ("marginBalance", "withdrawableBalance", "availableBalance", "walletBalance", "inrBalance"),
+                    default=0.0,
+                )
+                avail_inr = max(0.0, raw_avail if is_inr else (raw_avail * self.usd_inr_rate))
+                return avail_inr
+            logger.warning(f"Wallet margin check failed (status={status}) for {self.name}: {resp}")
         except Exception as e:
             logger.error(f"Error fetching available margin for dynamic sizing: {e}")
-        return 0.0
+        return None
 
     def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float = None, available_margin_inr: float = None, adx: float = None) -> tuple:
         """
@@ -645,12 +666,12 @@ class SharkExchangeExecutor:
         clean_sym = clean_contract_symbol(symbol)
         # USER DIRECTIVE: Exact 4.0% Dynamic Margin Sizing based on AVAILABLE (Free) Margin on Broker
         # Trade Margin is strictly 4.0% of Available Margin (e.g. ₹3,000 on ₹75,000 free margin).
-        if available_margin_inr and float(available_margin_inr) > 0:
+        if available_margin_inr is not None and float(available_margin_inr) > 0:
             margin_inr = round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * float(AUTO_TRADE_MARGIN_PCT)), 2)
         elif self.margin_inr and float(self.margin_inr) > 0:
             margin_inr = float(self.margin_inr)
         else:
-            margin_inr = 2000.0
+            margin_inr = float(AUTO_TRADE_MARGIN_INR)
 
         min_lot = get_exchange_min_qty(clean_sym)
         # Enforce Minimum Margin floor for high-priced coins (BTC, ETH, etc.) to ensure total_qty >= exchange min lot
@@ -1158,6 +1179,10 @@ class SharkExchangeExecutor:
                 if st_tp in (200, 201):
                     tp_updated = True
                     logger.info(f"Placed trailed 100% TP for {clean_sym} at {clean_new_tp} qty={pos_qty}")
+                elif current_tp > 0:
+                    logger.warning(f"Failed placing trailed TP {clean_new_tp} for {clean_sym}: {res_tp} — restoring previous TP {current_tp}")
+                    tp_payload["price"] = round_price(clean_sym, current_tp)
+                    await self.shark_post(session, "/v1/order/place-order", tp_payload)
 
             # Persist deferred new-signal entry SL milestone monotonically for same-direction open trade
             cont_target_saved = False
@@ -1231,9 +1256,9 @@ class SharkExchangeExecutor:
             if status == 200 and isinstance(resp, dict):
                 data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
                 is_inr = str(data.get("marginAsset", "")).upper() == "INR" or "inrBalance" in data
-                raw_total = float(data.get("walletBalance") or data.get("inrBalance") or data.get("totalBalance") or 0.0)
-                raw_avail = float(data.get("marginBalance") or data.get("withdrawableBalance") or data.get("availableBalance") or raw_total)
-                raw_locked = float(data.get("lockedBalance") or data.get("lockedBalanceIsolated") or max(0.0, raw_total - raw_avail))
+                raw_total = self._extract_numeric_field(data, ("walletBalance", "inrBalance", "totalBalance"), default=0.0)
+                raw_avail = self._extract_numeric_field(data, ("marginBalance", "withdrawableBalance", "availableBalance"), default=raw_total)
+                raw_locked = self._extract_numeric_field(data, ("lockedBalance", "lockedBalanceIsolated"), default=max(0.0, raw_total - raw_avail))
                 if is_inr:
                     inr_total = raw_total
                     inr_avail = raw_avail
@@ -1388,15 +1413,18 @@ class SharkExchangeExecutor:
 
         # 3. Position Sizing (Exact 4.0% Dynamic sizing on AVAILABLE Free Margin on Broker)
         avail_margin_inr = await self.get_available_margin_inr(session)
-        if avail_margin_inr is not None and avail_margin_inr < 500.0:
-            logger.warning(f"INSUFFICIENT AVAILABLE MARGIN ON BROKER: Only ₹{avail_margin_inr:,.2f} INR free (Min ₹500 required). Skipping {clean_sym}.")
+        if avail_margin_inr is None:
+            logger.warning(f"WALLET MARGIN CHECK FAILED for {clean_sym} — aborting execution safely (fail-closed).")
+            return {"status": "skipped", "reason": f"Wallet margin API check failed for {clean_sym} (fail-closed safety guard)"}
+        if avail_margin_inr < float(AUTO_TRADE_MIN_MARGIN_INR):
+            logger.warning(f"INSUFFICIENT AVAILABLE MARGIN ON BROKER: Only ₹{avail_margin_inr:,.2f} INR free (Min ₹{AUTO_TRADE_MIN_MARGIN_INR:,.0f} required). Skipping {clean_sym}.")
             bal_summary = await self.get_wallet_balance_summary(session)
             bal_block = f"\n\n{bal_summary}" if bal_summary else ""
             msg = (
                 f"⚠️ <b>SHARK AUTO-ORDER MARGIN ALERT</b>\n\n"
                 f"Signal for <b>{clean_sym}</b> [{signal}] could not be executed.\n"
                 f"<b>Reason:</b> Insufficient Free Margin in Shark Futures Wallet (Current: ₹{avail_margin_inr:,.2f} INR).\n"
-                f"<b>Minimum Required:</b> ₹500 INR (or 4.0% of capital).\n"
+                f"<b>Minimum Required:</b> ₹{AUTO_TRADE_MIN_MARGIN_INR:,.0f} INR (4.0% dynamic sizing floor).\n"
                 f"<i>Please deposit/transfer funds into your Shark Exchange Futures Wallet.</i>{bal_block}"
             )
             await self.send_alert(msg)
@@ -1405,6 +1433,20 @@ class SharkExchangeExecutor:
         if total_qty <= 0:
             logger.error(f"Position size calculation resulted in 0 quantity for {clean_sym}.")
             return {"status": "error", "reason": "Invalid position size calculation"}
+        est_margin_inr = round(margin_usdt * self.usd_inr_rate, 2)
+        max_slot_inr = max(float(AUTO_TRADE_MIN_MARGIN_INR), float(avail_margin_inr) * float(AUTO_TRADE_MAX_MARGIN_PCT))
+        if est_margin_inr > float(avail_margin_inr) * 0.95:
+            logger.warning(
+                f"INSUFFICIENT FREE MARGIN FOR MIN LOT: {clean_sym} needs ₹{est_margin_inr:,.2f} INR "
+                f"(Free: ₹{avail_margin_inr:,.2f} INR). Skipping safely."
+            )
+            return {"status": "skipped", "reason": f"Min-lot margin ₹{est_margin_inr:,.0f} exceeds free margin ₹{avail_margin_inr:,.0f} INR"}
+        if est_margin_inr > max_slot_inr:
+            logger.warning(
+                f"MARGIN CONCENTRATION SHIELD: {clean_sym} min-lot requires ₹{est_margin_inr:,.2f} INR "
+                f"(> {AUTO_TRADE_MAX_MARGIN_PCT*100:.0f}% cap ₹{max_slot_inr:,.2f} INR). Skipping cleanly."
+            )
+            return {"status": "skipped", "reason": f"Min-lot margin ₹{est_margin_inr:,.0f} exceeds {AUTO_TRADE_MAX_MARGIN_PCT*100:.0f}% concentration cap ₹{max_slot_inr:,.0f} INR"}
 
         clean_entry = round_price(clean_sym, entry)
         clean_sl = round_price(clean_sym, sl)
@@ -1847,7 +1889,14 @@ class SharkExchangeExecutor:
             live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
             entry_p = float(pos.get("entryPrice") or pos.get("avgPrice") or clean_new_sl)
             clean_new_sl = enforce_sl_above_liquidation(clean_sym, entry_p, clean_new_sl, direction, self.leverage, live_liq, is_trailed=is_trailed)
-            clean_qty  = round_coin_qty(clean_sym, actual_qty, price=clean_new_sl)
+            clean_qty = round_coin_qty(clean_sym, actual_qty, price=clean_new_sl)
+            if actual_qty > 0 and clean_qty > actual_qty:
+                clean_qty = actual_qty
+
+            prev_sl_price = (
+                float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0)
+                if sl_orders else 0.0
+            )
 
             # ── KEY FIX: Cancel OLD SL FIRST by orderId or clientOrderId to avoid error 3023 ──
             for o in sl_orders:
@@ -1894,6 +1943,7 @@ class SharkExchangeExecutor:
 
             # ── Handle error 3011: SL would activate instantly (price at/near trigger) ──
             err_str = str(res)
+            fallback_sl = None
             if "3011" in err_str or "activated instantly" in err_str:
                 logger.warning(f"SL at {clean_new_sl} would activate instantly for {clean_sym}. Retrying 0.3% away...")
                 if exit_side == "SELL":   # LONG — SL is below price
@@ -1909,6 +1959,23 @@ class SharkExchangeExecutor:
                     logger.warning(f"Fallback SL also failed for {clean_sym}: {res2}")
             else:
                 logger.warning(f"Could not place trailed SL for {clean_sym}: {res}")
+
+            # Emergency restore of previous SL so the live position never sits unprotected
+            clean_prev_sl = round_price(clean_sym, prev_sl_price) if prev_sl_price > 0 else 0.0
+            if clean_prev_sl > 0 and clean_prev_sl not in (clean_new_sl, fallback_sl):
+                restore_payload = dict(sl_payload, stopLossPrice=clean_prev_sl)
+                st_rst, res_rst = await self.shark_post(session, "/v1/order/place-order", restore_payload)
+                if st_rst in (200, 201):
+                    logger.warning(f"🛡️ Restored previous SL for {clean_sym} at {clean_prev_sl} after trailed SL failure.")
+                else:
+                    logger.critical(f"🚨 CRITICAL: Failed to restore previous SL for {clean_sym} @ {clean_prev_sl}: {res_rst}")
+                    await self._alert_critical_worker_error(
+                        f"sl_restore_{clean_sym}", "modify_stop_loss", RuntimeError(f"Unprotected position {clean_sym}: {res_rst}")
+                    )
+            elif sl_orders:
+                await self._alert_critical_worker_error(
+                    f"sl_place_{clean_sym}", "modify_stop_loss", RuntimeError(f"Failed replacing SL for {clean_sym}: {res}")
+                )
 
         except Exception as e:
             logger.error(f"Error modifying stop loss for {clean_sym}: {e}")
@@ -2078,7 +2145,10 @@ class SharkExchangeExecutor:
                 raw_qty_signed = float(pos.get("quantity") or pos.get("positionAmount") or pos.get("amount") or 0)
                 exit_side = "SELL" if raw_qty_signed > 0 else "BUY"
 
-            clean_qty = round_coin_qty(clean_sym, qty)
+            exit_p_ref = float(pos.get("markPrice") or pos.get("lastPrice") or pos.get("entryPrice") or 0)
+            clean_qty = round_coin_qty(clean_sym, qty, price=exit_p_ref)
+            if qty > 0 and clean_qty > qty:
+                clean_qty = qty
 
             # FIRST cancel resting open orders so Shark Exchange releases the reserved reduce-only quantity lock
             await self.cancel_all_open_orders(session, clean_sym)
@@ -2094,6 +2164,29 @@ class SharkExchangeExecutor:
                 "quantity": clean_qty
             }
             st, res = await self.shark_post(session, "/v1/order/place-order", payload)
+            if st not in (200, 201) and (
+                "exceeds remaining position size" in str(res).lower()
+                or "3025" in str(res)
+                or "locked" in str(res).lower()
+            ):
+                still_pos = await self.get_open_position(session, clean_sym)
+                if still_pos:
+                    still_qty = abs(float(still_pos.get("quantity") or still_pos.get("positionAmount") or still_pos.get("amount") or 0))
+                    if still_qty > 0:
+                        # Cancel any reduce-only TP limit orders locking position qty while preserving SL, then retry
+                        sym_ords = await self.get_open_orders(session, symbol=clean_sym)
+                        for o_tp in sym_ords:
+                            typ_tp = str(o_tp.get("type") or "").upper()
+                            sub_tp = str(o_tp.get("subType") or "").upper()
+                            cid_tp = o_tp.get("clientOrderId")
+                            if cid_tp and typ_tp == "LIMIT" and sub_tp != "STOP_LOSS":
+                                await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid_tp)})
+                        await asyncio.sleep(0.3)
+                        retry_qty = round_coin_qty(clean_sym, still_qty, price=exit_p_ref)
+                        if retry_qty > still_qty:
+                            retry_qty = still_qty
+                        payload["quantity"] = retry_qty
+                        st, res = await self.shark_post(session, "/v1/order/place-order", payload)
             if st in (200, 201):
                 logger.info(f"Position for {clean_sym} closed at MARKET on Shark Exchange ({reason}).")
                 
@@ -2149,8 +2242,10 @@ class SharkExchangeExecutor:
             else:
                 logger.error(f"Failed to close position at market for {clean_sym}: {res}")
                 if "exceeds remaining position size" in str(res).lower() or "3025" in str(res):
-                    logger.warning(f"Position size already reduced or closed on exchange for {clean_sym}. Purging resting orders.")
-                    await self.cancel_all_open_orders(session, clean_sym)
+                    still_open = await self.get_open_position(session, clean_sym)
+                    if not still_open:
+                        logger.warning(f"Position already closed on exchange for {clean_sym}. Purging resting orders.")
+                        await self.cancel_all_open_orders(session, clean_sym)
                 return False
         except Exception as e:
             logger.error(f"Error in close_position_market for {clean_sym}: {e}")
@@ -3137,10 +3232,12 @@ class SharkExchangeExecutor:
 
         initial_qty, tp1_qty, _, tp3_qty, _, _ = self.calculate_position_size(clean_sym, real_entry, sl_price=initial_sl)
         state_qty = float((state_entry.get("total_qty") if state_entry else 0) or 0)
-        if state_qty > 0 and real_qty <= 0:
+        if state_qty > 0:
             initial_qty = state_qty
+        elif real_qty > 0:
+            initial_qty = real_qty
         elif initial_qty <= 0:
-            initial_qty = real_qty if real_qty > 0 else 1.0
+            initial_qty = 1.0
 
         # USER DIRECTIVE: 100% Full Profit Booking at TP1 (No 70/30, No Runner Retracement)
         tp1_qty = initial_qty
@@ -3710,7 +3807,8 @@ class MultiAccountExecutor:
                 p_dir_raw = str(pos_a.get("positionType") or pos_a.get("positionSide") or pos_a.get("side") or "").upper()
                 direction = "BUY" if p_dir_raw in ("LONG", "BUY") else "SELL"
                 pos_entry_a = float(pos_a.get("entryPrice") or pos_a.get("avgPrice") or 0)
-                entry_a = float(pos_a.get("markPrice") or pos_a.get("lastPrice") or pos_entry_a or 0)
+                ord_mark_a = next((float(o.get("curMarketPrice") or 0) for o in acc_orders[acc_a.name].get(sym, []) if float(o.get("curMarketPrice") or 0) > 0), 0.0)
+                entry_a = float(pos_a.get("markPrice") or pos_a.get("lastPrice") or ord_mark_a or pos_entry_a or 0)
                 if entry_a <= 0:
                     continue
 

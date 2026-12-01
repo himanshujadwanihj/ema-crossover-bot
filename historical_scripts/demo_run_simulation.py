@@ -41,10 +41,10 @@ def test_assert(condition, description):
         tests_failed += 1
 
 # ── TEST 1: Margin & Sizing Math ──────────────────────────────────────────────
-print("\n[TEST 1] MARGIN & POSITION SIZING MATH (RS 1,500 INR @ 10x)")
+print("\n[TEST 1] MARGIN & POSITION SIZING MATH (RS 2,000 INR @ 10x)")
 total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt = executor.calculate_position_size("BTCUSDT", 65000.0)
-test_assert(AUTO_TRADE_MARGIN_INR == 1500.0, f"AUTO_TRADE_MARGIN_INR is {AUTO_TRADE_MARGIN_INR} (expected 1500.0)")
-test_assert(round(margin_usdt, 2) == round(1500.0 / 102.0, 2), f"Margin USDT is ${margin_usdt:.2f} (~$14.71 USDT)")
+test_assert(AUTO_TRADE_MARGIN_INR == 2000.0, f"AUTO_TRADE_MARGIN_INR is {AUTO_TRADE_MARGIN_INR} (expected 2000.0)")
+test_assert(round(margin_usdt, 2) == round(2000.0 / 102.0, 2), f"Margin USDT is ${margin_usdt:.2f} (~$19.61 USDT)")
 test_assert(round(notional_usdt, 2) == round(margin_usdt * 10, 2), f"Notional USDT is ${notional_usdt:.2f} (~$147.06 USDT)")
 
 # ── TEST 2: Quantity Rounding & Lot Sizes (AVAX 3006 Fix) ─────────────────────

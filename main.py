@@ -2217,28 +2217,38 @@ async def main_loop():
 
                                     # USER DIRECTIVE: Max 5 Concurrent Same-Direction At-Risk Trades Shield (tightened to 2 during BTC Shock)
                                     # Trades whose live SL is moved to Breakeven (entry price) or Profit-Lock are Zero-Risk & EXEMPT!
+                                    # For multi-account continuation signals, an account already holding `sym` can always trail SL/TP,
+                                    # while any secondary account opening a fresh trade on `sym` must still honor its directional cap.
                                     cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
                                     slot_cap = 2 if (is_shock_active and not is_cand_exempt_shock) else 5
-                                    blocked_acc_names = []
-                                    if not is_same_dir_continuation:
-                                        slot_info = await executor.get_directional_risk_slots(
-                                            session,
-                                            signal=sig,
-                                            max_at_risk=slot_cap,
-                                            batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+                                    slot_info = await executor.get_directional_risk_slots(
+                                        session,
+                                        signal=sig,
+                                        max_at_risk=slot_cap,
+                                        batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+                                    )
+                                    blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
+                                    if is_same_dir_continuation and blocked_acc_names:
+                                        filtered_blocked = []
+                                        for b_name in blocked_acc_names:
+                                            b_acc = next((a for a in executor.get_all_configured_accounts() if a.name == b_name), None)
+                                            b_pos = await b_acc.get_open_position(session, sym) if b_acc else None
+                                            b_qty = abs(float((b_pos or {}).get("quantity") or (b_pos or {}).get("positionAmount") or 0))
+                                            if b_qty <= 0:
+                                                filtered_blocked.append(b_name)
+                                        blocked_acc_names = filtered_blocked
+                                    if slot_info["breakeven_syms"]:
+                                        logger.info(
+                                            f"🛡️ Directional Risk Slots [{cand_dir}]: {slot_info['at_risk_count']}/{slot_cap} at-risk "
+                                            f"({', '.join(slot_info['at_risk_syms']) or 'None'}) | Breakeven-exempt: "
+                                            f"{', '.join(slot_info['breakeven_syms'])}"
                                         )
-                                        blocked_acc_names = slot_info.get("blocked_accounts") or []
-                                        if slot_info["breakeven_syms"]:
-                                            logger.info(
-                                                f"🛡️ Directional Risk Slots [{cand_dir}]: {slot_info['at_risk_count']}/{slot_cap} at-risk "
-                                                f"({', '.join(slot_info['at_risk_syms']) or 'None'}) | Breakeven-exempt: "
-                                                f"{', '.join(slot_info['breakeven_syms'])}"
-                                            )
-                                        if not slot_info["allowed"]:
-                                            basket_reason = slot_info["reason"]
-                                            logger.info(f"Skipping {sym} — {basket_reason}")
-                                            await notify_signal_rejection(sym, sig, basket_reason, cand=cand)
-                                            continue
+                                    all_acc_names = {a.name for a in executor.get_all_configured_accounts()}
+                                    if (not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names))):
+                                        basket_reason = slot_info["reason"]
+                                        logger.info(f"Skipping {sym} — {basket_reason}")
+                                        await notify_signal_rejection(sym, sig, basket_reason, cand=cand)
+                                        continue
 
                                     # Verify duplicate check before submitting order (bypassed if same-direction continuation trailing)
                                     if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):

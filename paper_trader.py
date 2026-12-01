@@ -20,10 +20,10 @@ from config import (
 logger = logging.getLogger("paper_trader")
 
 WALLET_FILE = "/data/paper_wallet.json" if os.path.isdir("/data") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "paper_wallet.json")
-MARGIN_INR = 1500.0
+MARGIN_INR = 2000.0
 LEVERAGE = 10
 NOTIONAL_INR = MARGIN_INR * LEVERAGE  # Baseline fallback
-RISK_PER_TRADE_PCT = 0.025            # 2.5% Account Risk per Trade
+RISK_PER_TRADE_PCT = 0.04             # 4.0% Account Margin/Risk per Trade
 MIN_MARGIN_INR = 500.0                # Minimum margin per slot
 MAX_MARGIN_PCT = 0.20                 # Max 20% account margin per slot
 INITIAL_CAPITAL = 100000.0

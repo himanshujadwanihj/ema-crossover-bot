@@ -342,9 +342,9 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
 
         st, wallet_resp = await target_acc.shark_get(session, "/v1/wallet/futures-wallet/details")
         w_data = wallet_resp.get("data") if isinstance(wallet_resp, dict) and isinstance(wallet_resp.get("data"), dict) else (wallet_resp if isinstance(wallet_resp, dict) else {})
-        raw_total = float(w_data.get("walletBalance") or w_data.get("inrBalance") or w_data.get("totalBalance") or 0.0)
-        raw_avail = float(w_data.get("marginBalance") or w_data.get("withdrawableBalance") or w_data.get("availableBalance") or raw_total)
-        raw_locked = float(w_data.get("lockedBalance") or w_data.get("lockedBalanceIsolated") or max(0.0, raw_total - raw_avail))
+        raw_total = target_acc._extract_numeric_field(w_data, ("walletBalance", "inrBalance", "totalBalance"), default=0.0)
+        raw_avail = target_acc._extract_numeric_field(w_data, ("marginBalance", "withdrawableBalance", "availableBalance"), default=raw_total)
+        raw_locked = target_acc._extract_numeric_field(w_data, ("lockedBalance", "lockedBalanceIsolated"), default=max(0.0, raw_total - raw_avail))
 
         # Fetch funding (INR) wallet directly from Shark Exchange (where user manually sweeps / sets aside profit)
         st_fund, fund_resp = await target_acc.shark_get(session, "/v1/wallet/funding-wallet/details")
