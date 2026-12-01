@@ -1075,7 +1075,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 MAJOR_PREFIXES = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI", "NEAR", "DOT", "LTC", "UNI", "AAVE", "BCH", "XAU", "XAUT"]
                 is_super = (symbol in SUPER_MAJORS or any(m in symbol for m in MAJOR_PREFIXES))
 
-                if label in ["30M", "30m"] and not is_super:
+                if label in ["30M", "30m"]:
                     target_trend = "bullish" if signal == "BUY" else "bearish"
                     is_1h_aligned = tf_states.get("1H", "").lower() == target_trend
                     aligned_count_check = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_trend)
@@ -1092,7 +1092,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     from indicators import _compute_indicators
                     df_ind = _compute_indicators(df)
                     adx_val = df_ind.iloc[-2].get("adx", 0.0)
-                    is_adx_valid = (not pd.isna(adx_val)) and (adx_val > 15.0)
+                    is_adx_valid = (not pd.isna(adx_val)) and (adx_val >= 20.0)
 
                     candle_body = abs(cross_candle["close"] - cross_candle["open"])
                     candle_range = abs(cross_candle["high"] - cross_candle["low"])
@@ -1102,7 +1102,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     if not (is_vol_surge and is_adx_valid and is_valid_body):
                         logger.debug(
                             f"30M signal for {symbol} [{signal}] skipped — Tech Quality Failed: "
-                            f"Vol Surge:{is_vol_surge}, ADX > 15:{is_adx_valid}, Body >= 25%:{is_valid_body}"
+                            f"Vol Surge:{is_vol_surge}, ADX >= 20:{is_adx_valid}, Body >= 25%:{is_valid_body}"
                         )
                         continue
 
@@ -1951,6 +1951,10 @@ async def main_loop():
                                 if stars < 3:
                                     return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
 
+                                # 30M Crossovers have negative expectancy in backtest (PF 0.85-0.95 vs 1H PF 1.65) -> signal only
+                                if str(c.get("tf_label", "")).upper() == "30M" or c.get("is_30m_early"):
+                                    return False, "30M Crossovers restricted to Telegram signal-only (auto-execution uses 1H+ setups)."
+
                                 # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST
                                 from signal_analyser import analyse_signal
                                 f_rsi_val = None
@@ -1998,14 +2002,20 @@ async def main_loop():
                                 # USER DIRECTIVE:
                                 # "If AI score above 77 and RSI sign not there, still execute the trade!
                                 # 3-Star or 4-Star trade RSI sign not there but score above 77 -> execute the trade!"
+                                # Hard RSI Exhaustion Guardrails even on AI Score > 77 bypass:
+                                # Never chase overbought tops (BUY RSI > 68) or short oversold crash bottoms (SELL RSI < 32).
                                 if not is_rsi_valid:
-                                    if quality_score > 77:
+                                    rsi_within_extreme_bounds = (
+                                        f_rsi_val is not None
+                                        and ((sig == "BUY" and f_rsi_val <= 68.0) or (sig == "SELL" and f_rsi_val >= 32.0))
+                                    )
+                                    if quality_score > 77 and rsi_within_extreme_bounds:
                                         logger.info(
                                             f"🚀 AI QUALITY OVERRIDE for {sym} [{sig}]: Score {quality_score}/100 > 77 with {stars}★ Confluence! "
                                             f"Executing trade despite RSI ({rsi_fail_reason}) per user directive."
                                         )
                                     else:
-                                        return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 <= 77; requires healthy RSI)."
+                                        return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 or extreme RSI exhaustion)."
                                 else:
                                     # RSI is healthy!
                                     # For 3-Star and 4-Star setups with verified healthy RSI:
@@ -2111,11 +2121,17 @@ async def main_loop():
                                 top_candidates = eligible_candidates
                                 logger.info(f"🏆 ALL {len(top_candidates)} ELIGIBLE SETUP(S) SELECTED FOR SHARK EXECUTION (No portfolio cap).")
                                 batch_submitted_by_dir = {"BUY": [], "SELL": []}
+                                batch_touched_shark_syms = set()
                                 shock_crypto_executed = 0
                                 for cand in top_candidates:
                                     sym = cand["symbol"]
                                     sig = cand["signal"]
                                     stars = cand.get("aligned_count", 0)
+                                    from executor import to_shark_symbol
+                                    cand_shark_sym = to_shark_symbol(sym)
+                                    if cand_shark_sym in batch_touched_shark_syms:
+                                        logger.debug(f"Skipping same-batch alias/duplicate for {sym} ({cand_shark_sym})")
+                                        continue
                                     from market_cache import is_commodity_symbol, is_stock_symbol
                                     is_cand_exempt_shock = is_commodity_symbol(sym) or is_stock_symbol(sym)
 
@@ -2185,6 +2201,8 @@ async def main_loop():
                                         await notify_signal_rejection(sym, sig, f"Shark Broker Exception: {e_exec}", cand=cand)
                                         continue
 
+                                    if shark_res and shark_res.get("status") in ("success", "partial_success", "trailed"):
+                                        batch_touched_shark_syms.add(cand_shark_sym)
                                     if shark_res and shark_res.get("status") in ("success", "partial_success"):
                                         if is_shock_active and not is_cand_exempt_shock:
                                             shock_crypto_executed += 1

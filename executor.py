@@ -2660,6 +2660,16 @@ class SharkExchangeExecutor:
                                     logger.info(f"🛡️ AUTO-HEAL: Upgrading SL for active position {sym} [{direction}] from {sl_p_raw} to safe floor {min_dist_threshold}")
                                     await self.modify_stop_loss(session, sym, direction, min_dist_threshold, pos_qty_abs)
                                     self._tp_sl_heal_lock[sym + "_sl_adjust"] = time.time()
+                                    if min_dist_threshold > 0 and min_dist_threshold != entry_price:
+                                        risk_step = abs(entry_price - min_dist_threshold)
+                                        self._tp_sl_heal_lock.pop(sym + "_enforced_tp1", None)
+                                        self._tp_sl_heal_lock.pop(sym + "_tp1_realigned", None)
+                                        self._tp_sl_heal_lock.pop(sym + "_tp", None)
+                                        try:
+                                            from state import update_latest_shark_state
+                                            update_latest_shark_state(sym, {"initial_sl": min_dist_threshold, "cur_sl": min_dist_threshold})
+                                        except Exception:
+                                            pass
                                     break
 
                 # TP HEAL & SCALE-IN: Re-place 100% 1-TP if missing or undersized
@@ -2685,11 +2695,17 @@ class SharkExchangeExecutor:
                     if valid_tp_prices:
                         if direction == "BUY":
                             nearest_tp = min(valid_tp_prices)
-                            if nearest_tp > (entry_price + (target_r + 0.15) * risk_step):
+                            if (
+                                nearest_tp > (entry_price + (target_r + 0.15) * risk_step)
+                                or nearest_tp < (entry_price + (target_r - 0.15) * risk_step)
+                            ):
                                 has_distant_tp1 = True
                         else:
                             nearest_tp = max(valid_tp_prices)
-                            if nearest_tp < (entry_price - (target_r + 0.15) * risk_step):
+                            if (
+                                nearest_tp < (entry_price - (target_r + 0.15) * risk_step)
+                                or nearest_tp > (entry_price - (target_r - 0.15) * risk_step)
+                            ):
                                 has_distant_tp1 = True
 
                 should_heal_tp = (current_tp_count == 0 or is_tp_undersized or has_distant_tp1) and pos_qty_abs > 0 and tps_hit == 0 and not tp1_already_hit
@@ -2712,6 +2728,12 @@ class SharkExchangeExecutor:
                         self._tp_sl_heal_lock[sym + "_tp"] = time.time()
                         if has_distant_tp1:
                             self._tp_sl_heal_lock[realigned_key] = True
+                            self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1
+                            try:
+                                from state import update_latest_shark_state
+                                update_latest_shark_state(sym, {"tp1": calc_tp1, "tp2": calc_tp1, "tp3": calc_tp1})
+                            except Exception:
+                                pass
                         if is_tp_undersized:
                             from state import update_latest_shark_state
                             update_latest_shark_state(sym, {"tp1_hit": False, "total_qty": pos_qty_abs})

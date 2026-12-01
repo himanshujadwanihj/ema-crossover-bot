@@ -192,6 +192,29 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
             ema9 = row['ema_9']
             candle_time_utc = df.index[-1]
             candle_time_ist = get_ist_time_str(candle_time_utc)
+
+            # Late-candle confirmation & volume pace ratio for crypto 1H (>= 40m) and 4H (>= 200m).
+            # Keeps Gold/commodity/stock 5M/15M scalps and 1D/1W positional timeframes untouched.
+            from market_cache import is_commodity_symbol, is_stock_symbol
+            tf_elapsed_ratio = 1.0
+            tf_upper = str(tf).upper()
+            is_comm_or_eq = is_commodity_symbol(symbol) or is_stock_symbol(symbol)
+            if tf_upper in ("1H", "4H"):
+                try:
+                    c_ts = pd.Timestamp(candle_time_utc)
+                    if c_ts.tzinfo is None:
+                        c_ts = c_ts.tz_localize("UTC")
+                    else:
+                        c_ts = c_ts.tz_convert("UTC")
+                    elapsed_mins = max(0.0, (pd.Timestamp.now(tz="UTC") - c_ts).total_seconds() / 60.0)
+                    tf_total_mins = 60.0 if tf_upper == "1H" else 240.0
+                    min_late_mins = 40.0 if tf_upper == "1H" else 200.0
+                    if not is_comm_or_eq and elapsed_mins < min_late_mins:
+                        logger.info(f"FILTERED RETEST: {symbol} [{tf}] skipped early forming candle ({elapsed_mins:.1f}m < {min_late_mins:.0f}m needed).")
+                        continue
+                    tf_elapsed_ratio = max(0.15, min(1.0, elapsed_mins / tf_total_mins))
+                except Exception:
+                    tf_elapsed_ratio = 1.0
             
             macro_struct = "Unknown"
             try:
@@ -362,16 +385,18 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
 
                 # E. SOLUTION 1 - RULE 2: BOUNCE VOLUME COMPARISON
                 # Bounce candle volume must show buyer conviction, not a low-volume drift into support
+                # Pace-normalize forming candle volume by elapsed fraction so late-bar entries aren't unfairly penalized.
                 cur_vol = float(row.get('volume', 0.0))
                 prev_vol = float(prev_row.get('volume', 0.0))
+                paced_cur_vol = cur_vol / tf_elapsed_ratio if tf_elapsed_ratio > 0 else cur_vol
                 if prev_vol > 0 and cur_vol > 0:
                     if sig_type == "BUY" and prev_row['close'] < prev_row['open']:
-                        if cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Weak Bounce Volume ({cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.60 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
                             continue
                     elif sig_type == "SELL" and prev_row['close'] > prev_row['open']:
-                        if cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Weak Rejection Volume ({cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.60 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
                             continue
 
                 # F. SOLUTION 2: BTC REAL-TIME MICRO-GATE & RELATIVE STRENGTH
@@ -459,13 +484,19 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                                     tf_label=tf_label,
                                     cross_type=f"{ema_name} {action_name}",
                                 )
-                                if pb_ai.get("score", 0) > 77:
+                                rsi_within_extreme_bounds = (
+                                    (sig_type == "BUY" and cur_rsi <= 68.0) or
+                                    (sig_type == "SELL" and cur_rsi >= 32.0)
+                                )
+                                if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
                                     bypass_retest_rsi = True
-                                    logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★. Bypassing RSI filter.")
+                                    logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
+                                elif pb_ai.get("score", 0) > 77 and not rsi_within_extreme_bounds:
+                                    logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {pb_ai.get('score')}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
                             except Exception:
                                 pass
                         if not bypass_retest_rsi:
-                            logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77.")
+                            logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77 (or capped).")
                             continue
 
                 is_special = symbol in SPECIAL_LIST
