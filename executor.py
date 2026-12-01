@@ -373,6 +373,24 @@ class SharkExchangeExecutor:
         self._last_orders_fetch_ok = True
         self._sweep_first_seen = {}  # order/symbol key -> UTC datetime fallback if exchange payload omits timestamp
         self._missing_ts_logged = set()
+        self._worker_error_alert_ts = {}  # error_key -> last Telegram alert epoch sec (rate-limited)
+
+    async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
+        """Rate-limited Telegram admin alert so silent background worker failures are immediately visible."""
+        now_ts = time.time()
+        last_ts = self._worker_error_alert_ts.get(error_key, 0.0)
+        if (now_ts - last_ts) < cooldown_sec:
+            return
+        self._worker_error_alert_ts[error_key] = now_ts
+        try:
+            err_msg = f"{type(err).__name__}: {err}"
+            await self.send_alert(
+                f"🚨 <b>BOT WORKER ERROR ({context})</b>\n"
+                f"<code>{err_msg[:350]}</code>\n"
+                f"<i>Check Railway logs immediately. Rate-limited 1x/15m per error type.</i>"
+            )
+        except Exception:
+            pass
 
     async def send_alert(self, message: str):
         """Sends isolated alert to this specific account's Telegram DM and CCs Master Admin."""
@@ -2099,6 +2117,7 @@ class SharkExchangeExecutor:
                             logger.warning(f"EXCHANGE SWEEPER: Expired entry order for {sym} missing clientOrderId/orderId (keys={list(o.keys())})")
                 except Exception as o_err:
                     logger.error(f"Error sweeping individual entry order {o.get('symbol') or o.get('clientOrderId')}: {o_err}")
+                    await self._alert_critical_worker_error("sweep_order", "sweep_expired_entry_orders[order]", o_err)
 
             # Prune disappeared orders from first-seen tracker
             for k_old in list(self._sweep_first_seen.keys()):
@@ -2106,6 +2125,7 @@ class SharkExchangeExecutor:
                     self._sweep_first_seen.pop(k_old, None)
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
+            await self._alert_critical_worker_error("sweep_outer", "sweep_expired_entry_orders", e)
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """
@@ -2790,6 +2810,7 @@ class SharkExchangeExecutor:
 
         except Exception as e:
             logger.error(f"Error in sync_and_manage_live_orders: {e}")
+            await self._alert_critical_worker_error("sync_orders", "sync_and_manage_live_orders", e)
 
     async def update_trailing_sl_on_tp_hit(
         self,
