@@ -220,12 +220,17 @@ async def dispatch_candidate_batch(
     with per-account concurrency bounds and audit recording.
     """
     from executor import executor, to_shark_symbol
-    from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd
+    from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd, record_trade_activity_ts
+    from indicators import get_btc_shock_context
+    from market_cache import is_commodity_symbol, is_stock_symbol
 
     executor.reload_accounts()
     results_summary: List[Dict[str, Any]] = []
     batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
     batch_touched_shark_syms = set()
+    shock_ctx = get_btc_shock_context()
+    is_shock_active = bool(shock_ctx.get("active"))
+    shock_crypto_executed = 0
 
     for cand in top_candidates:
         sym = cand["symbol"]
@@ -236,8 +241,9 @@ async def dispatch_candidate_batch(
         if cand_shark_sym in batch_touched_shark_syms:
             logger.debug(f"Skipping same-batch alias/duplicate for {sym} ({cand_shark_sym})")
             continue
+        is_cand_exempt_shock = is_commodity_symbol(sym) or is_stock_symbol(sym)
 
-        # Continuation check across accounts; per-account trail vs fresh entry honors per-account 5-slot cap
+        # Continuation check across accounts; per-account trail vs fresh entry honors per-account slot cap
         active_pos = await executor.get_open_position(session, sym)
         is_same_dir_continuation = False
         if active_pos:
@@ -248,10 +254,21 @@ async def dispatch_candidate_batch(
                 if pos_dir == cand_dir:
                     is_same_dir_continuation = True
 
+        # BTC Shock Basket Cap: max 1 new crypto chase per cycle & max 2 concurrent at-risk positions during shock/Chaser
+        if is_shock_active and not is_cand_exempt_shock and not is_same_dir_continuation:
+            if shock_crypto_executed >= 1:
+                cap_reason = "BTC Volatility Shock Cap: max 1 crypto chase per cycle to prevent simultaneous SLs."
+                logger.info(f"Skipping {sym} — {cap_reason}")
+                if notify_rejection_cb:
+                    await notify_rejection_cb(sym, sig, cap_reason, cand=cand)
+                results_summary.append({"symbol": sym, "status": "skipped", "reason": cap_reason})
+                continue
+
+        slot_cap = 2 if ((is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
         slot_info = await executor.get_directional_risk_slots(
             session,
             signal=sig,
-            max_at_risk=5,
+            max_at_risk=slot_cap,
             batch_submitted_syms=batch_submitted_by_dir[cand_dir],
         )
         blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
@@ -306,6 +323,8 @@ async def dispatch_candidate_batch(
         if shark_res and shark_res.get("status") in ("success", "partial_success", "trailed"):
             batch_touched_shark_syms.add(cand_shark_sym)
         if shark_res and shark_res.get("status") in ("success", "partial_success"):
+            if is_shock_active and not is_cand_exempt_shock:
+                shock_crypto_executed += 1
             sh_sym = to_shark_symbol(sym)
             if sh_sym not in batch_submitted_by_dir[cand_dir]:
                 batch_submitted_by_dir[cand_dir].append(sh_sym)
@@ -314,6 +333,12 @@ async def dispatch_candidate_batch(
             update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
             if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
                 _set_exec_cd(sym)
+            record_trade_activity_ts()
+            try:
+                from main import reset_quiet_scan_stats
+                reset_quiet_scan_stats()
+            except Exception:
+                pass
             failed_accs = shark_res.get("failed_accounts") or []
             real_failures = [
                 f for f in failed_accs if "already exists" not in str(f.get("reason", "")).lower()
@@ -321,6 +346,13 @@ async def dispatch_candidate_batch(
             if real_failures and notify_rejection_cb:
                 part_reason = " | ".join(f"{f['account']}: {f['reason']}" for f in real_failures)
                 await notify_rejection_cb(sym, sig, f"Partial Account Rejection: {part_reason}", cand=cand)
+        elif shark_res and shark_res.get("status") == "trailed":
+            record_trade_activity_ts()
+            try:
+                from main import reset_quiet_scan_stats
+                reset_quiet_scan_stats()
+            except Exception:
+                pass
         elif shark_res and shark_res.get("status") in ("skipped", "error") and notify_rejection_cb:
             fail_reason = shark_res.get("reason", "Broker execution rejected")
             await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)

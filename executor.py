@@ -649,6 +649,19 @@ class SharkExchangeExecutor:
                     pass
         return 0.0
 
+    @staticmethod
+    def _build_delete_params(order: dict) -> dict | None:
+        """Builds a delete-order payload preferring clientOrderId with orderId fallback."""
+        if not isinstance(order, dict):
+            return None
+        cid = order.get("clientOrderId")
+        if cid:
+            return {"clientOrderId": str(cid)}
+        oid = order.get("orderId") or order.get("id")
+        if oid:
+            return {"orderId": str(oid)}
+        return None
+
     async def shark_get(self, session: aiohttp.ClientSession, endpoint: str, params: dict = None) -> tuple:
         """Executes an authenticated GET request via SharkExchangeAdapter."""
         return await self.adapter.signed_get(session, endpoint, params)
@@ -1205,9 +1218,9 @@ class SharkExchangeExecutor:
                 logger.info(f"🔄 CONTINUATION TRAIL TP: {clean_sym} [{sig_dir}] TP {current_tp} → {clean_new_tp}")
                 # Cancel existing TP orders
                 for o in tp_orders:
-                    cid = o.get("clientOrderId")
-                    if cid:
-                        await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                    del_p = self._build_delete_params(o)
+                    if del_p:
+                        await self.shark_delete(session, "/v1/order/delete-order", del_p)
                 
                 # Place new single 100% TP order at clean_new_tp
                 tp_payload = {
@@ -1528,6 +1541,9 @@ class SharkExchangeExecutor:
         if total_qty <= 0:
             logger.error(f"Position size calculation resulted in 0 quantity for {clean_sym}.")
             return {"status": "error", "reason": "Invalid position size calculation"}
+        if entry > 0 and self.leverage > 0:
+            notional_usdt = total_qty * entry
+            margin_usdt = notional_usdt / self.leverage
         est_margin_inr = round(margin_usdt * self.usd_inr_rate, 2)
         max_slot_inr = max(float(AUTO_TRADE_MIN_MARGIN_INR), float(avail_margin_inr) * float(AUTO_TRADE_MAX_MARGIN_PCT))
         if est_margin_inr > float(avail_margin_inr) * 0.95:
@@ -1907,10 +1923,10 @@ class SharkExchangeExecutor:
                          o.get("linkType") in ("ORDER_TP", "ORDER_TP_SL") or 
                          (o.get("type") == "LIMIT" and (o.get("placeType") == "POSITION" or o.get("reduceOnly"))))
                 if is_tp:
-                    cid_tp = o.get("clientOrderId")
-                    if cid_tp:
-                        logger.info(f"Purging old TP order {cid_tp} for {clean_sym} to enforce clean 100% TP1")
-                        await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid_tp)})
+                    del_p = self._build_delete_params(o)
+                    if del_p:
+                        logger.info(f"Purging old TP order {del_p} for {clean_sym} to enforce clean 100% TP1")
+                        await self.shark_delete(session, "/v1/order/delete-order", del_p)
         except Exception as e_clean:
             logger.debug(f"TP bracket cleanup check error for {clean_sym}: {e_clean}")
 
@@ -2060,17 +2076,18 @@ class SharkExchangeExecutor:
                 if sl_orders else 0.0
             )
 
-            # ── KEY FIX: Cancel OLD SL FIRST by orderId or clientOrderId to avoid error 3023 ──
+            # ── KEY FIX: Cancel OLD SL FIRST by clientOrderId or orderId to avoid error 3023 ──
             for o in sl_orders:
                 oid = o.get("orderId") or o.get("id")
                 cid = o.get("clientOrderId")
+                del_p = self._build_delete_params(o)
                 deleted = False
 
-                if cid:
-                    del_status, del_res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                if del_p:
+                    del_status, del_res = await self.shark_delete(session, "/v1/order/delete-order", del_p)
                     if del_status in (200, 201):
                         deleted = True
-                        logger.info(f"Cancelled old SL clientOrderId {cid} for {clean_sym} before placing new one.")
+                        logger.info(f"Cancelled old SL {del_p} for {clean_sym} before placing new one.")
 
                 if not deleted:
                     logger.warning(f"Failed to cancel old SL order for {clean_sym} ({oid}/{cid}). Attempting placement anyway.")
@@ -2093,9 +2110,9 @@ class SharkExchangeExecutor:
                 all_ops = await self.get_open_orders(session, symbol=clean_sym)
                 for o in all_ops:
                     if o.get("linkType") == "ORDER_SL" or o.get("subType") == "STOP_LOSS" or o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP"):
-                        cid_sl = o.get("clientOrderId")
-                        if cid_sl:
-                            await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid_sl)})
+                        del_p = self._build_delete_params(o)
+                        if del_p:
+                            await self.shark_delete(session, "/v1/order/delete-order", del_p)
                 # Retry placing new SL
                 status, res = await self.shark_post(session, "/v1/order/place-order", sl_payload)
 
@@ -2194,13 +2211,13 @@ class SharkExchangeExecutor:
 
             # 3. Cancel old TP orders
             for o in tp_orders:
-                cid = o.get("clientOrderId")
-                if cid:
-                    del_status, del_res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                del_p = self._build_delete_params(o)
+                if del_p:
+                    del_status, del_res = await self.shark_delete(session, "/v1/order/delete-order", del_p)
                     if del_status in (200, 201):
-                        logger.info(f"Cancelled old TP clientOrderId {cid} for {clean_sym} before placing new one.")
+                        logger.info(f"Cancelled old TP {del_p} for {clean_sym} before placing new one.")
                     else:
-                        logger.warning(f"Failed to cancel old TP order {cid} for {clean_sym}: {del_res}")
+                        logger.warning(f"Failed to cancel old TP order {del_p} for {clean_sym}: {del_res}")
 
             # 4. Place new TP order
             tp_payload = {
@@ -2340,9 +2357,9 @@ class SharkExchangeExecutor:
                         for o_tp in sym_ords:
                             typ_tp = str(o_tp.get("type") or "").upper()
                             sub_tp = str(o_tp.get("subType") or "").upper()
-                            cid_tp = o_tp.get("clientOrderId")
-                            if cid_tp and typ_tp == "LIMIT" and sub_tp != "STOP_LOSS":
-                                await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid_tp)})
+                            del_tp = self._build_delete_params(o_tp)
+                            if del_tp and typ_tp == "LIMIT" and sub_tp != "STOP_LOSS":
+                                await self.shark_delete(session, "/v1/order/delete-order", del_tp)
                         await asyncio.sleep(0.3)
                         retry_qty = round_coin_qty(clean_sym, still_qty, price=exit_p_ref)
                         if retry_qty > still_qty:
@@ -3512,9 +3529,17 @@ class SharkExchangeExecutor:
                 try:
                     open_orders = await self.get_open_orders(session, symbol=clean_sym)
                     for o in open_orders:
-                        cid = o.get("clientOrderId")
-                        if cid and ("sl" in cid.lower() or "stop" in cid.lower()):
-                            await self.cancel_order(session, symbol=clean_sym, client_order_id=cid)
+                        typ_u = str(o.get("type") or "").upper()
+                        sub_u = str(o.get("subType") or "").upper()
+                        cid_s = str(o.get("clientOrderId") or "").lower()
+                        is_sl_ord = (
+                            typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+                            or sub_u == "STOP_LOSS"
+                            or ("sl" in cid_s or "stop" in cid_s)
+                        )
+                        del_p = self._build_delete_params(o) if is_sl_ord else None
+                        if del_p:
+                            await self.shark_delete(session, "/v1/order/delete-order", del_p)
                 except Exception as e_c:
                     logger.warning(f"Error cleaning SL after 100% TP hit for {clean_sym}: {e_c}")
 

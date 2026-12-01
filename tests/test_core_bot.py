@@ -1112,6 +1112,51 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await ex_fp.execute_fill_protection(MagicMock(), "SOL/USDT", "BUY", "p1", 2.0, sl=100.0, tp1=103.0, tp2=103.0, fill_price=101.5)
         self.assertAlmostEqual(ex_fp.shark_post.call_args_list[1][0][2]["stopLossPrice"], 99.7, places=2)
 
+        # 8. orderId fallback when clientOrderId is omitted + SaaS dispatch Chaser 2-slot cap & activity reset
+        ex_oid = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex_oid.send_alert = AsyncMock()
+        ex_oid.get_open_position = AsyncMock(return_value={
+            "symbol": "SOLUSDT", "positionId": "pos_oid", "quantity": "2.0",
+            "entryPrice": "100.0", "liquidationPrice": "90.0",
+        })
+        ex_oid.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_oid_only",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+            "stopLossPrice": "98.5", "stopPrice": "98.5",
+        }])
+        ex_oid.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex_oid.shark_post = AsyncMock(return_value=(200, {"orderId": "sl_new_ok"}))
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: float(q)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq, is_trailed=False: sl):
+            self.assertTrue(await ex_oid.modify_stop_loss(MagicMock(), "SOLUSDT", "BUY", 100.12, 2.0, is_trailed=True))
+        ex_oid.shark_delete.assert_awaited_once_with(
+            ex_oid.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "sl_oid_only"}
+        )
+
+        import saas_worker as sw
+        import executor as ex_mod
+        chase_cand = {
+            "symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.5, "tp1": 103.3, "tp2": 103.3,
+            "aligned_count": 3, "adx": 28.0, "unique_key": "15M_RunawayChase_BUY_1", "candle_ts": "2026-12-02T00:00:00",
+            "is_runaway_chase": True,
+        }
+        mock_exec = MagicMock()
+        mock_exec.get_open_position = AsyncMock(return_value=None)
+        mock_exec.get_directional_risk_slots = AsyncMock(return_value={"allowed": True, "blocked_accounts": []})
+        mock_exec.get_all_configured_accounts.return_value = []
+        mock_exec.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        mock_exec.execute_signal_trade = AsyncMock(return_value={"status": "success", "total_qty": 2.0})
+        with patch.object(ex_mod, "executor", mock_exec), \
+             patch("indicators.get_btc_shock_context", return_value={"active": False}), \
+             patch("state.update_trade_progress"), \
+             patch("state.record_trade_activity_ts") as m_rec_act, \
+             patch("main.reset_quiet_scan_stats") as m_rst_q:
+            await sw.dispatch_candidate_batch(MagicMock(), [chase_cand])
+        self.assertEqual(mock_exec.get_directional_risk_slots.call_args.kwargs.get("max_at_risk"), 2)
+        m_rec_act.assert_called_once()
+        m_rst_q.assert_called_once()
+
 
 
 if __name__ == "__main__":
