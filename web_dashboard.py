@@ -875,6 +875,8 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                 
             synced = []
             skipped = []
+            sync_submitted_by_dir = {"BUY": [], "SELL": []}
+            from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent
             for p in primary_pos:
                 sym = executor.primary.clean_sym(p)
                 if sym in target_syms:
@@ -887,6 +889,12 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                     
                 pos_dir_raw = str(p.get("positionType") or p.get("positionSide") or p.get("side") or "").upper()
                 sig = "SELL" if pos_dir_raw in ("SHORT", "SELL") else "BUY"
+                slot_chk = await target_acc.get_directional_risk_slots(
+                    s, signal=sig, max_at_risk=5, batch_submitted_syms=sync_submitted_by_dir[sig]
+                )
+                if not slot_chk.get("allowed", True):
+                    skipped.append({"symbol": sym, "reason": slot_chk.get("reason", "Directional 5-slot cap reached")})
+                    continue
                 
                 entry = float(p.get("entryPrice") or p.get("price") or 0)
                 sl = float(p.get("stopLossPrice") or p.get("stopLoss") or 0)
@@ -907,10 +915,15 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                 
                 curr_p = await fetch_live_market_price(s, sym)
                 use_entry = curr_p if curr_p > 0 else entry
+                min_sl_p = get_min_sl_percent(sym)
+                max_sl_p = get_sl_cap_percent(sym)
+                fb_sl_p = min(max(0.015, min_sl_p), max_sl_p)
                 if sl == 0 or (sig == "BUY" and sl >= use_entry) or (sig == "SELL" and sl <= use_entry):
-                    sl = use_entry * 1.015 if sig == "SELL" else use_entry * 0.985
+                    sl = use_entry * (1.0 + fb_sl_p if sig == "SELL" else 1.0 - fb_sl_p)
+                else:
+                    sl = clamp_sl_to_asset_bounds(sym, use_entry, sl, sig)
                 if tp1 == 0 or (sig == "BUY" and tp1 <= use_entry) or (sig == "SELL" and tp1 >= use_entry):
-                    risk_u = abs(use_entry - sl) or (use_entry * 0.015)
+                    risk_u = abs(use_entry - sl) or (use_entry * fb_sl_p)
                     tp1 = use_entry - 1.5 * risk_u if sig == "SELL" else use_entry + 1.5 * risk_u
                 if tp2 == 0:
                     tp2 = tp1
@@ -919,6 +932,8 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                 res = await target_acc.execute_signal_trade(
                     s, sym, sig, use_entry, sl, tp1, tp2, aligned_count=4, allow_during_maintenance=True
                 )
+                if isinstance(res, dict) and res.get("status") in ("success", "trailed"):
+                    sync_submitted_by_dir[sig].append(sym)
                 synced.append({
                     "symbol": sym,
                     "signal": sig,

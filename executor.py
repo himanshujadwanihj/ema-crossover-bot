@@ -3681,6 +3681,7 @@ class MultiAccountExecutor:
                 ex_obj._notified_filled_positions = prev._notified_filled_positions
                 ex_obj._session_active_symbols = prev._session_active_symbols
                 ex_obj._pending_entry_orders = prev._pending_entry_orders
+                ex_obj._recent_closed_ts = prev._recent_closed_ts
                 ex_obj._leverage_confirmed = prev._leverage_confirmed
                 ex_obj._last_sync_at = prev._last_sync_at
                 ex_obj._was_idle = prev._was_idle
@@ -4136,6 +4137,12 @@ class MultiAccountExecutor:
 
         sync_tasks = []
         now_utc = datetime.now(timezone.utc)
+        from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent, get_btc_shock_context
+        from market_cache import is_commodity_symbol, is_stock_symbol
+        shock_ctx_p = get_btc_shock_context()
+        parity_submitted: dict[tuple[str, str], list[str]] = {}
+        acc_pos_ok = {acc.name: getattr(acc, "_last_positions_fetch_ok", True) for acc in configured_accs}
+        acc_ord_ok = {acc.name: getattr(acc, "_last_orders_fetch_ok", True) for acc in configured_accs}
         for acc_a in configured_accs:
             for sym, pos_a in acc_pos[acc_a.name].items():
                 pos_id = str(pos_a.get("positionId") or pos_a.get("id") or pos_a.get("createdAt") or sym)
@@ -4178,14 +4185,19 @@ class MultiAccountExecutor:
                         sl_a = px_o
                     elif o.get("placeType") == "POSITION" and str(o.get("type", "")).upper() == "LIMIT":
                         tp_a = px_o
+                min_sl_p = get_min_sl_percent(sym)
+                max_sl_p = get_sl_cap_percent(sym)
                 if sl_a <= 0:
-                    sl_a = entry_a * (0.985 if direction == "BUY" else 1.015)
+                    fb_sl_p = min(max(0.015, min_sl_p), max_sl_p)
+                    sl_a = entry_a * (1.0 - fb_sl_p if direction == "BUY" else 1.0 + fb_sl_p)
                 if tp_a <= 0:
-                    risk_a = abs(entry_a - sl_a) or (entry_a * 0.015)
+                    risk_a = abs(entry_a - sl_a) or (entry_a * min_sl_p)
                     tp_a = entry_a + (1.5 * risk_a if direction == "BUY" else -1.5 * risk_a)
 
                 for acc_b in configured_accs:
                     if acc_b.name == acc_a.name or sym in acc_pos[acc_b.name]:
+                        continue
+                    if not acc_pos_ok.get(acc_b.name, True) or not acc_ord_ok.get(acc_b.name, True):
                         continue
                     sync_key = (acc_b.name, pos_id)
                     if sync_key in self._parity_synced_pos_ids:
@@ -4215,17 +4227,36 @@ class MultiAccountExecutor:
                         (direction == "BUY" and (sl_a >= hybrid_limit_px * 0.999 or hybrid_limit_px >= tp_a))
                         or (direction == "SELL" and (sl_a <= hybrid_limit_px * 1.001 or hybrid_limit_px <= tp_a))
                     )
-                    rem_risk = abs(hybrid_limit_px - sl_a)
-                    rem_reward = abs(tp_a - hybrid_limit_px)
-                    if is_be_or_crossed or rem_risk <= 0 or (rem_reward / rem_risk) < 0.80:
+                    if is_be_or_crossed:
                         self._parity_synced_pos_ids.add(sync_key)
                         continue
+                    sl_b = round_price(sym, clamp_sl_to_asset_bounds(sym, hybrid_limit_px, sl_a, direction))
+                    rem_risk = abs(hybrid_limit_px - sl_b)
+                    rem_reward = abs(tp_a - hybrid_limit_px)
+                    if rem_risk <= 0 or (rem_reward / rem_risk) < 0.80:
+                        self._parity_synced_pos_ids.add(sync_key)
+                        continue
+
+                    # Enforce Account B's directional slot cap (5 normal / 2 BTC shock) even during parity catch-up
+                    is_exempt_p = is_commodity_symbol(sym) or is_stock_symbol(sym)
+                    slot_cap_b = 2 if (shock_ctx_p.get("active") and not is_exempt_p) else 5
+                    batch_syms_b = parity_submitted.get((acc_b.name, direction), [])
+                    slot_chk_b = await acc_b.get_directional_risk_slots(
+                        session, signal=direction, max_at_risk=slot_cap_b, batch_submitted_syms=batch_syms_b
+                    )
+                    if not slot_chk_b.get("allowed", True):
+                        if not hasattr(self, "_parity_retry_ts"):
+                            self._parity_retry_ts = {}
+                        self._parity_retry_ts[retry_attr] = time.time()
+                        logger.info(f"🔄 HYBRID LIMIT PARITY SKIP [{acc_b.name}] {sym}: {slot_chk_b.get('reason')}")
+                        continue
+                    parity_submitted.setdefault((acc_b.name, direction), []).append(sym)
 
                     if not hasattr(self, "_parity_retry_ts"):
                         self._parity_retry_ts = {}
                     self._parity_retry_ts[retry_attr] = time.time()
 
-                    async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_a, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name, sk=sync_key):
+                    async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_b, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name, sk=sync_key):
                         for o_ent in ents:
                             cid = o_ent.get("clientOrderId")
                             oid = o_ent.get("orderId") or o_ent.get("id")

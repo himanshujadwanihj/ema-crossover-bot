@@ -316,7 +316,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("Acc2", "p_eth"), multi._parity_synced_pos_ids)
         self.assertIn(("Acc2", "p_btc"), multi._parity_synced_pos_ids)
 
-        # Now test fresh SOLUSDT with numeric ms createdAt and NO recent close on Acc2 -> MUST sync cleanly!
+        # Now test fresh SOLUSDT with numeric ms createdAt and NO recent close on Acc2 -> MUST sync cleanly with clamped SL!
         multi._parity_synced_pos_ids.discard(("Acc2", "p_sol"))
         acc2._recent_closed_ts.clear()
         multi._parity_retry_ts = {}
@@ -324,6 +324,33 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             await multi.sync_accounts_fill_parity(MagicMock())
         acc2.execute_signal_trade.assert_awaited_once()
         self.assertEqual(acc2.execute_signal_trade.call_args[0][1], "SOLUSDT")
+        self.assertAlmostEqual(acc2.execute_signal_trade.call_args[0][4], round(100.2501 * (1.0 - 0.0175), 4), places=4)
+
+        # 3. Fill parity MUST block Account 2 when Account 2 is already at 5/5 directional risk slots
+        acc2.execute_signal_trade.reset_mock()
+        multi._parity_synced_pos_ids.discard(("Acc2", "p_sol"))
+        multi._parity_retry_ts = {}
+        acc2.get_directional_risk_slots = AsyncMock(return_value={
+            "allowed": False, "at_risk_count": 5, "max_at_risk": 5,
+            "at_risk_syms": ["A", "B", "C", "D", "E"], "breakeven_syms": [],
+            "reason": "Directional Limit Reached (Already 5/5 at-risk LONG trades)",
+        })
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            await multi.sync_accounts_fill_parity(MagicMock())
+        acc2.execute_signal_trade.assert_not_awaited()
+
+        # 4. SaaS reload_accounts() preserves _recent_closed_ts across batch reloads
+        acc_db = SharkExchangeExecutor("AccDB", "test_key_db", "test_sec_db", "http://127.0.0.1", user_id=7, account_id=99)
+        acc_db._recent_closed_ts = {"SOLUSDT": 123456.0}
+        multi.accounts = [acc_db]
+        mock_db = MagicMock()
+        mock_db.get_all_configured_accounts.return_value = [{
+            "id": 99, "user_id": 7, "label": "AccDB", "bot_enabled": True, "autotrade_allowed": True,
+            "api_key": "test_key_db", "api_secret": "test_sec_db", "exchange": "shark",
+        }]
+        with patch("executor.get_saas_db", return_value=mock_db):
+            multi.reload_accounts()
+        self.assertEqual(multi.accounts[0]._recent_closed_ts, {"SOLUSDT": 123456.0})
 
     async def test_live_resolve_ignores_binance_wick_fake_fill(self):
         with open(os.path.join(REPO_ROOT, "main.py"), encoding="utf-8") as f:
