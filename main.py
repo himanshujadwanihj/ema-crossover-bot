@@ -2272,10 +2272,12 @@ async def main_loop():
                                         sh_sym = to_shark_symbol(sym)
                                         if sh_sym not in batch_submitted_by_dir[cand_dir]:
                                             batch_submitted_by_dir[cand_dir].append(sh_sym)
-                                        from state import update_trade_progress, _make_key
+                                        from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd
                                         state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
                                         t_qty = shark_res.get("total_qty", 0)
                                         update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
+                                        if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
+                                            _set_exec_cd(sym)  # Arm 3h global HTF Gold cooldown ONLY after actual Shark order placement
                                         record_trade_activity_ts()
                                         reset_quiet_scan_stats()
                                         logger.info(f"Marked shark_order_placed=True for {state_key}")

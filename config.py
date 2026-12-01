@@ -46,9 +46,10 @@ SHARK_ACC3_API_SECRET: str   = os.getenv("SHARK_ACC3_API_SECRET", "")
 SHARK_ACC3_CHAT_ID: str      = os.getenv("SHARK_ACC3_CHAT_ID", "")
 
 SHARK_BASE_URL: str        = os.getenv("SHARK_BASE_URL", "https://api.sharkexchange.in")
-AUTO_TRADE_MARGIN_INR: float = float(os.getenv("AUTO_TRADE_MARGIN_INR", "1500.0"))
+AUTO_TRADE_MARGIN_INR: float = float(os.getenv("AUTO_TRADE_MARGIN_INR", "2000.0"))
 AUTO_TRADE_LEVERAGE: int     = int(os.getenv("AUTO_TRADE_LEVERAGE", "10"))
-AUTO_TRADE_RISK_PER_TRADE_PCT: float = float(os.getenv("AUTO_TRADE_RISK_PER_TRADE_PCT", "0.025"))  # 2.5% Account Risk per Trade
+AUTO_TRADE_MARGIN_PCT: float = float(os.getenv("AUTO_TRADE_MARGIN_PCT", "0.04"))          # 4.0% Dynamic Free Margin per Trade
+AUTO_TRADE_RISK_PER_TRADE_PCT: float = float(os.getenv("AUTO_TRADE_RISK_PER_TRADE_PCT", "0.04"))  # 4.0% Account Risk per Trade
 AUTO_TRADE_MIN_MARGIN_INR: float     = float(os.getenv("AUTO_TRADE_MIN_MARGIN_INR", "500.0"))       # Min Margin per Trade
 AUTO_TRADE_MAX_MARGIN_PCT: float     = float(os.getenv("AUTO_TRADE_MAX_MARGIN_PCT", "0.20"))       # Max 20% Account Margin Cap per Slot
 AUTO_TRADE_MAX_CONCURRENT: int = 999999  # User Directive: Portfolio cap completely removed from everywhere

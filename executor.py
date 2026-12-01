@@ -4,7 +4,7 @@ executor.py — Automated Trade Execution & Order Bracket Engine for Shark Excha
 
 Enforces Master Production Strategy:
 1. Fixed 10x Leverage on all executed trades.
-2. Dynamic 2.0% Available (Free) Margin Sizing per trade (Min ₹500 floor).
+2. Dynamic 4.0% Available (Free) Margin Sizing per trade (Min ₹500 floor).
 3. Single Target Bracket Structure (User Directive: 100% Full Profit Booking at TP1):
    - 1 Entry Limit Order at Entry Price (30-min fill timeout).
    - TP1 (100% Full Position Quantity) @ exact Target R (1.5R for retest/cross/reversal, 2.2R for breakdown/breakout).
@@ -42,6 +42,7 @@ from config import (
     AUTO_TRADING_ENABLED,
     AUTO_TRADE_EXCLUDED_SYMBOLS,
     AUTO_TRADE_MARGIN_INR,
+    AUTO_TRADE_MARGIN_PCT,
     AUTO_TRADE_LEVERAGE,
     AUTO_TRADE_RISK_PER_TRADE_PCT,
     AUTO_TRADE_MIN_MARGIN_INR,
@@ -636,20 +637,20 @@ class SharkExchangeExecutor:
 
     def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float = None, available_margin_inr: float = None, adx: float = None) -> tuple:
         """
-        Calculates position quantities with dynamic 2.0% available margin sizing.
+        Calculates position quantities with dynamic 4.0% available margin sizing.
         Enforces exchange minimum lot floors for BTC, ETH, SOL, XAU so orders are never rejected with Error 3010.
         Unified 100% Full Exit at TP1 (zero runner retracement; tp2_qty=0.0, tp3_qty=0.0 retained for tuple compat).
         Returns (total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt).
         """
         clean_sym = clean_contract_symbol(symbol)
-        # USER DIRECTIVE: Exact 2.0% Dynamic Margin Sizing based on AVAILABLE (Free) Margin on Broker
-        # Trade Margin is strictly 2.0% of Available Margin (e.g. ₹1,500 on ₹75,000 free margin).
+        # USER DIRECTIVE: Exact 4.0% Dynamic Margin Sizing based on AVAILABLE (Free) Margin on Broker
+        # Trade Margin is strictly 4.0% of Available Margin (e.g. ₹3,000 on ₹75,000 free margin).
         if available_margin_inr and float(available_margin_inr) > 0:
-            margin_inr = round(max(500.0, float(available_margin_inr) * 0.02), 2)
+            margin_inr = round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * float(AUTO_TRADE_MARGIN_PCT)), 2)
         elif self.margin_inr and float(self.margin_inr) > 0:
             margin_inr = float(self.margin_inr)
         else:
-            margin_inr = 1500.0
+            margin_inr = 2000.0
 
         min_lot = get_exchange_min_qty(clean_sym)
         # Enforce Minimum Margin floor for high-priced coins (BTC, ETH, etc.) to ensure total_qty >= exchange min lot
@@ -1304,7 +1305,7 @@ class SharkExchangeExecutor:
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
-        - Enforces configured dynamic leverage (default 10x) & 2.0% free-margin sizing (Min ₹500).
+        - Enforces configured dynamic leverage (default 10x) & 4.0% free-margin sizing (Min ₹500).
         - Enforces Single Order Margin Shield (rejects duplicate margin blocks).
         - Submits Entry Limit Order with Stop-Loss attached.
         """
@@ -1385,7 +1386,7 @@ class SharkExchangeExecutor:
             logger.error(f"Error checking exchange state for {clean_sym}: {e}")
             return {"status": "skipped", "reason": f"Exchange state verification error for {clean_sym}: {e}"}
 
-        # 3. Position Sizing (Exact 2.0% Dynamic sizing on AVAILABLE Free Margin on Broker)
+        # 3. Position Sizing (Exact 4.0% Dynamic sizing on AVAILABLE Free Margin on Broker)
         avail_margin_inr = await self.get_available_margin_inr(session)
         if avail_margin_inr is not None and avail_margin_inr < 500.0:
             logger.warning(f"INSUFFICIENT AVAILABLE MARGIN ON BROKER: Only ₹{avail_margin_inr:,.2f} INR free (Min ₹500 required). Skipping {clean_sym}.")
@@ -1395,7 +1396,7 @@ class SharkExchangeExecutor:
                 f"⚠️ <b>SHARK AUTO-ORDER MARGIN ALERT</b>\n\n"
                 f"Signal for <b>{clean_sym}</b> [{signal}] could not be executed.\n"
                 f"<b>Reason:</b> Insufficient Free Margin in Shark Futures Wallet (Current: ₹{avail_margin_inr:,.2f} INR).\n"
-                f"<b>Minimum Required:</b> ₹500 INR (or 2.0% of capital).\n"
+                f"<b>Minimum Required:</b> ₹500 INR (or 4.0% of capital).\n"
                 f"<i>Please deposit/transfer funds into your Shark Exchange Futures Wallet.</i>{bal_block}"
             )
             await self.send_alert(msg)

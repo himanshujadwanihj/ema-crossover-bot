@@ -889,6 +889,31 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 1.98, places=4)
         self.assertFalse(ex.modify_stop_loss.call_args.kwargs.get("is_trailed"))
 
+        # 3. Dynamic 4.0% free margin sizing + min ₹500 floor verification
+        _, _, _, _, m_usdt_50k, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.0, available_margin_inr=50000.0)
+        self.assertAlmostEqual(m_usdt_50k * ex.usd_inr_rate, 2000.0, places=2)
+        _, _, _, _, m_usdt_floor, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.0, available_margin_inr=8000.0)
+        self.assertAlmostEqual(m_usdt_floor * ex.usd_inr_rate, 500.0, places=2)
+
+        # 4. Gold 1H alert queue does NOT arm 3h global lockout unless trade executes
+        df_gold_1h = _make_retest_df(n=60, tf_minutes=60, age_minutes=48)
+        df_gold_4h = _make_retest_df(n=60, tf_minutes=240, age_minutes=210)
+        df_gold_15m = _make_retest_df(n=40, tf_minutes=15, age_minutes=10)
+        df_gold_30m = _make_retest_df(n=40, tf_minutes=30, age_minutes=20)
+        tfs_gold = {"1H": df_gold_1h, "4H": df_gold_4h, "1D": df_gold_4h, "1W": df_gold_4h, "15M": df_gold_15m, "30M": df_gold_30m}
+        recorded_cds = []
+        with patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("pullback_tracker.is_already_sent", return_value=False), \
+             patch("pullback_tracker.is_coin_on_cooldown", return_value=False), \
+             patch("pullback_tracker.is_same_level_retest", return_value=False), \
+             patch("pullback_tracker.mark_sent"), \
+             patch("pullback_tracker.set_coin_cooldown", side_effect=lambda s, tf=None: recorded_cds.append((s, tf))), \
+             patch("telegram_bot.queue_alert", new_callable=AsyncMock, return_value=True), \
+             patch("indicators.find_liquidity_pool_targets", return_value=(3620.0, (3680.0, 3680.0), (1.5, 1.5), ("1.5R", "1.5R"))):
+            await pt.check_symbol_pullbacks("XAU/USDT", tfs_gold)
+        self.assertNotIn(("XAU/USDT", None), recorded_cds)
+
 
 if __name__ == "__main__":
     unittest.main()

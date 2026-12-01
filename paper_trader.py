@@ -312,7 +312,7 @@ async def register_paper_trade(alert_data: dict):
         if risk_pct <= 0:
             risk_pct = 0.015
 
-        # USER DIRECTIVE: Exact 2.0% Margin Sizing on AVAILABLE (Free) Margin on Broker / Wallet
+        # USER DIRECTIVE: Exact 4.0% Margin Sizing on AVAILABLE (Free) Margin on Broker / Wallet
         wallet_bal = float(wallet.get("balance", INITIAL_CAPITAL))
         used_margin = sum(item.get("margin_inr", MARGIN_INR) for item in active_list + resting_list)
         available_margin = max(0.0, wallet_bal - used_margin)
@@ -322,7 +322,7 @@ async def register_paper_trade(alert_data: dict):
             logger.info(f"PAPER TRADER: Insufficient free available margin (Available: ₹{available_margin:,.2f} < Min ₹{MIN_MARGIN_INR:,.2f}). Skipping {symbol}.")
             return
 
-        trade_margin_inr = round(max(MIN_MARGIN_INR, available_margin * 0.02), 2)
+        trade_margin_inr = round(max(MIN_MARGIN_INR, available_margin * 0.04), 2)
         trade_notional_inr = round(trade_margin_inr * LEVERAGE, 2)
         actual_risk_inr = trade_notional_inr * risk_pct
         target_risk_inr = actual_risk_inr

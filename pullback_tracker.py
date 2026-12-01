@@ -315,10 +315,12 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         logger.info(f"COOLDOWN: {symbol} {tf_label} scalp suppressed - already notified in last {cooldown_hours*60:.0f}m.")
                         continue
                 else:
-                    gold_cooldown_hours = 4.0 if is_gold_asset else 1.0
-                    if is_coin_on_cooldown(symbol, tf_label, max_hours=gold_cooldown_hours) or \
+                    # Reserve 3h global Gold lockout strictly for actually executed Shark HTF trades (set in main.py);
+                    # unexecuted/rejected Telegram alerts keep 1.0h per-TF anti-spam so Gold is not locked for 4h.
+                    htf_cooldown_hours = 1.0
+                    if is_coin_on_cooldown(symbol, tf_label, max_hours=htf_cooldown_hours) or \
                        (is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0)):
-                        logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified in the last {gold_cooldown_hours}h.")
+                        logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified/executed in cooldown window.")
                         continue
 
                 # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 1.5 hours on this TF, pause spam
@@ -522,8 +524,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 mark_sent(symbol, unified_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
                 logger.info(f"Sent {ema_name} {action_name} Alert for {symbol} {tf_label} {trend}")
                 set_coin_cooldown(symbol, tf_label)
-                if any(k in symbol.upper() for k in ["XAU", "XAUT"]) and tf_label not in ["5M", "15M"]:
-                    set_coin_cooldown(symbol)  # Global cooldown for HTF Gold only
+                # Global 3h Gold HTF cooldown is now armed in main.py ONLY when Shark trade execution succeeds.
                 
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
                 aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_trend)
