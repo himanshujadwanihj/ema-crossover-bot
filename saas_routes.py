@@ -275,7 +275,7 @@ async def api_plans_handler(request: web.Request) -> web.Response:
         "affiliate": db.get_affiliate_config(),
         "execution_policy": {
             "leverage": 10,
-            "margin_pct": 2.0,
+            "margin_pct": 4.0,
             "min_margin_inr": 500.0,
             "max_concurrent_per_side": 5,
             "max_accounts_per_customer": 1,
@@ -478,7 +478,7 @@ async def api_my_accounts_update(request: web.Request) -> web.Response:
         label=body.get("label") if body.get("label") is not None else existing["label"],
         bot_enabled=bool(body.get("bot_enabled")) if "bot_enabled" in body else existing["bot_enabled"],
     )
-    db.log_audit(user["id"], "account", "updated", f"Updated account (bot_enabled={acc['bot_enabled']}, 10x / 2% fixed policy)", account_id=acc_id)
+    db.log_audit(user["id"], "account", "updated", f"Updated account (bot_enabled={acc['bot_enabled']}, 10x / 4% fixed policy)", account_id=acc_id)
     from executor import executor
     executor.reload_accounts()
     return json_ok({"account": acc})
@@ -771,7 +771,7 @@ _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
         <h3>2. Non-Custodial Funds &amp; API Permissions</h3>
         <p>All funds stay inside your own exchange account at all times. You must keep <b>Withdrawals disabled</b> on API keys connected to our portal and whitelist only the server IP displayed inside your setup dashboard.</p>
         <h3>3. Fixed Execution Parameters &amp; Market Risk</h3>
-        <p>Automated execution uses system-defined risk rules (10x fixed leverage, 2.0% free wallet margin per setup, 1 exchange account per subscription). Trading futures and digital assets carries substantial market risk and possible capital loss. Past backtests or signals do not guarantee future profits.</p>
+        <p>Automated execution uses system-defined risk rules (10x fixed leverage, 4.0% free wallet margin per setup, 1 exchange account per subscription). Trading futures and digital assets carries substantial market risk and possible capital loss. Past backtests or signals do not guarantee future profits.</p>
         <h3>4. Subscriptions &amp; Auto-Stop</h3>
         <p>Subscriptions cover fixed terms (Signals Monthly ₹1,000/30d, Auto-Trade Monthly ₹1,800/30d, Auto-Trade Quarterly ₹4,800/90d). Automated signal delivery and new order execution stop automatically upon expiry unless renewed.</p>
         """,

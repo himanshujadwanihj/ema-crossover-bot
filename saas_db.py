@@ -166,8 +166,8 @@ class SaaSStore:
                         api_key_masked TEXT NOT NULL DEFAULT '',
                         bot_enabled INTEGER NOT NULL DEFAULT 1,
                         margin_mode TEXT NOT NULL DEFAULT 'pct',
-                        risk_pct REAL NOT NULL DEFAULT 0.02,
-                        fixed_margin_inr REAL NOT NULL DEFAULT 1500.0,
+                        risk_pct REAL NOT NULL DEFAULT 0.04,
+                        fixed_margin_inr REAL NOT NULL DEFAULT 2000.0,
                         leverage INTEGER NOT NULL DEFAULT 10,
                         max_concurrent_trades INTEGER NOT NULL DEFAULT 5,
                         max_daily_loss_inr REAL NOT NULL DEFAULT 0.0,
@@ -260,6 +260,7 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN referred_by TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN shark_uid TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN affiliate_status TEXT DEFAULT 'pending'",
+                    "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
                 ):
                     try:
                         conn.execute(col_sql)
@@ -609,8 +610,8 @@ class SaaSStore:
         label: str = "Shark Main",
         bot_enabled: bool = True,
         margin_mode: str = "pct",
-        risk_pct: float = 0.02,
-        fixed_margin_inr: float = 1500.0,
+        risk_pct: float = 0.04,
+        fixed_margin_inr: float = 2000.0,
         leverage: int = 10,
         max_concurrent_trades: int = 5,
         max_daily_loss_inr: float = 0.0,
@@ -620,10 +621,10 @@ class SaaSStore:
         now = _utc_now_iso()
         norm_exchange = (exchange or "shark").strip().lower()
         # Platform-enforced uniform execution policy for all mass customers:
-        # 10x fixed leverage + 2.0% available wallet margin per trade (no per-user override)
+        # 10x fixed leverage + 4.0% available wallet margin per trade (no per-user override)
         norm_margin_mode = "pct"
-        clamped_risk = 0.02
-        fixed_margin_val = 1500.0
+        clamped_risk = 0.04
+        fixed_margin_val = 2000.0
         clamped_lev = 10
         clamped_max_conc = 5
         clamped_daily_loss = 0.0
@@ -1189,7 +1190,7 @@ class SaaSStore:
                     label=name,
                     bot_enabled=True,
                     margin_mode="pct",
-                    risk_pct=float(cfg.get("risk_pct") or 0.02),
+                    risk_pct=float(cfg.get("risk_pct") or 0.04),
                     leverage=int(cfg.get("leverage") or 10),
                 )
 

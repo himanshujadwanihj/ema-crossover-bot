@@ -220,20 +220,24 @@ async def dispatch_candidate_batch(
     with per-account concurrency bounds and audit recording.
     """
     from executor import executor, to_shark_symbol
-    from state import update_trade_progress, _make_key
+    from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd
 
     executor.reload_accounts()
     results_summary: List[Dict[str, Any]] = []
     batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
+    batch_touched_shark_syms = set()
 
     for cand in top_candidates:
         sym = cand["symbol"]
         sig = cand["signal"]
         stars = cand.get("aligned_count", 0)
         cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
+        cand_shark_sym = to_shark_symbol(sym)
+        if cand_shark_sym in batch_touched_shark_syms:
+            logger.debug(f"Skipping same-batch alias/duplicate for {sym} ({cand_shark_sym})")
+            continue
 
-        # Continuation check on primary account for batch logging; per-account trail vs entry
-        # is evaluated independently inside MultiAccountExecutor & SharkExchangeExecutor.
+        # Continuation check across accounts; per-account trail vs fresh entry honors per-account 5-slot cap
         active_pos = await executor.get_open_position(session, sym)
         is_same_dir_continuation = False
         if active_pos:
@@ -244,20 +248,30 @@ async def dispatch_candidate_batch(
                 if pos_dir == cand_dir:
                     is_same_dir_continuation = True
 
-        if not is_same_dir_continuation:
-            slot_info = await executor.get_directional_risk_slots(
-                session,
-                signal=sig,
-                max_at_risk=5,
-                batch_submitted_syms=batch_submitted_by_dir[cand_dir],
-            )
-            if not slot_info["allowed"]:
-                basket_reason = slot_info["reason"]
-                logger.info(f"Skipping {sym} — {basket_reason}")
-                if notify_rejection_cb:
-                    await notify_rejection_cb(sym, sig, basket_reason, cand=cand)
-                results_summary.append({"symbol": sym, "status": "skipped", "reason": basket_reason})
-                continue
+        slot_info = await executor.get_directional_risk_slots(
+            session,
+            signal=sig,
+            max_at_risk=5,
+            batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+        )
+        blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
+        if is_same_dir_continuation and blocked_acc_names:
+            filtered_blocked = []
+            for b_name in blocked_acc_names:
+                b_acc = next((a for a in executor.get_all_configured_accounts() if a.name == b_name), None)
+                b_pos = await b_acc.get_open_position(session, sym) if b_acc else None
+                b_qty = abs(float((b_pos or {}).get("quantity") or (b_pos or {}).get("positionAmount") or 0))
+                if b_qty <= 0:
+                    filtered_blocked.append(b_name)
+            blocked_acc_names = filtered_blocked
+        all_acc_names = {a.name for a in executor.get_all_configured_accounts()}
+        if (not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names))):
+            basket_reason = slot_info["reason"]
+            logger.info(f"Skipping {sym} — {basket_reason}")
+            if notify_rejection_cb:
+                await notify_rejection_cb(sym, sig, basket_reason, cand=cand)
+            results_summary.append({"symbol": sym, "status": "skipped", "reason": basket_reason})
+            continue
 
         if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):
             dup_reason = f"Active trade or resting order already exists on Shark Exchange for {sym}."
@@ -278,6 +292,7 @@ async def dispatch_candidate_batch(
                 cand["tp2"],
                 aligned_count=stars,
                 adx=cand.get("adx"),
+                skip_accounts=blocked_acc_names,
             )
         except Exception as e_exec:
             logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
@@ -288,6 +303,8 @@ async def dispatch_candidate_batch(
 
         results_summary.append({"symbol": sym, **(shark_res if isinstance(shark_res, dict) else {"status": "unknown"})})
 
+        if shark_res and shark_res.get("status") in ("success", "partial_success", "trailed"):
+            batch_touched_shark_syms.add(cand_shark_sym)
         if shark_res and shark_res.get("status") in ("success", "partial_success"):
             sh_sym = to_shark_symbol(sym)
             if sh_sym not in batch_submitted_by_dir[cand_dir]:
@@ -295,6 +312,8 @@ async def dispatch_candidate_batch(
             state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
             t_qty = shark_res.get("total_qty", 0)
             update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
+            if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
+                _set_exec_cd(sym)
             failed_accs = shark_res.get("failed_accounts") or []
             real_failures = [
                 f for f in failed_accs if "already exists" not in str(f.get("reason", "")).lower()
@@ -306,7 +325,7 @@ async def dispatch_candidate_batch(
             fail_reason = shark_res.get("reason", "Broker execution rejected")
             await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
 
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.15)
 
     return results_summary
 

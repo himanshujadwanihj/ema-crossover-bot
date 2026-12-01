@@ -160,7 +160,7 @@ async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
     portal_url = f"{base_url}/portal?payment=success" if base_url else "/portal"
     next_msg = (
         f"🔗 <b>Next Step (Automatic Setup):</b>\n"
-        f"Open {portal_url} — your Shark Exchange API setup screen unlocks automatically so 10x / 2% auto-trading starts right away!"
+        f"Open {portal_url} — your Shark Exchange API setup screen unlocks automatically so 10x / 4% auto-trading starts right away!"
         if is_auto
         else f"📡 <b>Signals Active:</b>\nOpen @Alpha_Crypto_SignalBot and tap /filter to customize your pairs & alerts ({portal_url})."
     )

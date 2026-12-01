@@ -280,7 +280,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
         return 429, {"error": "429", "message": "Rate limit exceeded"}
 
     async def signed_post(
-        self, session: aiohttp.ClientSession, endpoint: str, payload: Dict[str, Any], _retries: int = 3
+        self, session: aiohttp.ClientSession, endpoint: str, payload: Dict[str, Any], _retries: int = 3, _retry_on_exc: bool = True
     ) -> Tuple[int, Any]:
         clean = sanitize_payload(payload)
         url = f"{self.base_url}{endpoint}"
@@ -323,6 +323,9 @@ class SharkExchangeAdapter(ExchangeAdapter):
                     return resp.status, data
             except Exception as e:
                 logger.error(f"Shark POST {endpoint} error (attempt {attempt}): {e}")
+                if not _retry_on_exc:
+                    invalidate_shark_cache(self.api_key)
+                    return 500, {"error": "network_timeout", "message": str(e)}
                 if attempt < _retries:
                     await asyncio.sleep((1.5 * attempt) + random.uniform(0.1, 0.4))
         return 500, {"error": "3029", "message": "Max retries exceeded"}
@@ -389,7 +392,10 @@ class SharkExchangeAdapter(ExchangeAdapter):
             if isinstance(data, list):
                 if symbol:
                     clean_sym = clean_contract_symbol(symbol)
-                    return True, [o for o in data if clean_contract_symbol(o.get("symbol", "")) == clean_sym]
+                    return True, [
+                        o for o in data
+                        if clean_contract_symbol(o.get("symbol") or o.get("contractPair") or o.get("contractName") or "") == clean_sym
+                    ]
                 return True, data
         logger.warning(f"Shark get_open_orders returned status {status}: {response}")
         return False, []

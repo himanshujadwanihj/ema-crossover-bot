@@ -1,0 +1,1041 @@
+import ast
+import asyncio
+import logging
+import os
+import unittest
+from datetime import datetime, timezone, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+import pandas as pd
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+import main as bot_main
+import pullback_tracker as pt
+from config import to_shark_symbol
+from executor import MultiAccountExecutor, SharkExchangeExecutor
+
+
+def _extract_eligibility_fn():
+    with open(os.path.join(REPO_ROOT, "main.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    target = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_check_auto_trade_eligibility":
+            target = node
+            break
+    assert target is not None, "_check_auto_trade_eligibility not found in main.py"
+    target.col_offset = 0
+    ast.fix_missing_locations(target)
+    mod = ast.Module(body=[target], type_ignores=[])
+    ns = {"logger": bot_main.logger, "session": MagicMock()}
+    exec(compile(mod, filename=os.path.join(REPO_ROOT, "main.py"), mode="exec"), ns)
+    return ns["_check_auto_trade_eligibility"]
+
+
+def _make_retest_df(n=60, tf_minutes=60, age_minutes=48):
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    last_open = now - timedelta(minutes=age_minutes)
+    times = [last_open - timedelta(minutes=tf_minutes * (n - 1 - i)) for i in range(n)]
+    idx = pd.DatetimeIndex(times)
+    closes = [110.0 - i * 0.2 for i in range(n - 18)] + [95.0 + i * 0.7 for i in range(17)]
+    closes.append(closes[-1] * 0.999)
+    opens = [closes[0]] + closes[:-1]
+    highs = [max(o, c) * 1.003 for o, c in zip(opens, closes)]
+    lows = [min(o, c) * 0.997 for o, c in zip(opens, closes)]
+    vols = [1000.0] * n
+    opens[-2] = closes[-2] * 1.005
+    lows[-1] = min(opens[-1], closes[-1]) * 0.985
+    closes[-1] = opens[-1] * 1.001
+    highs[-1] = closes[-1] * 1.001
+    return pd.DataFrame({
+        "open": opens, "high": highs, "low": lows, "close": closes, "volume": vols,
+    }, index=idx)
+
+
+class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
+    async def test_sweep_expired_entry_orders_all_scenarios(self):
+        now_utc = datetime.now(timezone.utc)
+        ms_35m_ago = str(int((now_utc - timedelta(minutes=35)).timestamp() * 1000))
+        ms_10m_ago = str(int((now_utc - timedelta(minutes=10)).timestamp() * 1000))
+        ms_90m_ago = str(int((now_utc - timedelta(minutes=90)).timestamp() * 1000))
+
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+
+        open_orders = [
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "ORDER_FORM", "reduceOnly": False, "clientOrderId": "cid_old_sol", "createdAt": ms_35m_ago},
+            {"symbol": "ETHUSDT", "type": "LIMIT", "placeType": "ORDER_FORM", "reduceOnly": False, "clientOrderId": "cid_fresh_eth", "createdAt": ms_10m_ago},
+            {"symbol": "BTCUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "clientOrderId": "cid_pos_tp", "createdAt": ms_90m_ago},
+            {"contractPair": "XRP-USDT", "type": "LIMIT", "placeType": "ORDER_FORM", "reduceOnly": False, "orderId": "oid_xrp_old", "createTime": (now_utc - timedelta(minutes=32)).isoformat()},
+            {"symbol": "DOGEUSDT", "type": "LIMIT", "placeType": "ORDER_FORM", "reduceOnly": False, "clientOrderId": "cid_nots_doge"},
+        ]
+        ex.get_open_orders = AsyncMock(return_value=open_orders)
+
+        with patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("state.get_latest_symbol_state", return_value={"outcome": "CLOSED", "limit_expire_mins": 45.0}):
+            await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=30.0)
+
+        deleted_params = [call.args[2] for call in ex.shark_delete.call_args_list]
+        self.assertIn({"clientOrderId": "cid_old_sol"}, deleted_params)
+        self.assertIn({"orderId": "oid_xrp_old"}, deleted_params)
+        self.assertNotIn({"clientOrderId": "cid_fresh_eth"}, deleted_params)
+        self.assertNotIn({"clientOrderId": "cid_pos_tp"}, deleted_params)
+        self.assertNotIn({"clientOrderId": "cid_nots_doge"}, deleted_params)
+        self.assertIn("cid_nots_doge", ex._sweep_first_seen)
+
+        # Fallback #3 clock expiry
+        ex.shark_delete.reset_mock()
+        ex._sweep_first_seen["cid_nots_doge"] = datetime.now(timezone.utc) - timedelta(minutes=31)
+        ex.get_open_orders = AsyncMock(return_value=[open_orders[4]])
+        with patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("state.get_latest_symbol_state", return_value=None):
+            await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=30.0)
+        self.assertEqual(ex.shark_delete.await_count, 1)
+        self.assertEqual(ex.shark_delete.call_args[0][2], {"clientOrderId": "cid_nots_doge"})
+
+        # Night maintenance purge
+        ex.shark_delete.reset_mock()
+        ex.get_open_orders = AsyncMock(return_value=[open_orders[1], open_orders[2]])
+        with patch("executor.is_night_maintenance_window", return_value=True), \
+             patch("state.get_latest_symbol_state", return_value=None):
+            await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=30.0)
+        self.assertEqual(ex.shark_delete.await_count, 1)
+        self.assertEqual(ex.shark_delete.call_args[0][2], {"clientOrderId": "cid_fresh_eth"})
+
+    async def test_worker_error_alerts_are_rate_limited(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_open_orders = AsyncMock(side_effect=RuntimeError("simulated sweeper failure"))
+        await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=30.0)
+        await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=30.0)
+        self.assertEqual(ex.send_alert.await_count, 1)
+
+    async def test_executor_auto_heal_sl_widen_tp_resync_buy_and_sell(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.enabled = True
+        ex.leverage = 10
+        ex._tp_order_count_cache = {"SOLUSDT": 1}
+        ex._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+        ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+
+        pos = {"symbol": "SOLUSDT", "contractName": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "100.1", "liquidationPrice": "90.0"}
+        sl_ord = {"symbol": "SOLUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "99.4", "stopLossPrice": "99.4", "qty": "10"}
+        tp_ord = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "100.9", "qty": "10", "curMarketPrice": "100.1"}
+        state_entry = {"symbol": "SOLUSDT", "side": "BUY", "direction": "BUY", "initial_sl": 99.4, "cur_sl": 99.4, "tp1": 100.9, "tp1_hit": False, "tp2_hit": False, "status": "OPEN", "target_r": 1.5}
+
+        ex.cancel_over_limit_pending_orders = AsyncMock()
+        ex.sweep_expired_entry_orders = AsyncMock()
+        ex.get_open_positions = AsyncMock(return_value=[pos])
+        ex.get_open_orders = AsyncMock(return_value=[sl_ord, tp_ord])
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+
+        def mock_upd(sym, upd):
+            state_entry.update(upd)
+            return True
+
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(state_entry)), \
+             patch("state.update_latest_shark_state", side_effect=mock_upd), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+
+        self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 98.8, places=6)
+        self.assertAlmostEqual(ex.place_tp_limits.call_args[0][4], 101.8, places=6)
+        self.assertAlmostEqual(state_entry["initial_sl"], 98.8, places=6)
+        self.assertAlmostEqual(state_entry["tp1"], 101.8, places=6)
+
+        # Idempotent 2nd tick
+        ex.modify_stop_loss.reset_mock()
+        ex.place_tp_limits.reset_mock()
+        sl_ord["stopPrice"] = sl_ord["stopLossPrice"] = "98.8"
+        tp_ord["price"] = "101.8"
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(state_entry)), \
+             patch("state.update_latest_shark_state", side_effect=mock_upd), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+        ex.modify_stop_loss.assert_not_awaited()
+        ex.place_tp_limits.assert_not_awaited()
+
+    async def test_get_open_orders_symbol_filter_matches_contract_pair_aliases(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.shark_get = AsyncMock(return_value=(200, [
+            {"contractPair": "XAU-USDT", "clientOrderId": "c1", "type": "LIMIT"},
+            {"contractName": "SOLUSDT", "clientOrderId": "c2", "type": "LIMIT"},
+        ]))
+        xau_orders = await ex.get_open_orders(MagicMock(), symbol="XAU/USD")
+        self.assertEqual([o["clientOrderId"] for o in xau_orders], ["c1"])
+
+    async def test_execute_fail_closed_nested_data_leverage_cache_and_no_timeout_retry(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_wallet_balance_summary = AsyncMock(return_value="")
+
+        # 1. Fail CLOSED if exchange position fetch fails
+        ex._positions_cache = (0.0, None)
+        ex.shark_get = AsyncMock(return_value=(500, {"error": "down"}))
+        ex.shark_post = AsyncMock()
+        res_fail = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+        self.assertEqual(res_fail["status"], "skipped")
+        ex.shark_post.assert_not_awaited()
+
+        # 2. Nested {"data": {...}} acceptance, leverage cached, and fast execution
+        ex._invalidate_order_caches()
+        ex.get_open_position = AsyncMock(return_value=None)
+        ex._last_positions_fetch_ok = True
+        ex.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        ex.get_available_margin_inr = AsyncMock(return_value=50000.0)
+        ex.update_leverage = AsyncMock(return_value=True)
+        ex.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "ord99", "clientOrderId": "cid99"}}))
+
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: round(float(q), 3)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l: sl):
+            res_ok = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+
+        self.assertEqual(res_ok["status"], "success")
+        self.assertEqual(res_ok["order_id"], "ord99")
+        self.assertEqual(res_ok["client_order_id"], "cid99")
+        # place-order explicitly passed _retry_on_exc=False so network timeouts never double-place
+        self.assertIs(ex.shark_post.call_args.kwargs.get("_retry_on_exc"), False)
+        await asyncio.gather(*list(ex._bg_tasks), return_exceptions=True)
+
+    async def test_multi_account_cancel_all_open_orders_and_bracket_safety(self):
+        acc1 = SharkExchangeExecutor("Acc1", "test_api_key_123456_1", "test_api_secret_123456_1", "http://127.0.0.1")
+        acc2 = SharkExchangeExecutor("Acc2", "test_api_key_123456_2", "test_api_secret_123456_2", "http://127.0.0.1")
+
+        # Acc1 has no position and an order missing clientOrderId (orderId fallback)
+        acc1.get_open_position = AsyncMock(return_value=None)
+        acc1.get_open_orders = AsyncMock(return_value=[{"symbol": "SOLUSDT", "orderId": "oid1", "type": "LIMIT", "placeType": "ORDER_FORM"}])
+        acc1.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+
+        # Acc2 has open position + SL (reduceOnly even without placeType=POSITION) + extra stale entry
+        acc2.get_open_position = AsyncMock(return_value={"symbol": "SOLUSDT", "positionAmount": "-5"})
+        acc2.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "clientOrderId": "sl_keep", "type": "STOP_MARKET", "reduceOnly": True},
+            {"symbol": "SOLUSDT", "clientOrderId": "ent_cancel", "type": "LIMIT", "placeType": "ORDER_FORM"},
+        ])
+        acc2.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+        acc2._pending_entry_orders["SOLUSDT"] = {"clientOrderId": "ent_cancel"}
+        acc2._session_active_symbols["SOLUSDT"] = 12345.0
+
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [acc1, acc2]
+        multi._parity_synced_pos_ids = set()
+        multi._dispatch_sem = asyncio.Semaphore(5)
+
+        ok = await multi.cancel_all_open_orders(MagicMock(), "SOL/USDT")
+        self.assertTrue(ok)
+        acc1.shark_delete.assert_awaited_once()
+        self.assertEqual(acc1.shark_delete.call_args[0][2], {"orderId": "oid1"})
+        acc2.shark_delete.assert_awaited_once()
+        self.assertEqual(acc2.shark_delete.call_args[0][2], {"clientOrderId": "ent_cancel"})
+        self.assertNotIn("SOLUSDT", acc2._pending_entry_orders)
+        self.assertNotIn("SOLUSDT", acc2._session_active_symbols)
+
+    async def test_just_closed_resets_tp_cache_cleanly(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex._tp_order_count_cache["SOLUSDT"] = 1
+        ex._tp_sl_heal_lock["SOLUSDT_tp1_realigned"] = True
+        ex._tp_sl_heal_lock["SOLUSDT_shock_be"] = 999.0
+        ex._tp_touch_timer["SOLUSDT"] = 999.0
+        ex._reset_symbol_locks("SOLUSDT")
+        self.assertNotIn("SOLUSDT", ex._tp_order_count_cache)
+        self.assertNotIn("SOLUSDT_tp1_realigned", ex._tp_sl_heal_lock)
+        self.assertNotIn("SOLUSDT_shock_be", ex._tp_sl_heal_lock)
+        self.assertNotIn("SOLUSDT", ex._tp_touch_timer)
+
+    async def test_multi_account_slot_parity_and_fill_parity_guards(self):
+        acc1 = SharkExchangeExecutor("Acc1", "test_api_key_123456_1", "test_api_secret_123456_1", "http://127.0.0.1")
+        acc2 = SharkExchangeExecutor("Acc2", "test_api_key_123456_2", "test_api_secret_123456_2", "http://127.0.0.1")
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [acc1, acc2]
+        multi._parity_synced_pos_ids = set()
+        multi._dispatch_sem = asyncio.Semaphore(5)
+
+        # 1. Directional slot parity: Acc1 full (blocked), Acc2 free -> only Acc1 skipped
+        acc1.get_directional_risk_slots = AsyncMock(return_value={
+            "allowed": False, "at_risk_count": 5, "max_at_risk": 5,
+            "at_risk_syms": ["A", "B", "C", "D", "E"], "breakeven_syms": [], "reason": "Full",
+        })
+        acc2.get_directional_risk_slots = AsyncMock(return_value={
+            "allowed": True, "at_risk_count": 3, "max_at_risk": 5,
+            "at_risk_syms": ["A", "B", "C"], "breakeven_syms": [], "reason": "OK",
+        })
+        slot_info = await multi.get_directional_risk_slots(MagicMock(), signal="BUY", max_at_risk=5)
+        self.assertTrue(slot_info["allowed"])
+        self.assertEqual(slot_info["blocked_accounts"], ["Acc1"])
+
+        acc1.execute_signal_trade = AsyncMock(return_value={"status": "success", "total_qty": 1.0})
+        acc2.execute_signal_trade = AsyncMock(return_value={"status": "success", "total_qty": 1.0})
+        with patch("config.is_night_maintenance_window", return_value=False):
+            disp_res = await multi.execute_signal_trade(
+                MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0,
+                skip_accounts=slot_info["blocked_accounts"],
+            )
+        self.assertEqual(disp_res["status"], "success")
+        acc1.execute_signal_trade.assert_not_awaited()
+        acc2.execute_signal_trade.assert_awaited_once()
+
+        # 2. Fill parity guards: numeric ms createdAt, recent close guard, seen-together guard, poor R:R guard
+        now_ms = str(int((datetime.now(timezone.utc) - timedelta(minutes=2)).timestamp() * 1000))
+        acc1.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "positionId": "p_sol", "createdAt": now_ms, "quantity": "5", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "100.2"},
+            {"symbol": "ETHUSDT", "positionId": "p_eth", "createdAt": now_ms, "quantity": "2", "positionType": "LONG", "entryPrice": "2000.0", "markPrice": "2005.0"},
+            {"symbol": "BTCUSDT", "positionId": "p_btc", "createdAt": now_ms, "quantity": "0.1", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "102.6"},
+        ])
+        acc1.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "98.0"},
+            {"symbol": "SOLUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "103.0"},
+            {"symbol": "ETHUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "1960.0"},
+            {"symbol": "ETHUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "2060.0"},
+            {"symbol": "BTCUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "98.0"},
+            {"symbol": "BTCUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "103.0"},
+        ])
+        # Acc2 holds ETHUSDT (seen together), recently closed SOLUSDT -> ONLY nothing synced! Then clear SOLUSDT close -> SOLUSDT syncs cleanly while BTCUSDT (0.09R) is blocked!
+        import time as _t
+        acc2._recent_closed_ts = {"SOLUSDT": _t.time() - 30.0}
+        acc2.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "ETHUSDT", "positionId": "p_eth_b", "createdAt": now_ms, "quantity": "2", "positionType": "LONG", "entryPrice": "2000.0", "markPrice": "2005.0"},
+        ])
+        acc2.get_open_orders = AsyncMock(return_value=[])
+        acc2.execute_signal_trade = AsyncMock(return_value={"status": "success"})
+
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            await multi.sync_accounts_fill_parity(MagicMock())
+        acc2.execute_signal_trade.assert_not_awaited()
+        self.assertIn(("Acc2", "p_eth"), multi._parity_synced_pos_ids)
+        self.assertIn(("Acc2", "p_btc"), multi._parity_synced_pos_ids)
+
+        # Now test fresh SOLUSDT with numeric ms createdAt and NO recent close on Acc2 -> MUST sync cleanly!
+        multi._parity_synced_pos_ids.discard(("Acc2", "p_sol"))
+        acc2._recent_closed_ts.clear()
+        multi._parity_retry_ts = {}
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            await multi.sync_accounts_fill_parity(MagicMock())
+        acc2.execute_signal_trade.assert_awaited_once()
+        self.assertEqual(acc2.execute_signal_trade.call_args[0][1], "SOLUSDT")
+
+    async def test_live_resolve_ignores_binance_wick_fake_fill(self):
+        with open(os.path.join(REPO_ROOT, "main.py"), encoding="utf-8") as f:
+            msrc = f.read()
+        self.assertIn("candle_touched = (not shark_order_placed) and (", msrc)
+        self.assertIn("if (not shark_order_placed) and candle_dt > expire_cutoff:", msrc)
+
+    async def test_circuit_breaker_alert_text_interleaved_dedup_and_cooldown_reset(self):
+        import state as st
+        import telegram_bot as tb
+
+        mem_state = {}
+        with patch("state._load", side_effect=lambda: mem_state), \
+             patch("state._save", side_effect=lambda d: mem_state.update(d)):
+            # Interleaved 2-account closes of BTC and ETH must count as 2 SLs, NOT 4!
+            st.record_trade_result(True, "BTC/USDT")
+            st.record_trade_result(True, "ETH/USDT")
+            st.record_trade_result(True, "BTC/USDT")  # duplicate from Account 2
+            st.record_trade_result(True, "ETH/USDT")  # duplicate from Account 2
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+
+            # Complete 5th SL -> triggers once
+            st.record_trade_result(True, "SOL/USDT")
+            st.record_trade_result(True, "XRP/USDT")
+            trig5, cb5 = st.record_trade_result(True, "DOGE/USDT", max_consecutive_sl=5)
+            self.assertTrue(trig5)
+            self.assertEqual(cb5["consecutive_sl_count"], 5)
+
+            # 6th SL while already paused must NOT re-trigger duplicate alert or raise streak
+            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", max_consecutive_sl=5)
+            self.assertFalse(trig6)
+            self.assertEqual(cb6["consecutive_sl_count"], 5)
+
+            # Verify alert formatting uses exact streak_count (5, NEVER hardcoded 10!)
+            with patch("telegram_bot.send_text_alert", new_callable=AsyncMock) as m_send:
+                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "DOGEUSDT")
+                sent_msg = m_send.call_args[0][0]
+                self.assertIn("5 Consecutive Stop Losses Hit in a Day!", sent_msg)
+                self.assertNotIn("10 Consecutive", sent_msg)
+
+            # Expire cooldown -> must reset consecutive_sl_count back to 0 cleanly
+            mem_state["_CIRCUIT_BREAKER_STATE"]["paused_until"] = 1.0
+            paused_now, _, _ = st.is_trading_paused()
+            self.assertFalse(paused_now)
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
+
+
+class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
+    async def test_main_eligibility_30m_rsi_and_gold_alias_dedup(self):
+        self.assertEqual(to_shark_symbol("XAU/USD"), "XAUUSDT")
+        self.assertEqual(to_shark_symbol("XAU/USDT"), "XAUUSDT")
+
+        check_elig = _extract_eligibility_fn()
+        base_cand = {
+            "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 4, "rsi": 52.0,
+            "adx": 24.0, "volume": 1500.0, "volume_sma": 1000.0, "macd_line": 1.0,
+            "macd_signal_val": 0.5, "body_ratio": 0.6, "tf_label": "1H",
+            "cross_type": "9/26 EMA CROSS", "is_retest": False,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}), \
+             patch("signal_analyser.analyse_signal", return_value={"score": 88, "verdict": "STRONG", "components": {}}):
+            ok_30m, r_30m = await check_elig(dict(base_cand, tf_label="30M"))
+            self.assertFalse(ok_30m)
+            self.assertIn("30M Crossover", r_30m)
+
+            ok_1h, _ = await check_elig(dict(base_cand))
+            self.assertTrue(ok_1h)
+
+            ok_buy_71, _ = await check_elig(dict(base_cand, rsi=71.0, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertFalse(ok_buy_71)
+
+            ok_buy_66, _ = await check_elig(dict(base_cand, rsi=66.0, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertTrue(ok_buy_66)
+
+            ok_sell_29, _ = await check_elig(dict(base_cand, signal="SELL", rsi=29.0, macd_line=-1.0, macd_signal_val=-0.5, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertFalse(ok_sell_29)
+
+            ok_sell_33, _ = await check_elig(dict(base_cand, signal="SELL", rsi=33.0, macd_line=-1.0, macd_signal_val=-0.5, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertTrue(ok_sell_33)
+
+    async def test_pullback_late_candle_pace_and_rsi(self):
+        log_msgs = []
+        class ListHandler(logging.Handler):
+            def emit(self, record):
+                log_msgs.append(self.format(record))
+
+        h = ListHandler()
+        pt.logger.addHandler(h)
+        old_lvl = pt.logger.level
+        pt.logger.setLevel(logging.INFO)
+        try:
+            tf_data_early = {"1H": _make_retest_df(60, 60, 15), "4H": _make_retest_df(60, 240, 50)}
+            with patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False):
+                await pt.check_symbol_pullbacks("SOL/USDT", tf_data_early)
+            self.assertTrue(any("skipped early forming candle" in m and "[1h]" in m.lower() for m in log_msgs))
+
+            log_msgs.clear()
+            with patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False):
+                await pt.check_symbol_pullbacks("XAU/USDT", {"5M": _make_retest_df(60, 5, 2)})
+            self.assertFalse(any("skipped early forming candle" in m for m in log_msgs))
+
+            now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            idx = pd.DatetimeIndex([now - timedelta(minutes=45) - timedelta(minutes=60 * i) for i in range(49, -1, -1)])
+            rows = [{
+                "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
+                "volume": 1000.0, "ema_9": 100.5, "ema_26": 99.0, "rsi": 55.0,
+                "adx": 28.0, "atr": 1.5, "vol_sma": 800.0, "macd_line": 0.5, "macd_signal": 0.2,
+            } for _ in range(50)]
+            rows[-2].update({"open": 102.0, "close": 100.8})
+            rows[-1].update({"open": 100.6, "close": 101.2, "low": 99.0, "high": 101.3, "volume": 500.0, "rsi": 71.0})
+            synth_df = pd.DataFrame(rows, index=idx)
+
+            log_msgs.clear()
+            with patch("pullback_tracker._compute_indicators", return_value=synth_df), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(8, 98.0, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bullish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.find_liquidity_pool_targets", return_value=(98.5, (103.5, 105.0), (1.5, 2.5), ("1.5R", "2.5R"))), \
+                 patch("signal_analyser.analyse_signal", return_value={"score": 90}), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as m_q:
+                await pt.check_symbol_pullbacks("SOL/USDT", {"1H": synth_df})
+                self.assertTrue(any("blocked by hard RSI exhaustion cap" in m for m in log_msgs))
+                m_q.assert_not_awaited()
+        finally:
+            pt.logger.removeHandler(h)
+            pt.logger.setLevel(old_lvl)
+
+    async def test_btc_exhaustion_reclaim_gold_sl_and_universal_adx20(self):
+        import indicators as ind
+        import market_cache as mc
+
+        # 1. BTC 1H RSI oversold exhaustion (<=32) & 2-bar EMA26 reclaim block altcoin SHORTS; Gold exempt
+        n = 50
+        base_idx = pd.date_range("2026-12-01 00:00", periods=n, freq="1h", tz="UTC")
+        closes_down = [62000.0 - i * 80.0 for i in range(n)]
+        df_15m = pd.DataFrame({
+            "open": [100.0] * n, "high": [101.0] * n, "low": [99.0] * n,
+            "close": [100.0] * n, "volume": [500.0] * n,
+        }, index=pd.date_range("2026-12-01 00:00", periods=n, freq="15min", tz="UTC"))
+        df_1h_oversold = pd.DataFrame({
+            "open": closes_down, "high": [c + 40.0 for c in closes_down],
+            "low": [c - 40.0 for c in closes_down], "close": closes_down,
+            "volume": [1000.0] * n,
+        }, index=base_idx)
+        df_4h = df_1h_oversold.iloc[::4].copy()
+        mc.update_btc_pulse({"15M": df_15m, "1H": df_1h_oversold, "4H": df_4h})
+        ok_alt_sell, r_alt = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT")
+        self.assertFalse(ok_alt_sell)
+        self.assertIn("oversold", r_alt.lower())
+        ok_gold_sell, _ = mc.is_btc_safe_for_altcoins("SELL", "XAU/USDT")
+        self.assertTrue(ok_gold_sell)
+
+        # 2-bar closed reclaim above EMA26 before EMA9>EMA26 cross must block altcoin SELL
+        mc._BTC_PULSE = {
+            "btc_15m_dumping": False, "btc_15m_pumping": False,
+            "btc_1h_bullish": False, "btc_1h_bearish": False,
+            "btc_1h_reclaimed_bull": True, "btc_1h_reclaimed_bear": False,
+            "btc_1h_rsi": 48.0, "btc_1h_live_rsi": 49.0,
+            "btc_2h_ret": 0.4, "btc_4h_ret": 0.2,
+        }
+        ok_reclaim, r_rec = mc.is_btc_safe_for_altcoins("SELL", "ADA/USDT")
+        self.assertFalse(ok_reclaim)
+        self.assertIn("2 consecutive 1H bars above 26 EMA", r_rec)
+
+        # Overbought exhaustion (>=72) blocks altcoin BUY
+        mc._BTC_PULSE["btc_1h_reclaimed_bull"] = False
+        mc._BTC_PULSE["btc_1h_rsi"] = 74.0
+        ok_ob, _ = mc.is_btc_safe_for_altcoins("BUY", "ETH/USDT")
+        self.assertFalse(ok_ob)
+
+        # 2. Gold min SL (0.50%), cap (0.90%), and 1.0x ATR floor
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0050)
+        self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0090)
+        gold_idx = pd.date_range("2026-12-01 00:00", periods=60, freq="1h", tz="UTC")
+        gold_df = pd.DataFrame({
+            "open": [3635.0] * 60, "high": [3641.0] * 60, "low": [3632.0] * 60,
+            "close": [3636.0] * 60, "volume": [100.0] * 60,
+            "ema_9": [3635.0] * 60, "ema_26": [3636.0] * 60, "atr": [24.0] * 60,
+        }, index=gold_idx)
+        sl_gold_sell, _, _, _ = ind.find_liquidity_pool_targets(
+            gold_df, "SELL", 3636.86, 3638.0, symbol="XAU/USDT"
+        )
+        # 1.0x ATR (24.0 -> 0.66%) exceeds 0.50% floor and stays under 0.90% cap
+        self.assertGreaterEqual(sl_gold_sell, 3636.86 + 24.0 - 1e-6)
+        self.assertLessEqual(sl_gold_sell, 3636.86 * 1.009 + 1e-6)
+
+        sl_gold_buy, _, _, _ = ind.find_liquidity_pool_targets(
+            gold_df, "BUY", 3636.86, 3635.0, symbol="XAU/USDT"
+        )
+        self.assertLessEqual(sl_gold_buy, 3636.86 - 24.0 + 1e-6)
+        self.assertGreaterEqual(sl_gold_buy, 3636.86 * 0.991 - 1e-6)
+
+        # 3. Universal ADX >= 20 in analyze_crossovers (overrides stale config ADX_THRESHOLD=15.0)
+        cross_df = pd.DataFrame({
+            "open": [100.0] * 55, "high": [101.0] * 55, "low": [99.0] * 55,
+            "close": [100.5] * 55, "volume": [2000.0] * 55, "vol_sma_20": [1000.0] * 55,
+            "ema_9": [99.5] * 53 + [100.8, 101.0],
+            "ema_26": [100.0] * 55,
+            "rsi": [52.0] * 55, "adx": [17.5] * 55, "macd_line": [0.4] * 55, "macd_signal": [0.1] * 55,
+        }, index=pd.date_range("2026-12-01 00:00", periods=55, freq="1h", tz="UTC"))
+        with patch("indicators.get_dyn_config", return_value={"ADX_THRESHOLD": 15.0, "VOLUME_MULTIPLIER": 1.2, "BODY_RATIO": 0.25}):
+            sigs_low_adx = ind.analyze_crossovers(cross_df, symbol="CL/USDT")
+            self.assertEqual(sigs_low_adx, [])
+            cross_df["adx"] = 21.0
+            sigs_ok_adx = ind.analyze_crossovers(cross_df, symbol="CL/USDT")
+            self.assertEqual(len(sigs_ok_adx), 1)
+
+        # 4. Pullback tracker enforces ADX >= 20 on commodities & skips lagging 4H block only for Gold 1H
+        now_u = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        idx_pb = pd.DatetimeIndex([now_u - timedelta(minutes=45) - timedelta(minutes=60 * i) for i in range(49, -1, -1)])
+        rows_pb = [{
+            "open": 84.0, "high": 84.5, "low": 83.5, "close": 84.0,
+            "volume": 1000.0, "ema_9": 84.2, "ema_26": 83.8, "rsi": 52.0,
+            "adx": 16.5, "atr": 0.6, "vol_sma": 800.0, "macd_line": 0.2, "macd_signal": 0.1,
+        } for _ in range(50)]
+        rows_pb[-2].update({"open": 84.3, "close": 83.95})
+        rows_pb[-1].update({"open": 83.95, "close": 84.15, "low": 83.7, "high": 84.2, "volume": 900.0})
+        df_cl_pb = pd.DataFrame(rows_pb, index=idx_pb)
+
+        log_pb = []
+        class _H(logging.Handler):
+            def emit(self, r): log_pb.append(self.format(r))
+        h2 = _H()
+        pt.logger.addHandler(h2)
+        old_l2 = pt.logger.level
+        pt.logger.setLevel(logging.INFO)
+        try:
+            with patch("pullback_tracker._compute_indicators", return_value=df_cl_pb), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(5, 83.5, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bullish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq2:
+                await pt.check_symbol_pullbacks("CL/USDT", {"1H": df_cl_pb, "4H": df_cl_pb})
+                self.assertTrue(any("Weak Trend ADX 16.5 < 20.0" in m for m in log_pb))
+                mq2.assert_not_awaited()
+
+            # Gold 1H retest skips lagging 4H block when ADX >= 20 and elapsed >= 40m
+            df_gold_pb = df_cl_pb.copy()
+            df_gold_pb["adx"] = 28.0
+            with patch("pullback_tracker._compute_indicators", return_value=df_gold_pb), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(5, 83.5, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bearish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq3:
+                await pt.check_symbol_pullbacks("XAU/USDT", {"1H": df_gold_pb, "4H": df_gold_pb})
+                mq3.assert_awaited_once()
+        finally:
+            pt.logger.removeHandler(h2)
+            pt.logger.setLevel(old_l2)
+
+    async def test_global_auto_breakeven_115r_multi_account_and_auto_heal_guard(self):
+        ex1 = SharkExchangeExecutor("Acc1", "key1_1234567890", "sec1_1234567890", "http://127.0.0.1")
+        ex2 = SharkExchangeExecutor("Acc2", "key2_1234567890", "sec2_1234567890", "http://127.0.0.1")
+        for ex in (ex1, ex2):
+            ex.enabled = True
+            ex.leverage = 10
+            ex._tp_order_count_cache = {"SOLUSDT": 1}
+            ex._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+            ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+            ex.cancel_over_limit_pending_orders = AsyncMock()
+            ex.sweep_expired_entry_orders = AsyncMock()
+            ex.modify_stop_loss = AsyncMock(return_value=True)
+            ex.place_tp_limits = AsyncMock(return_value=True)
+            ex.send_alert = AsyncMock()
+
+        def _make_state(extra=None):
+            d = {
+                "symbol": "SOLUSDT", "side": "BUY", "direction": "BUY",
+                "initial_sl": 98.5, "cur_sl": 98.5, "tp1": 102.25,
+                "tp1_hit": False, "tp2_hit": False, "status": "OPEN",
+                "target_r": 1.5, "unique_key": "1H_EMA26_SupportRetest", "auto_be_r": 0.0,
+            }
+            if extra:
+                d.update(extra)
+            return d
+
+        pos_below = {"symbol": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "101.55", "liquidationPrice": "90.0"}
+        sl_ord_1 = {"symbol": "SOLUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "98.5", "stopLossPrice": "98.5", "qty": "10"}
+        tp_ord_1 = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.55"}
+        shared_state = _make_state()
+
+        # 1. +1.03R (< 1.15R threshold 101.725) must NOT arm Auto-BE
+        ex1.get_open_positions = AsyncMock(return_value=[pos_below])
+        ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, tp_ord_1])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        ex1.modify_stop_loss.assert_not_awaited()
+
+        # 2. +1.16R (101.74 >= 101.725) arms fee-buffered BE (100.08) and Auto-Heal does NOT revert SL to 98.8
+        pos_hit = dict(pos_below, markPrice="101.74")
+        tp_ord_hit = dict(tp_ord_1, curMarketPrice="101.74")
+        sl_ord_be = dict(sl_ord_1, stopPrice="100.08", stopLossPrice="100.08")
+        ex1.get_open_positions = AsyncMock(return_value=[pos_hit])
+        ex1.get_open_orders = AsyncMock(side_effect=[[sl_ord_1, tp_ord_hit], [sl_ord_be]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex1.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex1.modify_stop_loss.call_args[0][3], 100.08, places=4)
+        self.assertIn("+1.15R PROFIT LOCK", ex1.send_alert.call_args[0][0])
+
+        # 3. Account 2 still has live SL=99.0 while shared_state["be_hit"]=True -> Account 2 MUST ALSO arm BE!
+        sl_ord_2 = dict(sl_ord_1)
+        ex2.get_open_positions = AsyncMock(return_value=[pos_hit])
+        ex2.get_open_orders = AsyncMock(side_effect=[[sl_ord_2, tp_ord_hit], [sl_ord_be]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex2.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex2.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex2.modify_stop_loss.call_args[0][3], 100.08, places=4)
+
+        # 4. ETH 15M Tight Squeeze remains exempt (No Auto-BE)
+        ex1.modify_stop_loss.reset_mock()
+        ex1._tp_sl_heal_lock.clear()
+        eth_pos = {"symbol": "ETHUSDT", "positionType": "SHORT", "quantity": "0.1", "entryPrice": "2000.0", "markPrice": "1976.0", "liquidationPrice": "2200.0"}
+        eth_sl = {"symbol": "ETHUSDT", "orderId": "esl", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "2020.0", "stopLossPrice": "2020.0", "qty": "0.1"}
+        eth_tp = {"symbol": "ETHUSDT", "orderId": "etp", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "1956.0", "qty": "0.1", "curMarketPrice": "1976.0"}
+        eth_state = _make_state({"symbol": "ETHUSDT", "side": "SELL", "direction": "SELL", "initial_sl": 2020.0, "tp1": 1956.0, "target_r": 2.2, "unique_key": "15M_TightSqueeze_SELL_x", "is_eth_tight_squeeze": True})
+        ex1._tp_order_count_cache = {"ETHUSDT": 1}
+        ex1._known_live_positions = {"ETHUSDT": {"symbol": "ETHUSDT"}}
+        ex1.get_open_positions = AsyncMock(return_value=[eth_pos])
+        ex1.get_open_orders = AsyncMock(return_value=[eth_sl, eth_tp])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: eth_state), \
+             patch("state.update_latest_shark_state", return_value=True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 2)), \
+             patch("indicators.get_min_sl_percent", return_value=0.007), \
+             patch("indicators.get_sl_cap_percent", return_value=0.016), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        ex1.modify_stop_loss.assert_not_awaited()
+
+    async def test_option_b_2star_1h_4h_bull_long_pipeline(self):
+        import market_cache as mc
+        import telegram_bot as tb
+        import user_prefs as up
+
+        states_1h_4h_bull = {"1H": "bullish", "4H": "bullish", "1D": "bearish", "1W": "bearish"}
+        states_1h_1d_bull = {"1H": "bullish", "4H": "bearish", "1D": "bullish", "1W": "bearish"}
+        states_1h_4h_bear = {"1H": "bearish", "4H": "bearish", "1D": "bullish", "1W": "bullish"}
+
+        # 1. Helper strict boundaries
+        self.assertTrue(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_1d_bull, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("SELL", states_1h_4h_bear, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "30M"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "4H"))
+
+        # 2. _check_auto_trade_eligibility accepts 2-star 1H+4H Bull Long (score >= 60), rejects 2-star SELL & non-4H BUY
+        check_elig = _extract_eligibility_fn()
+        cand_2s_ok = {
+            "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 2, "rsi": 53.0,
+            "adx": 24.0, "volume": 1300.0, "volume_sma": 1000.0, "macd_line": 0.5,
+            "macd_signal_val": 0.2, "body_ratio": 0.5, "tf_label": "1H",
+            "cross_type": "9/26 EMA Cross", "is_retest": False, "tf_states": states_1h_4h_bull,
+            "is_1h_4h_bull_long": True,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}), \
+             patch("signal_analyser.analyse_signal", return_value={"score": 63, "verdict": "MODERATE", "components": {}}):
+            ok_bull, _ = await check_elig(dict(cand_2s_ok))
+            self.assertTrue(ok_bull)
+
+            ok_no4h, _ = await check_elig(dict(cand_2s_ok, tf_states=states_1h_1d_bull, is_1h_4h_bull_long=False))
+            self.assertFalse(ok_no4h)
+
+            ok_sell2s, _ = await check_elig(dict(cand_2s_ok, signal="SELL", tf_states=states_1h_4h_bear, is_1h_4h_bull_long=False))
+            self.assertFalse(ok_sell2s)
+
+            ok_30m2s, _ = await check_elig(dict(cand_2s_ok, tf_label="30M", is_1h_4h_bull_long=False))
+            self.assertFalse(ok_30m2s)
+
+        # 3. queue_alert & user_prefs allow 2-star 1H+4H Bull Long cleanly while keeping 4-star-only user protected
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        tb.BATCH_CROSSOVERS.clear()
+        try:
+            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+                 patch("fetcher.get_market_session_info", return_value="London"):
+                q_ok = await tb.queue_alert(
+                    "SOL/USDT", "1H", "BUY", 100.0, 98.5, 102.25,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                )
+                self.assertTrue(q_ok)
+                self.assertTrue(tb.BATCH_CROSSOVERS[-1]["is_1h_4h_bull_long"])
+
+                q_no4h = await tb.queue_alert(
+                    "ADA/USDT", "1H", "BUY", 1.0, 0.985, 1.0225,
+                    states_1h_1d_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                )
+                self.assertFalse(q_no4h)
+
+                q_sell = await tb.queue_alert(
+                    "SOL/USDT", "1H", "SELL", 100.0, 101.5, 97.75,
+                    states_1h_4h_bear, "9/26 EMA Cross", rsi=48.0, adx=25.0,
+                )
+                self.assertFalse(q_sell)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+
+        alert_sample = {
+            "symbol": "SOL/USDT", "tf_label": "1H", "aligned_count": 2,
+            "cross_type": "9/26 EMA Cross", "is_1h_4h_bull_long": True,
+        }
+        fake_sub_db = MagicMock()
+        fake_sub_db.has_signal_access_by_telegram.return_value = True
+        with patch("user_prefs.is_user_banned", return_value=False), \
+             patch("saas_db.get_saas_db", return_value=fake_sub_db), \
+             patch("user_prefs.get_user_prefs", return_value={"enabled": True, "min_stars": 3, "coin_groups": ["core_10"], "signal_types": ["crossover"]}):
+            self.assertTrue(up.is_alert_allowed_for_user("123", alert_sample))
+        with patch("user_prefs.is_user_banned", return_value=False), \
+             patch("saas_db.get_saas_db", return_value=fake_sub_db), \
+             patch("user_prefs.get_user_prefs", return_value={"enabled": True, "min_stars": 4, "coin_groups": ["core_10"], "signal_types": ["crossover"]}):
+            self.assertFalse(up.is_alert_allowed_for_user("123", alert_sample))
+
+    async def test_gold_rsi_sync_continuation_entry_sl_and_dedup(self):
+        import market_cache as mc
+        import telegram_bot as tb
+        from executor import enforce_sl_above_liquidation, evaluate_continuation_entry_sl_target
+
+        # 1. Canonical Gold 5M/15M RSI bounds synced end-to-end
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "5M"), (40.0, 65.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "15M"), (35.0, 60.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "1H"), (42.0, 62.0))
+
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
+        tb.BATCH_CROSSOVERS.clear()
+        tb._RECENT_ALERT_TIMESTAMPS.clear()
+        try:
+            states_bull = {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"}
+            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+                 patch("fetcher.get_market_session_info", return_value="London"):
+                # Gold 15M BUY at RSI 64.0 allowed by synced bounds [40, 65]
+                q_gold_15m = await tb.queue_alert(
+                    "XAU/USDT", "15M", "BUY", 3650.0, 3630.0, 3680.0,
+                    states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
+                )
+                self.assertTrue(q_gold_15m)
+                # Crypto 1H BUY at RSI 64.0 rejected when score <= 77
+                with patch("telegram_bot._compute_signal_ai_analysis", return_value={"score": 70, "verdict": "MODERATE", "components": {}}):
+                    q_1h_hi = await tb.queue_alert(
+                        "SOL/USDT", "1H", "BUY", 100.0, 98.0, 103.0,
+                        states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
+                    )
+                    self.assertFalse(q_1h_hi)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
+
+        check_elig = _extract_eligibility_fn()
+        gold_15m_cand = {
+            "symbol": "XAU/USDT", "signal": "BUY", "aligned_count": 3, "rsi": 64.0,
+            "adx": 25.0, "tf_label": "15M", "cross_type": "9/26 EMA Cross",
+            "tf_states": {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+            "analysis": {"score": 72, "verdict": "MODERATE", "components": {}},
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_gold, _ = await check_elig(dict(gold_15m_cand))
+            self.assertTrue(ok_gold)
+
+        # 2. User continuation SL rule (10x Futures realistic geometry + abstract 2/1/1.5 math):
+        # Cost=2.00, SL=1.96 (-2%), New Entry=1.98 (-1% below cost)
+        imm_wait, def_wait = evaluate_continuation_entry_sl_target("BUY", 1.96, 1.96, 1.98, 2.00, 1.983, cushion_pct=0.005)
+        self.assertIsNone(imm_wait)
+        self.assertAlmostEqual(def_wait, 1.98, places=6)
+
+        imm_now, def_now = evaluate_continuation_entry_sl_target("BUY", 1.96, 1.96, 1.98, 2.00, 1.995, cushion_pct=0.005)
+        self.assertAlmostEqual(imm_now, 1.98, places=6)
+        self.assertIsNone(def_now)
+
+        # Monotonic guard: once SL is already at Cost BE 2.0016, never drop back to 1.98
+        imm_be, def_be = evaluate_continuation_entry_sl_target("BUY", 2.0016, 1.96, 1.98, 2.00, 2.05, cushion_pct=0.005)
+        self.assertIsNone(imm_be)
+        self.assertIsNone(def_be)
+
+        # Partial-loss tighten preserves 1.98 (< Cost 2.00) above 10x liquidation (1.82) when is_trailed=False
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            clamped_198 = enforce_sl_above_liquidation("XRPUSDT", 2.00, 1.98, "BUY", 10.0, exchange_liq_price=1.82, is_trailed=False)
+            self.assertAlmostEqual(clamped_198, 1.98, places=4)
+
+        # Deferred 0.50% cushion execution in live 15s monitor + Auto-Heal lock on continuation_trailed
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.enabled = True
+        ex.leverage = 10
+        ex.send_alert = AsyncMock()
+        ex.cancel_over_limit_pending_orders = AsyncMock()
+        ex.sweep_expired_entry_orders = AsyncMock()
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+        ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+        ex._tp_order_count_cache = {"XRPUSDT": 1}
+        ex._known_live_positions = {"XRPUSDT": {"symbol": "XRPUSDT"}}
+
+        st_cont = {
+            "symbol": "XRPUSDT", "side": "BUY", "direction": "BUY", "outcome": "PENDING",
+            "initial_sl": 1.96, "cur_sl": 1.96, "tp1": 2.06, "target_r": 1.5,
+            "continuation_trailed": True, "continuation_entry_sl": 1.98,
+        }
+        pos_wait = {"symbol": "XRPUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "2.00", "markPrice": "1.984", "liquidationPrice": "1.82"}
+        sl_ord = {"symbol": "XRPUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "1.96", "stopLossPrice": "1.96", "qty": "10"}
+        tp_ord = {"symbol": "XRPUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "2.06", "qty": "10", "curMarketPrice": "1.984"}
+
+        # Below 0.50% cushion (1.984 < 1.98 * 1.005 = 1.9899): waits; Auto-Heal ignores tight floor when continuation_trailed=True
+        ex.get_open_positions = AsyncMock(return_value=[pos_wait])
+        ex.get_open_orders = AsyncMock(return_value=[sl_ord, tp_ord])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(st_cont)), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: st_cont.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+        ex.modify_stop_loss.assert_not_awaited()
+
+        # Clears 0.50% cushion (1.992 >= 1.9899): promotes SL from 1.96 -> 1.98 cleanly (and Auto-Heal won't push 1.98 back to 1.976!)
+        pos_go = dict(pos_wait, markPrice="1.992")
+        tp_ord_go = dict(tp_ord, curMarketPrice="1.992")
+        ex.get_open_positions = AsyncMock(return_value=[pos_go])
+        ex.get_open_orders = AsyncMock(side_effect=[[sl_ord, tp_ord_go], [dict(sl_ord, stopPrice="1.98", stopLossPrice="1.98")]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(st_cont)), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: st_cont.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 1.98, places=4)
+        self.assertFalse(ex.modify_stop_loss.call_args.kwargs.get("is_trailed"))
+
+        # 3. Dynamic 4.0% free margin sizing + min ₹500 floor verification
+        _, _, _, _, m_usdt_50k, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.0, available_margin_inr=50000.0)
+        self.assertAlmostEqual(m_usdt_50k * ex.usd_inr_rate, 2000.0, places=2)
+        _, _, _, _, m_usdt_floor, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.0, available_margin_inr=8000.0)
+        self.assertAlmostEqual(m_usdt_floor * ex.usd_inr_rate, 500.0, places=2)
+
+        # 4. Gold 1H alert queue does NOT arm 3h global lockout unless trade executes
+        df_gold_1h = _make_retest_df(n=60, tf_minutes=60, age_minutes=48)
+        df_gold_4h = _make_retest_df(n=60, tf_minutes=240, age_minutes=210)
+        df_gold_15m = _make_retest_df(n=40, tf_minutes=15, age_minutes=10)
+        df_gold_30m = _make_retest_df(n=40, tf_minutes=30, age_minutes=20)
+        tfs_gold = {"1H": df_gold_1h, "4H": df_gold_4h, "1D": df_gold_4h, "1W": df_gold_4h, "15M": df_gold_15m, "30M": df_gold_30m}
+        recorded_cds = []
+        with patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("pullback_tracker.is_already_sent", return_value=False), \
+             patch("pullback_tracker.is_coin_on_cooldown", return_value=False), \
+             patch("pullback_tracker.is_same_level_retest", return_value=False), \
+             patch("pullback_tracker.mark_sent"), \
+             patch("pullback_tracker.set_coin_cooldown", side_effect=lambda s, tf=None: recorded_cds.append((s, tf))), \
+             patch("telegram_bot.queue_alert", new_callable=AsyncMock, return_value=True), \
+             patch("indicators.find_liquidity_pool_targets", return_value=(3620.0, (3680.0, 3680.0), (1.5, 1.5), ("1.5R", "1.5R"))):
+            await pt.check_symbol_pullbacks("XAU/USDT", tfs_gold)
+        self.assertNotIn(("XAU/USDT", None), recorded_cds)
+
+        # 5. Clean Simplifications: BTC 2H +-1.8% threshold, 50% maturity (30m/120m), neutral session=7, unified squeeze RSI
+        import signal_analyser as sa
+        mc._BTC_PULSE = {
+            "btc_15m_dumping": False, "btc_15m_pumping": False,
+            "btc_1h_bullish": True, "btc_1h_bearish": False,
+            "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": False,
+            "btc_1h_rsi": 52.0, "btc_1h_live_rsi": 52.0,
+            "btc_2h_ret": -1.05, "btc_4h_ret": 0.2,
+        }
+        ok_dip, _ = mc.is_btc_safe_for_altcoins("BUY", "BNB/USDT")
+        self.assertTrue(ok_dip)  # Normal -1.05% dip must NOT lock out altcoin BUY
+        mc._BTC_PULSE["btc_2h_ret"] = -1.90
+        ok_crash, _ = mc.is_btc_safe_for_altcoins("BUY", "BNB/USDT")
+        self.assertFalse(ok_crash)
+
+        self.assertEqual(sa._session_score(False)[0], 7)
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "1H", setup_kind="squeeze"), (38.0, 80.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "1H", setup_kind="squeeze"), (20.0, 62.0))
+        sq_cand = {
+            "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 3, "rsi": 40.0,
+            "tf_label": "1H", "is_dedicated_squeeze": True,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_sq, _ = await check_elig(dict(sq_cand))
+            self.assertTrue(ok_sq)
+
+    async def test_execution_safety_margin_zero_fail_closed_sl_restore_and_close_qty(self):
+        from config import AUTO_TRADE_MARGIN_INR
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_wallet_balance_summary = AsyncMock(return_value="")
+
+        # 1. Default margin_inr matches AUTO_TRADE_MARGIN_INR (₹2,000), not stale ₹1,000
+        self.assertEqual(ex.margin_inr, float(AUTO_TRADE_MARGIN_INR))
+        self.assertEqual(ex.margin_inr, 2000.0)
+
+        # 2. Explicit 0.0 marginBalance does NOT fall through to walletBalance (50000)
+        ex.shark_get = AsyncMock(return_value=(200, {"marginAsset": "INR", "marginBalance": "0", "walletBalance": "50000"}))
+        avail_zero = await ex.get_available_margin_inr(MagicMock())
+        self.assertEqual(avail_zero, 0.0)
+
+        # 3. Wallet API error returns None and execute_signal_trade fails CLOSED (zero fake deposit alert, zero order)
+        ex._positions_cache = (0.0, None)
+        ex.get_open_position = AsyncMock(return_value=None)
+        ex._last_positions_fetch_ok = True
+        ex.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        ex.shark_get = AsyncMock(return_value=(500, {"error": "timeout"}))
+        ex.shark_post = AsyncMock()
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")):
+            res_api_fail = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+        self.assertEqual(res_api_fail["status"], "skipped")
+        self.assertIn("fail-closed", res_api_fail["reason"])
+        ex.shark_post.assert_not_awaited()
+        ex.send_alert.assert_not_awaited()
+
+        # 4. Concentration Shield (AUTO_TRADE_MAX_MARGIN_PCT=20%): BTC min_lot (~₹2,000) blocked on ₹3,000 free wallet
+        ex.get_available_margin_inr = AsyncMock(return_value=3000.0)
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")):
+            res_conc = await ex.execute_signal_trade(MagicMock(), "BTC/USDT", "BUY", 95000.0, 93500.0, 97250.0, 97250.0)
+        self.assertEqual(res_conc["status"], "skipped")
+        self.assertIn("concentration cap", res_conc["reason"])
+        ex.shark_post.assert_not_awaited()
+
+        # 5. modify_stop_loss restores old SL if new SL + fallback both fail (never leave naked position)
+        ex.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_old", "clientOrderId": "cid_old",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+            "stopLossPrice": "98.5", "stopPrice": "98.5",
+        }])
+        ex.get_open_position = AsyncMock(return_value={
+            "symbol": "SOLUSDT", "positionId": "pos1", "quantity": "2.0",
+            "entryPrice": "100.0", "liquidationPrice": "90.0",
+        })
+        ex.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex.shark_post = AsyncMock(side_effect=[
+            (400, {"error": "3011", "message": "activated instantly"}),
+            (400, {"error": "3011", "message": "still invalid"}),
+            (200, {"orderId": "sl_restored"}),
+        ])
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: float(q)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq, is_trailed=False: sl):
+            mod_ok = await ex.modify_stop_loss(MagicMock(), "SOLUSDT", "BUY", 101.0, 2.0, is_trailed=True)
+        self.assertFalse(mod_ok)
+        self.assertEqual(ex.shark_post.await_count, 3)
+        self.assertAlmostEqual(ex.shark_post.call_args_list[2][0][2]["stopLossPrice"], 98.5, places=4)
+
+        # 6. close_position_market passes live price to round_coin_qty (keeps 1.6 for TRB @ $40, never clamps to 2)
+        # and cancels locking TP limit order to retry on Error 3025
+        ex.get_open_position = AsyncMock(return_value={
+            "symbol": "TRBUSDT", "positionId": "pos_trb", "positionType": "LONG",
+            "quantity": "1.6", "entryPrice": "40.0", "markPrice": "41.0",
+        })
+        ex.cancel_all_open_orders = AsyncMock(return_value=True)
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "TRBUSDT", "clientOrderId": "tp_lock", "type": "LIMIT", "subType": "TAKE_PROFIT", "placeType": "POSITION"},
+            {"symbol": "TRBUSDT", "clientOrderId": "sl_keep", "type": "STOP_MARKET", "subType": "STOP_LOSS", "placeType": "POSITION"},
+        ])
+        ex.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex.shark_post = AsyncMock(side_effect=[
+            (400, {"error": "3025", "message": "exceeds remaining position size"}),
+            (200, {"orderId": "closed_trb"}),
+        ])
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            closed_ok = await ex.close_position_market(MagicMock(), "TRBUSDT", reason="TP1 REVERSAL PROTECTION")
+        self.assertTrue(closed_ok)
+        self.assertEqual(ex.shark_post.call_args_list[0][0][2]["quantity"], 1.6)
+        ex.shark_delete.assert_awaited_once_with(
+            ex.shark_delete.call_args[0][0], "/v1/order/delete-order", {"clientOrderId": "tp_lock"}
+        )
+
+
+
+if __name__ == "__main__":
+    unittest.main()

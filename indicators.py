@@ -101,7 +101,7 @@ def get_sl_cap_percent(symbol: str) -> float:
         return 0.0220
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0080 # 0.80% max SL for Gold ($32 max at $4000)
+        return 0.0090 # 0.90% max SL for Gold (~$33 max at $3650)
     elif "XAG" in sym or "SILVER" in sym:
         return 0.0150 # 1.50% max SL for Silver
     elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
@@ -113,16 +113,16 @@ def get_sl_cap_percent(symbol: str) -> float:
     elif "ETH" in sym:
         return 0.0160 # 1.60% max SL for ETH
     elif "SOL" in sym:
-        return 0.0200 # 2.00% max SL for SOL
+        return 0.0250 # 2.50% max SL for SOL (prevents premature noise caps)
     else:
-        return 0.0220 # 2.20% max SL for Altcoins (Strictly prevents large SL!)
+        return 0.0250 # 2.50% max SL for Altcoins (Strictly prevents large SL!)
 
 def get_min_sl_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0080
+        return 0.0120
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0035 # 0.35% min SL for Gold (~$14 buffer at $4000)
+        return 0.0050 # 0.50% min SL for Gold (protects 5M/15M/1H against micro-wick stopouts)
     elif "XAG" in sym or "SILVER" in sym:
         return 0.0060 # 0.60% min SL for Silver
     elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
@@ -134,9 +134,9 @@ def get_min_sl_percent(symbol: str) -> float:
     elif "ETH" in sym:
         return 0.0070 # 0.70% min SL for ETH
     elif "SOL" in sym:
-        return 0.0080 # 0.80% min SL for SOL
+        return 0.0120 # 1.20% min SL for SOL (backtest-verified floor)
     else:
-        return 0.0080 # 0.80% min SL for Altcoins
+        return 0.0120 # 1.20% min SL for Altcoins (avoids micro-wick stopouts)
 
 def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = 1.5) -> tuple:
     """
@@ -160,10 +160,11 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         if risk == 0: risk = entry * 0.01
         from executor import round_price
         if signal == "BUY":
-            tp1, tp2 = round_price(symbol, entry + (target_r * risk)), round_price(symbol, entry + (3.2 * risk))
+            tp1 = round_price(symbol, entry + (target_r * risk))
         else:
-            tp1, tp2 = round_price(symbol, entry - (target_r * risk)), round_price(symbol, entry - (3.2 * risk))
-        return sl, (tp1, tp2), (target_r, 3.2), (f"{target_r}R Target (100% Book)", "3.2R Extended")
+            tp1 = round_price(symbol, entry - (target_r * risk))
+        tp2 = tp1
+        return sl, (tp1, tp2), (target_r, target_r), (f"{target_r}R Target (100% Book)", f"{target_r}R Target (100% Book)")
 
     sub = df.iloc[-100:-1] if len(df) >= 100 else df.iloc[:-1]
     highs = sub['high'].values
@@ -258,9 +259,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         else:
             candidate_sl = sweep_sl
 
-        # Enforce Minimum 0.80% Stop-Loss Floor (protects against micro-wick noise / spread stopouts)
+        # Enforce Minimum Stop-Loss Floor (protects against micro-wick noise / spread stopouts)
         min_sl_dist_floor = entry * (1.0 - min_sl_pct)
         sl = min(candidate_sl, min_sl_dist_floor)
+
+        sym_u = str(symbol or "").upper()
+        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
+            sl = min(sl, entry - atr_val)
 
         if sl >= entry: sl = np.min(lows[-5:]) * 0.998
         
@@ -270,7 +275,7 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         if ema_26_val:
             ema_sl_bound = ema_26_val - (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
             sl = min(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.2% max)
+        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
         sl = max(sl, min_sl_floor)
         if sl >= entry:
             sl = entry * 0.990
@@ -288,13 +293,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         # USER DIRECTIVE: Exact target_r Take Profit as per SL (1.5R for EMA Retest/Crossover, 2.2R for Breakout/Breakdown)
         from executor import round_price
         clean_tp1 = round_price(symbol, entry + (target_r * risk))
-        clean_tp2 = round_price(symbol, entry + (3.2 * risk))
+        clean_tp2 = clean_tp1
         
         lbl1 = f"{target_r} R:R Target (100% Book)"
-        lbl2 = "3.2 R:R Extended Target"
+        lbl2 = lbl1
 
         rr1 = round(abs(clean_tp1 - entry) / risk, 2)
-        rr2 = round(abs(clean_tp2 - entry) / risk, 2)
+        rr2 = rr1
 
         return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
 
@@ -329,9 +334,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         else:
             candidate_sl = sweep_sl
 
-        # Enforce Minimum 0.80% Stop-Loss Ceiling (protects against micro-wick noise / spread stopouts)
+        # Enforce Minimum Stop-Loss Ceiling (protects against micro-wick noise / spread stopouts)
         max_sl_dist_ceiling = entry * (1.0 + min_sl_pct)
         sl = max(candidate_sl, max_sl_dist_ceiling)
+
+        sym_u = str(symbol or "").upper()
+        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
+            sl = max(sl, entry + atr_val)
 
         if sl <= entry: sl = np.max(highs[-5:]) * 1.002
 
@@ -341,7 +350,7 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         if ema_26_val:
             ema_sl_bound = ema_26_val + (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
             sl = max(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.2% max)
+        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
         sl = min(sl, entry * (1 + sl_cap_pct))
         if sl <= entry:
             sl = entry * 1.010
@@ -359,13 +368,13 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         # USER DIRECTIVE: Exact target_r Take Profit as per SL (1.5R for EMA Retest/Crossover, 2.2R for Breakout/Breakdown)
         from executor import round_price
         clean_tp1 = round_price(symbol, entry - (target_r * risk))
-        clean_tp2 = round_price(symbol, entry - (3.2 * risk))
+        clean_tp2 = clean_tp1
         
         lbl1 = f"{target_r} R:R Target (100% Book)"
-        lbl2 = "3.2 R:R Extended Target"
+        lbl2 = lbl1
 
         rr1 = round(abs(entry - clean_tp1) / risk, 2)
-        rr2 = round(abs(entry - clean_tp2) / risk, 2)
+        rr2 = rr1
 
         return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
 
@@ -398,10 +407,10 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         if sell_sl <= row['close']:
             sell_sl = row['close'] * 1.04
     
-    # 0. Core Strategy Filters (Volume + Trend Strength - Dynamically tuned)
+    # 0. Core Strategy Filters (Volume + Trend Strength - Universal ADX >= 20 floor)
     cfg = get_dyn_config()
     vol_thresh = cfg.get('VOLUME_MULTIPLIER', 1.2)
-    adx_thresh = cfg.get('ADX_THRESHOLD', 15.0)
+    adx_thresh = max(float(cfg.get('ADX_THRESHOLD', 20.0) or 20.0), 20.0)
 
     vol_sma = row.get('vol_sma_20', 0) if not pd.isna(row.get('vol_sma_20')) else 0
     prev_vol_sma = prev.get('vol_sma_20', 0) if not pd.isna(prev.get('vol_sma_20')) else 0
@@ -411,7 +420,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         vol_valid = (row['volume'] > vol_sma * vol_thresh) or (prev_vol_sma > 0 and prev['volume'] > prev_vol_sma * vol_thresh)
 
     adx_val = row.get('adx', 25.0)
-    adx_valid = True if pd.isna(adx_val) else (adx_val > adx_thresh)
+    adx_valid = True if pd.isna(adx_val) else (adx_val >= adx_thresh)
 
     # Candle Expansion Check (Reject Dojis/High Wicks - Body must be >= X% of total candle range)
     candle_range = max(row['high'] - row['low'], 1e-9)
@@ -453,10 +462,9 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             min_spread = 0.00080  # 0.080% for 1H, 4H, 1D (strictly blocks flat horizontal chop like LINK)
         anti_chop_valid = (abs(ema_9 - ema_26) / row['close']) >= min_spread
 
-    # Strategy Setup Validation:
-    # All coins (Majors & Altcoins) require clear EMA separation (anti-chop) and proximity to prevent vertical chase.
-    # Confluence filtering (3★ and 4★ HTF alignment) serves as the primary master filter in queue_alert/flush_alerts.
-    valid_setup = anti_chop_valid and proximity_valid
+    # Enforce ADX > 15 and candle body >= 25% alongside anti-chop & proximity to reject flat-chop/doji signals.
+    # Volume & 200 SMA remain weighted downstream by signal_analyser so early crosses & CFD commodities aren't starved.
+    valid_setup = anti_chop_valid and proximity_valid and adx_valid and expansion_valid
 
     # Helper function to append signal with dynamic Liquidity TPs and EMA 9 Pullback Limit Entry
     def add_signal(cross_name, sig_type):
@@ -472,6 +480,12 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         c_low = float(row.get('low', 0))
         c_range = max(c_high - c_low, 1e-8)
         body_ratio = abs(c_close - c_open) / c_range
+        prev_vol_sma_val = prev.get('vol_sma_20')
+        vol_sma_out = (
+            float(prev_vol_sma_val)
+            if (prev_vol_sma_val is not None and not pd.isna(prev_vol_sma_val))
+            else (float(row.get('vol_sma_20', 0)) if not pd.isna(row.get('vol_sma_20', 0)) else 0.0)
+        )
 
         signals.append({
             "type": cross_name,
@@ -487,7 +501,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             "rsi": float(rsi_val) if not pd.isna(rsi_val) else None,
             "adx": float(adx_val) if not pd.isna(adx_val) else 25.0,
             "volume": float(row.get('volume', 0)),
-            "volume_sma": float(row.get('vol_sma_20', 0)),
+            "volume_sma": vol_sma_out,
             "macd_line": float(row.get('macd_line', 0)),
             "macd_signal": float(row.get('macd_signal', 0)),
             "body_ratio": body_ratio,
@@ -497,18 +511,14 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             "tp_label": lbl1
         })
 
-    # 1. Base Strategy: 9/26 EMA Cross (Enforcing Volume, ADX, Expansion, Proximity, Anti-Chop, and Strict RSI Filters)
+    # 1. Base Strategy: 9/26 EMA Cross
+    # Emit whenever structural quality holds; RSI [42..62] / [38..58] & AI Score > 77 bypass
+    # are enforced downstream in telegram_bot.queue_alert and main._check_auto_trade_eligibility.
     if valid_setup:
         if prev['ema_9'] <= prev['ema_26'] and row['ema_9'] > row['ema_26']:
-            if rsi_bullish:
-                add_signal("9/26 EMA Cross", "BUY")
-            else:
-                logger.debug(f"BUY 9/26 cross for {symbol} skipped: RSI {rsi_val:.1f} outside [42.0, 62.0]")
+            add_signal("9/26 EMA Cross", "BUY")
         elif prev['ema_9'] >= prev['ema_26'] and row['ema_9'] < row['ema_26']:
-            if rsi_bearish:
-                add_signal("9/26 EMA Cross", "SELL")
-            else:
-                logger.debug(f"SELL 9/26 cross for {symbol} skipped: RSI {rsi_val:.1f} outside [38.0, 58.0]")
+            add_signal("9/26 EMA Cross", "SELL")
         
     return signals
 
@@ -672,45 +682,110 @@ def build_consensus_timeline(tf_data: dict, signal: str = "BUY") -> str:
     return "\n".join(lines)
 
 _btc_shock_until = None
+_btc_shock_state = {
+    "until": None,
+    "direction": None,
+    "is_clean_cascade": False,
+    "body_ratio": 0.0,
+    "range_pct": 0.0,
+    "body_pct": 0.0,
+}
+
+
+def get_btc_shock_context() -> dict:
+    """Return active BTC 15M Volatility Shock metadata (direction & cascade quality)."""
+    global _btc_shock_until
+    now_utc = datetime.now(timezone.utc)
+    until = _btc_shock_state.get("until") or _btc_shock_until
+    if until is not None and now_utc < until:
+        rem = (until - now_utc).total_seconds() / 60.0
+        return {
+            "active": True,
+            "remaining_min": rem,
+            "direction": _btc_shock_state.get("direction"),
+            "is_clean_cascade": bool(_btc_shock_state.get("is_clean_cascade", False)),
+            "body_ratio": float(_btc_shock_state.get("body_ratio", 0.0)),
+            "range_pct": float(_btc_shock_state.get("range_pct", 0.0)),
+            "body_pct": float(_btc_shock_state.get("body_pct", 0.0)),
+        }
+    _btc_shock_until = None
+    _btc_shock_state["until"] = None
+    _btc_shock_state["direction"] = None
+    _btc_shock_state["is_clean_cascade"] = False
+    return {
+        "active": False,
+        "remaining_min": 0.0,
+        "direction": None,
+        "is_clean_cascade": False,
+        "body_ratio": 0.0,
+        "range_pct": 0.0,
+        "body_pct": 0.0,
+    }
+
 
 async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore) -> tuple[bool, float]:
     """
     Checks BTC/USDT 15M candles for sharp upside/downside price moves (whipsaws/liquidation wicks).
     If candle range % >= 1.5% or abs(open - close) % >= 1.2%:
-        Activates 30-minute auto-trading pause lock for new candidate signals.
+        Activates 30-minute Volatility Shock mode:
+        - Clean Cascade (body_ratio >= 0.45): pauses standard altcoin trades; allows shock-aligned 15M Runaway Chaser only.
+        - Two-Sided Whipsaw (body_ratio < 0.45): pauses all crypto entries completely.
     Returns (is_shock_active, remaining_minutes)
     """
     global _btc_shock_until
     now_utc = datetime.now(timezone.utc)
-    
-    if _btc_shock_until is not None:
-        if now_utc < _btc_shock_until:
-            rem = (_btc_shock_until - now_utc).total_seconds() / 60.0
-            return True, rem
-        else:
-            _btc_shock_until = None
-            
+
+    ctx = get_btc_shock_context()
+    if ctx["active"]:
+        return True, ctx["remaining_min"]
+
     try:
         from fetcher import fetch_ohlcv_async
         df_btc = await fetch_ohlcv_async(session, "BTC/USDT", "15m", 10, semaphore)
         if df_btc is None or len(df_btc) < 2:
             return False, 0.0
-            
+
         row = df_btc.iloc[-2]  # Check ONLY the latest completed 15M candle to prevent continuous pause loops
         o = float(row['open'])
         h = float(row['high'])
         l = float(row['low'])
         c = float(row['close'])
-        
+
         if o > 0 and l > 0:
             candle_range_pct = ((h - l) / o) * 100.0
             body_move_pct = (abs(c - o) / o) * 100.0
-            
-            if body_move_pct >= 1.2 or candle_range_pct >= 1.5:
+            body_ratio = abs(c - o) / max(h - l, 1e-8)
+
+            # Rolling 1H (4x15m) & 2H (8x15m) directional velocity catches steady squeezes without a single giant 15m bar
+            ret_1h = ((c - float(df_btc.iloc[-6]['open'])) / float(df_btc.iloc[-6]['open'])) * 100.0 if len(df_btc) >= 6 and float(df_btc.iloc[-6]['open']) > 0 else 0.0
+            ret_2h = ((c - float(df_btc.iloc[-10]['open'])) / float(df_btc.iloc[-10]['open'])) * 100.0 if len(df_btc) >= 10 and float(df_btc.iloc[-10]['open']) > 0 else 0.0
+
+            single_bar_shock = (body_move_pct >= 1.2 or candle_range_pct >= 1.5)
+            rolling_shock = (abs(ret_1h) >= 1.2 or abs(ret_2h) >= 1.5)
+
+            if single_bar_shock or rolling_shock:
                 new_until = now_utc + timedelta(minutes=30)
+                if single_bar_shock:
+                    shock_dir = "BUY" if c > o else "SELL"
+                    is_clean_cascade = bool(body_ratio >= 0.45)
+                else:
+                    dom_ret = ret_1h if abs(ret_1h) >= 1.2 else ret_2h
+                    shock_dir = "BUY" if dom_ret > 0 else "SELL"
+                    is_clean_cascade = True
+                    body_move_pct = max(body_move_pct, abs(dom_ret))
+                    candle_range_pct = max(candle_range_pct, abs(dom_ret))
+
                 if _btc_shock_until is None or new_until > _btc_shock_until:
                     _btc_shock_until = new_until
-                    
+                    _btc_shock_state.update({
+                        "until": new_until,
+                        "direction": shock_dir,
+                        "is_clean_cascade": is_clean_cascade,
+                        "body_ratio": body_ratio,
+                        "range_pct": candle_range_pct,
+                        "body_pct": body_move_pct,
+                    })
+
                     try:
                         from telegram_bot import send_text_to_chat
                         from config import TELEGRAM_CHAT_ID
@@ -721,47 +796,51 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
                             import dateutil.tz
                             ist_tz = dateutil.tz.gettz("Asia/Kolkata")
                         until_ist = new_until.astimezone(ist_tz).strftime("%H:%M:%S IST")
-                        
+
+                        if is_clean_cascade:
+                            action_txt = (
+                                f"Standard Altcoins PAUSED 30m; Clean {shock_dir} Cascade ({body_ratio:.0%} body) — "
+                                f"aligned 15M Runaway Chaser ONLY (max 1/cycle, max 2 risk)."
+                            )
+                        else:
+                            action_txt = (
+                                f"Two-sided Liquidation Whipsaw ({body_ratio:.0%} body) — "
+                                f"ALL new crypto entries PAUSED for 30 minutes."
+                            )
+
                         alert_msg = (
                             f"⚡ <b>BTC VOLATILITY SHOCK SHIELD ACTIVATED</b> 🛡️\n\n"
-                            f"• <b>BTC 15M Move:</b> {candle_range_pct:.2f}% Range (Body: {body_move_pct:.2f}%)\n"
-                            f"• <b>Reason:</b> Extreme market volatility detected. Pausing new entries to prevent buying spike peaks/falling knives.\n"
-                            f"• <b>Action:</b> New signal scanning PAUSED for 30 minutes.\n"
+                            f"• <b>BTC 15M Move:</b> {candle_range_pct:.2f}% Range (Body: {body_move_pct:.2f}% | {shock_dir})\n"
+                            f"• <b>Reason:</b> Extreme volatility detected. Protecting altcoins from simultaneous SLs.\n"
+                            f"• <b>Action:</b> {action_txt}\n"
                             f"• <b>Resumes:</b> {until_ist}\n\n"
-                            f"<i>ℹ️ Active position TP/SL guards, step-trailing SL, and auto-healing remain 100% FULLY ARMED.</i>"
+                            f"<i>ℹ️ Active position TP/SL guards & Anti-Shock BE Shield remain FULLY ARMED.</i>"
                         )
                         if TELEGRAM_CHAT_ID:
                             asyncio.create_task(send_text_to_chat(str(TELEGRAM_CHAT_ID), alert_msg))
                     except Exception as tel_err:
                         logger.error(f"Failed to send BTC shock Telegram alert: {tel_err}")
-                        
-                    logger.warning(f"⚡ BTC Volatility Shock Shield triggered! Range: {candle_range_pct:.2f}%, Move: {body_move_pct:.2f}%. Scanner paused for 30m until {new_until.isoformat()}")
-                
+
+                    logger.warning(
+                        f"⚡ BTC Volatility Shock triggered! Range={candle_range_pct:.2f}%, Move={body_move_pct:.2f}%, "
+                        f"Dir={shock_dir}, Cascade={is_clean_cascade} ({body_ratio:.0%}). Until {new_until.isoformat()}"
+                    )
+
                 rem = (_btc_shock_until - now_utc).total_seconds() / 60.0
                 return True, rem
     except Exception as e:
         logger.error(f"Error in check_btc_volatility_shock: {e}")
-        
-    if _btc_shock_until is not None and now_utc < _btc_shock_until:
-        rem = (_btc_shock_until - now_utc).total_seconds() / 60.0
-        return True, rem
-        
+
+    ctx_after = get_btc_shock_context()
+    if ctx_after["active"]:
+        return True, ctx_after["remaining_min"]
+
     return False, 0.0
 
 def is_btc_shock_paused() -> tuple[bool, float]:
-    """
-    Synchronous helper to check if BTC shock pause is currently active.
-    """
-    global _btc_shock_until
-    if _btc_shock_until is None:
-        return False, 0.0
-    now_utc = datetime.now(timezone.utc)
-    if now_utc < _btc_shock_until:
-        rem = (_btc_shock_until - now_utc).total_seconds() / 60.0
-        return True, rem
-    else:
-        _btc_shock_until = None
-        return False, 0.0
+    """Synchronous helper to check if BTC shock pause is currently active."""
+    ctx = get_btc_shock_context()
+    return ctx["active"], ctx["remaining_min"]
 
 
 
@@ -836,11 +915,15 @@ def evaluate_watchlist_coiling_candidate(symbol: str, df_tf, micro: dict = None,
     try:
         import zoneinfo
         from datetime import datetime, timezone
-        from config import US_STOCK_TOKENS
+        from config import US_STOCK_TOKENS, is_btc_or_eth_symbol, is_weekend_analysis_blocked
         import pandas as pd
+
+        if is_weekend_analysis_blocked(symbol):
+            return {"eligible": False, "reason": "Commodity/US equity market closed on weekend"}
 
         # Always evaluate on COMPLETED closed candles (exclude live forming bar iloc[-1])
         df_eval = df_tf.iloc[:-1] if len(df_tf) >= 26 else df_tf
+        is_btc_eth = is_btc_or_eth_symbol(symbol)
 
         # ── TICK 1: ACTIVE MARKET & LIQUIDITY CHECK ──
         sym_clean = symbol.upper().strip()
@@ -898,8 +981,13 @@ def evaluate_watchlist_coiling_candidate(symbol: str, df_tf, micro: dict = None,
             return {"eligible": False, "reason": "Invalid price"}
 
         compression_pct = ((range_high - range_low) / curr_price) * 100.0
-        min_comp = 0.40 if tf_label.upper() == "1H" else 0.30
-        max_comp = (6.00 if ttm_squeeze else 5.00) if tf_label.upper() == "1H" else 2.50
+        if is_btc_eth and tf_label.upper() == "1H":
+            # Backtest-verified tight compression band for BTC/ETH 1H squeezes (0.60% - 4.50%)
+            min_comp = 0.60
+            max_comp = 4.50
+        else:
+            min_comp = 0.40 if tf_label.upper() == "1H" else 0.30
+            max_comp = (6.00 if ttm_squeeze else 5.00) if tf_label.upper() == "1H" else 2.50
 
         if compression_pct < min_comp:
             return {"eligible": False, "reason": f"Dead flatline (compression {compression_pct:.2f}% < {min_comp}%)"}
@@ -912,13 +1000,24 @@ def evaluate_watchlist_coiling_candidate(symbol: str, df_tf, micro: dict = None,
         if not is_gold_or_stock and oi_change_1h < -1.50:
             return {"eligible": False, "reason": f"Heavy OI outflow {oi_change_1h:+.2f}% < -1.50%"}
 
-        # ── TICK 5: TREND & LEVERAGE ALIGNMENT (1H+4H aligned, or extreme >= 0.025% funding dislocation) ──
+        # ── TICK 5: TREND & LEVERAGE ALIGNMENT ──
+        # BTC & ETH require strict 1H+4H+1D triple HTF alignment; Altcoins/Commodities keep 1H+4H or funding dislocation.
         funding_pct = float(micro.get("funding_pct", 0.0))
         tf_states = tf_states or {}
         h1_trend = str(tf_states.get("1H", "neutral")).lower()
         h4_trend = str(tf_states.get("4H", "neutral")).lower()
+        d1_trend = str(tf_states.get("1D", "neutral")).lower()
 
-        if h1_trend == "bullish" and h4_trend == "bullish":
+        if is_btc_eth:
+            if h1_trend == "bullish" and h4_trend == "bullish" and d1_trend == "bullish":
+                direction = "BUY"
+                squeeze_type = "🚀 SHORT SQUEEZE (1H+4H+1D Bullish Base)"
+            elif h1_trend == "bearish" and h4_trend == "bearish" and d1_trend == "bearish":
+                direction = "SELL"
+                squeeze_type = "🩸 LONG SQUEEZE (1H+4H+1D Bearish Breakdown)"
+            else:
+                return {"eligible": False, "reason": f"BTC/ETH require 1H+4H+1D alignment (1H={h1_trend}, 4H={h4_trend}, 1D={d1_trend})"}
+        elif h1_trend == "bullish" and h4_trend == "bullish":
             direction = "BUY"
             squeeze_type = "🚀 SHORT SQUEEZE (Bullish Trend Base)"
         elif h1_trend == "bearish" and h4_trend == "bearish":

@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 
 STOCK_ALIAS_MAP = {
     "NVDAUSDT": "NVDABUSDT", "TSLAUSDT": "TSLABUSDT", "AAPLUSDT": "AAPLBUSDT",

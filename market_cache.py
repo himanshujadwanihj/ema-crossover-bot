@@ -83,10 +83,14 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
             else:
                 detail_str = f"{trend} Structure"
                 
+            raw_rsi = float(row.get('rsi', 0.0) or 0.0)
+            raw_adx = float(row.get('adx', 0.0) or 0.0)
             tf_summary[tf] = {
                 "trend": trend,
                 "ema9": ema9,
                 "ema26": ema26,
+                "rsi": raw_rsi if raw_rsi == raw_rsi else 0.0,
+                "adx": raw_adx if raw_adx == raw_adx else 0.0,
                 "bars_ago": bars_ago,
                 "cross_price": cross_price,
                 "detail": detail_str,
@@ -135,6 +139,10 @@ def update_btc_pulse(tf_data: dict) -> None:
 
         btc_1h_bullish = False
         btc_1h_bearish = False
+        btc_1h_reclaimed_bull = False
+        btc_1h_reclaimed_bear = False
+        btc_1h_rsi = None
+        btc_1h_live_rsi = None
         if df_1h is not None and len(df_1h) >= 26:
             df_1h_ind = _compute_indicators(df_1h)
             c1 = df_1h_ind.iloc[-1]
@@ -146,6 +154,36 @@ def update_btc_pulse(tf_data: dict) -> None:
             elif c1_close < c1_ema26 and c1_ema9 <= c1_ema26:
                 btc_1h_bearish = True
 
+            raw_live_rsi = c1.get('rsi')
+            if raw_live_rsi is not None and raw_live_rsi == raw_live_rsi:
+                btc_1h_live_rsi = float(raw_live_rsi)
+
+            c1_closed = df_1h_ind.iloc[-2] if len(df_1h_ind) >= 2 else c1
+            raw_closed_rsi = c1_closed.get('rsi')
+            if raw_closed_rsi is not None and raw_closed_rsi == raw_closed_rsi:
+                btc_1h_rsi = float(raw_closed_rsi)
+            elif btc_1h_live_rsi is not None:
+                btc_1h_rsi = btc_1h_live_rsi
+
+            # 2-bar confirmed 1H EMA26 reclaim detects V-reversals / top breakdowns before lagging EMA9/26 cross
+            if len(df_1h_ind) >= 3:
+                c1_prev = df_1h_ind.iloc[-3]
+                cc_cl = float(c1_closed['close'])
+                cc_e26 = float(c1_closed.get('ema_26', cc_cl))
+                pc_cl = float(c1_prev['close'])
+                pc_e26 = float(c1_prev.get('ema_26', pc_cl))
+                if cc_cl > cc_e26 and pc_cl > pc_e26:
+                    btc_1h_reclaimed_bull = True
+                elif cc_cl < cc_e26 and pc_cl < pc_e26:
+                    btc_1h_reclaimed_bear = True
+
+        btc_2h_ret = 0.0
+        if df_1h is not None and len(df_1h) >= 3:
+            c1_prev2 = float(df_1h['close'].iloc[-3])
+            c1_now = float(df_1h['close'].iloc[-1])
+            if c1_prev2 > 0:
+                btc_2h_ret = ((c1_now - c1_prev2) / c1_prev2) * 100.0
+
         btc_4h_ret = 0.0
         if df_4h is not None and len(df_4h) >= 2:
             btc_4h_ret = float(((df_4h['close'].iloc[-1] - df_4h['close'].iloc[-2]) / df_4h['close'].iloc[-2]) * 100.0)
@@ -155,9 +193,31 @@ def update_btc_pulse(tf_data: dict) -> None:
             "btc_15m_pumping": pumping_15m,
             "btc_1h_bullish": btc_1h_bullish,
             "btc_1h_bearish": btc_1h_bearish,
+            "btc_1h_reclaimed_bull": btc_1h_reclaimed_bull,
+            "btc_1h_reclaimed_bear": btc_1h_reclaimed_bear,
+            "btc_1h_rsi": btc_1h_rsi,
+            "btc_1h_live_rsi": btc_1h_live_rsi,
+            "btc_2h_ret": btc_2h_ret,
             "btc_4h_ret": btc_4h_ret,
             "updated_at": datetime.now(timezone.utc)
         }
+    except Exception:
+        pass
+
+
+async def refresh_btc_pulse_async(session, semaphore) -> None:
+    """Refreshes _BTC_PULSE sequentially before parallel altcoin scans so no symbol reads stale BTC state."""
+    try:
+        import asyncio
+        from config import OHLCV_LIMIT
+        from fetcher import fetch_ohlcv_async
+
+        df_15m, df_1h, df_4h = await asyncio.gather(
+            fetch_ohlcv_async(session, "BTC/USDT", "15m", OHLCV_LIMIT, semaphore),
+            fetch_ohlcv_async(session, "BTC/USDT", "1h", OHLCV_LIMIT, semaphore),
+            fetch_ohlcv_async(session, "BTC/USDT", "4h", OHLCV_LIMIT, semaphore),
+        )
+        update_btc_pulse({"15M": df_15m, "1H": df_1h, "4H": df_4h})
     except Exception:
         pass
 
@@ -229,17 +289,34 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
 
     sig_clean = str(signal).upper()
 
-    # Rule 1: BTC Micro-Gate (15M Correlation)
+    # Rule 1: BTC Micro-Gate (15M Correlation), 2H Velocity, 2-Bar Reclaim & 1H RSI Exhaustion Shield
+    btc_2h_ret = float(pulse.get("btc_2h_ret", 0.0))
+    btc_1h_rsi = pulse.get("btc_1h_rsi")
+    btc_live_rsi = pulse.get("btc_1h_live_rsi")
     if sig_clean in ["BUY", "LONG"]:
         if pulse.get("btc_15m_dumping", False):
             return False, "BTC currently dumping below 15M 9 EMA"
         if pulse.get("btc_1h_bearish", False):
             return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
+        if pulse.get("btc_1h_reclaimed_bear", False):
+            return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
+        if btc_2h_ret <= -1.8:
+            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -1.8% — Altcoin Longs blocked"
+        if (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0):
+            disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
+            return False, f"BTC 1H RSI exhausted overbought ({disp_rsi:.1f}) — Altcoin Longs blocked"
     elif sig_clean in ["SELL", "SHORT"]:
         if pulse.get("btc_15m_pumping", False):
             return False, "BTC currently pumping above 15M 9 EMA"
         if pulse.get("btc_1h_bullish", False):
             return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
+        if pulse.get("btc_1h_reclaimed_bull", False):
+            return False, "BTC closed 2 consecutive 1H bars above 26 EMA — Altcoin Shorts blocked"
+        if btc_2h_ret >= 1.8:
+            return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +1.8% — Altcoin Shorts blocked"
+        if (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0):
+            disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
+            return False, f"BTC 1H RSI extreme oversold ({disp_rsi:.1f}) — Altcoin Shorts blocked (Short Squeeze risk)"
 
     # Rule 2: Altcoin Relative Strength (vs BTC 4H)
     if sig_clean in ["BUY", "LONG"] and alt_tf_data:
@@ -251,6 +328,34 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
                 return False, f"Altcoin severely underperforming BTC ({alt_4h_ret:+.1f}% vs BTC {btc_4h_ret:+.1f}%)"
 
     return True, "Safe"
+
+
+def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str = "1H", cand: dict = None) -> bool:
+    """Option B: Allow 2-Star BUY setups on 1H strictly when BOTH 1H and 4H are Bullish."""
+    if str(signal or "").upper() not in ("BUY", "LONG"):
+        return False
+    tf_u = str(tf_label or (cand or {}).get("tf_label", "")).upper().replace("MIN", "M")
+    if tf_u != "1H":
+        return False
+    states = tf_states or ((cand or {}).get("tf_states") if cand else None) or {}
+    if states:
+        return (
+            str(states.get("1H", "")).lower() == "bullish"
+            and str(states.get("4H", "")).lower() == "bullish"
+        )
+    return bool(cand and cand.get("is_1h_4h_bull_long"))
+
+
+def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = "standard") -> tuple[float, float]:
+    """Returns canonical (min_rsi, max_rsi) bounds shared across detector, queue, and auto-trade gates."""
+    is_buy = str(signal or "").upper() in ("BUY", "LONG")
+    if str(setup_kind or "standard").lower() == "squeeze":
+        return (38.0, 80.0) if is_buy else (20.0, 62.0)
+    tf_u = str(tf_label or "1H").upper().replace("MIN", "M")
+    is_scalp_tf = tf_u in ("5M", "15M")
+    if is_buy:
+        return (40.0, 65.0) if is_scalp_tf else (42.0, 62.0)
+    return (35.0, 60.0) if is_scalp_tf else (38.0, 58.0)
 
 
 def normalize_timeframe_tokens(tokens: list) -> list:
@@ -349,3 +454,54 @@ def format_filter_result_card(norm_tfs: list, matches: list, target_trend: str =
         msg_lines.append(f"\n<i>...and {total_matched - display_limit} more coins matched.</i>")
         
     return "\n".join(msg_lines)
+
+
+def summarize_market_regime_snapshot() -> dict:
+    """
+    Aggregates the current in-memory MARKET_CACHE across all scanned pairs to explain
+    market-wide conditions (HTF conflicts, extended RSI extremes, choppy ADX, BTC structure).
+    """
+    btc_trends = {"1H": "?", "4H": "?", "1D": "?"}
+    total_coins = 0
+    htf_split_count = 0
+    aligned_3star_count = 0
+    overbought_count = 0
+    oversold_count = 0
+    choppy_adx_count = 0
+
+    for sym, data in list(MARKET_CACHE.items()):
+        tfs = data.get("timeframes") or {}
+        if not tfs:
+            continue
+        total_coins += 1
+        t1h = str((tfs.get("1H") or {}).get("trend") or "Neutral")
+        t4h = str((tfs.get("4H") or {}).get("trend") or "Neutral")
+        t1d = str((tfs.get("1D") or {}).get("trend") or "Neutral")
+
+        if "BTC" in sym.upper() and "USDT" in sym.upper():
+            btc_trends = {"1H": t1h, "4H": t4h, "1D": t1d}
+
+        htf_vals = [t for t in (t1h, t4h, t1d) if t in ("Bullish", "Bearish")]
+        if t1h in ("Bullish", "Bearish") and t1h == t4h == t1d:
+            aligned_3star_count += 1
+        elif len(set(htf_vals)) > 1:
+            htf_split_count += 1
+
+        rsi_1h = float((tfs.get("1H") or {}).get("rsi") or 0.0)
+        adx_1h = float((tfs.get("1H") or {}).get("adx") or 0.0)
+        if rsi_1h > 62.0:
+            overbought_count += 1
+        elif 0.0 < rsi_1h < 38.0:
+            oversold_count += 1
+        if 0.0 < adx_1h < 20.0:
+            choppy_adx_count += 1
+
+    return {
+        "btc_trends": btc_trends,
+        "total_coins": total_coins,
+        "htf_split_count": htf_split_count,
+        "aligned_3star_count": aligned_3star_count,
+        "overbought_count": overbought_count,
+        "oversold_count": oversold_count,
+        "choppy_adx_count": choppy_adx_count,
+    }

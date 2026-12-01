@@ -151,8 +151,8 @@ def _macd_score(macd_line: float, macd_signal: float, signal: str) -> tuple[int,
 
 
 def _session_score(is_good: bool) -> tuple[int, str]:
-    """Score market session timing (0-10)."""
-    return (10, "Session: Active ✅") if is_good else (3, "Session: Low Liq ⚠️")
+    """Score market session timing (0-10); keeps 24/7 off-hours neutral instead of penalizing."""
+    return (10, "Session: Active ✅") if is_good else (7, "Session: 24/7 Neutral ✅")
 
 
 def _candle_body_score(body_ratio: float | None) -> tuple[int, str]:

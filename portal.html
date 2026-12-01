@@ -49,7 +49,7 @@
             Live Multi-Tenant Copy-Trading for Shark Exchange (India)
           </div>
           <h2 class="text-3xl sm:text-4xl lg:text-5xl font-black text-white tracking-tight leading-tight">
-            Automate <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-emerald-400">10x / 2%</span> Algorithmic Trades Inside Your Own Account
+            Automate <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-emerald-400">10x / 4%</span> Algorithmic Trades Inside Your Own Account
           </h2>
           <p class="text-sm sm:text-base text-slate-300 max-w-2xl leading-relaxed">
             Keep 100% of your capital inside your own Shark Exchange wallet. Subscribe in seconds, connect 1 Read+Trade API key (with Withdrawals OFF), and let AlphaSniper execute 3★–4★ setups, trailing stops, and filtered Telegram alerts automatically.
@@ -61,7 +61,7 @@
               <p class="text-slate-400">Your money never leaves Shark Exchange. Keys are AES-encrypted with Withdrawals disabled.</p>
             </div>
             <div class="glass rounded-xl p-3.5 space-y-1">
-              <div class="font-bold text-white">⚡ Fixed 10x Leverage • 2% Margin</div>
+              <div class="font-bold text-white">⚡ Fixed 10x Leverage • 4% Margin</div>
               <p class="text-slate-400">System-enforced sizing, mandatory SL/TP protection, and max 5 concurrent trades per side.</p>
             </div>
             <div class="glass rounded-xl p-3.5 space-y-1">
@@ -135,7 +135,7 @@
             <span class="text-xs font-bold uppercase tracking-wider text-sky-400">Simple Transparent Pricing</span>
             <h3 class="text-2xl font-black text-white mt-1">Choose Signals or 1-Account Shark Auto-Trading</h3>
           </div>
-          <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 2% wallet margin &amp; 1 Shark account • Paid in INR via Razorpay India (UPI / Cards / NetBanking).</p>
+          <p class="text-xs text-slate-400">All auto-trade plans run 10x fixed leverage, 4% wallet margin &amp; 1 Shark account • Paid in INR via Razorpay India (UPI / Cards / NetBanking).</p>
         </div>
         <div id="public-plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
       </div>
@@ -172,7 +172,7 @@
           </div>
           <div class="glass rounded-2xl p-4 space-y-1">
             <div class="font-bold text-white">Can I change leverage or add multiple accounts?</div>
-            <p class="text-slate-400">Risk parameters are hardcoded globally (<b>10x fixed</b>, <b>2.0% free wallet margin</b>) and each subscription strictly supports <b>1 Shark Exchange account</b>.</p>
+            <p class="text-slate-400">Risk parameters are hardcoded globally (<b>10x fixed</b>, <b>4.0% free wallet margin</b>) and each subscription strictly supports <b>1 Shark Exchange account</b>.</p>
           </div>
           <div class="glass rounded-2xl p-4 space-y-1">
             <div class="font-bold text-white">What happens if my subscription expires?</div>
@@ -338,14 +338,14 @@
               <div class="text-[11px] font-bold text-slate-300 uppercase tracking-wide">🔒 System-Defined Strategy Risk Rules (Fixed for All Users)</div>
               <div class="grid grid-cols-2 gap-2 text-[11px] text-slate-300 pt-1">
                 <div>⚡ <b>Leverage:</b> <span class="text-sky-300 font-bold">10x Fixed</span></div>
-                <div>💰 <b>Margin / Trade:</b> <span class="text-emerald-300 font-bold">2.0% Free Wallet</span></div>
+                <div>💰 <b>Margin / Trade:</b> <span class="text-emerald-300 font-bold">4.0% Free Wallet</span></div>
                 <div>🛡️ <b>SL / TP Protection:</b> <span class="text-slate-200 font-semibold">Auto Liquidation Shield</span></div>
                 <div>📊 <b>Risk Cap:</b> <span class="text-slate-200 font-semibold">Max 5 / Side + Breaker</span></div>
               </div>
             </div>
             <label class="flex items-start gap-2 text-[11px] text-slate-300 cursor-pointer">
               <input id="ex-risk-consent" type="checkbox" required class="mt-0.5 rounded bg-slate-900 border-slate-700" />
-              <span>I understand crypto futures trading involves market risk, my funds stay non-custodially inside my Shark Exchange account, and I authorize automated 10x / 2% execution on active subscription.</span>
+              <span>I understand crypto futures trading involves market risk, my funds stay non-custodially inside my Shark Exchange account, and I authorize automated 10x / 4% execution on active subscription.</span>
             </label>
             <div id="ex-feedback" class="hidden p-2.5 rounded-lg text-xs"></div>
             <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">Save Encrypted API Keys</button>
@@ -751,7 +751,7 @@
         s2.className = activeCls;
         s2.textContent = step === 'test_connection' ? '⏳ 2. Click Test Connection on Shark Key' : '👉 2. Paste 1 Shark API Key Below';
         s3.className = todoCls;
-        s3.textContent = '3. Auto-Trading 10x / 2% Live';
+        s3.textContent = '3. Auto-Trading 10x / 4% Live';
         headline.textContent = '✅ Payment Active! Complete Step 2 below to start Automated Trading immediately';
         badge.textContent = 'STEP 2 OF 3';
       } else if (ent.has_signals && ent.status === 'active') {
@@ -782,7 +782,7 @@
           <div class="flex items-center justify-between">
             <div>
               <div class="font-bold text-white">${a.label} <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 uppercase">${a.exchange}</span></div>
-              <div class="text-[11px] text-slate-400 font-mono">Key: ${a.api_key_masked} | Fixed Policy: 2.0% Wallet Margin • 10x Leverage</div>
+              <div class="text-[11px] text-slate-400 font-mono">Key: ${a.api_key_masked} | Fixed Policy: 4.0% Wallet Margin • 10x Leverage</div>
             </div>
             <span class="px-2 py-0.5 rounded text-[10px] font-bold ${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'bg-rose-500/20 text-rose-300' : (a.bot_enabled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-700 text-slate-300')}">${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'STOPPED (PLAN INACTIVE)' : (a.bot_enabled ? 'ACTIVE' : 'PAUSED')}</span>
           </div>
@@ -937,7 +937,7 @@
             <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
               <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
               <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>
-              <li>${p.autotrade ? '✅ 10x Fixed Leverage • 2% Margin • 1 Shark Account' : '❌ Personal Execution Dashboard'}</li>
+              <li>${p.autotrade ? '✅ 10x Fixed Leverage • 4% Margin • 1 Shark Account' : '❌ Personal Execution Dashboard'}</li>
             </ul>
           </div>
           <div class="space-y-2">${actionHtml}</div>
