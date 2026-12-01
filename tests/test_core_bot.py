@@ -690,6 +690,86 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         ex1.modify_stop_loss.assert_not_awaited()
 
+    async def test_option_b_2star_1h_4h_bull_long_pipeline(self):
+        import market_cache as mc
+        import telegram_bot as tb
+        import user_prefs as up
+
+        states_1h_4h_bull = {"1H": "bullish", "4H": "bullish", "1D": "bearish", "1W": "bearish"}
+        states_1h_1d_bull = {"1H": "bullish", "4H": "bearish", "1D": "bullish", "1W": "bearish"}
+        states_1h_4h_bear = {"1H": "bearish", "4H": "bearish", "1D": "bullish", "1W": "bullish"}
+
+        # 1. Helper strict boundaries
+        self.assertTrue(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_1d_bull, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("SELL", states_1h_4h_bear, "1H"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "30M"))
+        self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "4H"))
+
+        # 2. _check_auto_trade_eligibility accepts 2-star 1H+4H Bull Long (score >= 60), rejects 2-star SELL & non-4H BUY
+        check_elig = _extract_eligibility_fn()
+        cand_2s_ok = {
+            "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 2, "rsi": 53.0,
+            "adx": 24.0, "volume": 1300.0, "volume_sma": 1000.0, "macd_line": 0.5,
+            "macd_signal_val": 0.2, "body_ratio": 0.5, "tf_label": "1H",
+            "cross_type": "9/26 EMA Cross", "is_retest": False, "tf_states": states_1h_4h_bull,
+            "is_1h_4h_bull_long": True,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}), \
+             patch("signal_analyser.analyse_signal", return_value={"score": 63, "verdict": "MODERATE", "components": {}}):
+            ok_bull, _ = await check_elig(dict(cand_2s_ok))
+            self.assertTrue(ok_bull)
+
+            ok_no4h, _ = await check_elig(dict(cand_2s_ok, tf_states=states_1h_1d_bull, is_1h_4h_bull_long=False))
+            self.assertFalse(ok_no4h)
+
+            ok_sell2s, _ = await check_elig(dict(cand_2s_ok, signal="SELL", tf_states=states_1h_4h_bear, is_1h_4h_bull_long=False))
+            self.assertFalse(ok_sell2s)
+
+            ok_30m2s, _ = await check_elig(dict(cand_2s_ok, tf_label="30M", is_1h_4h_bull_long=False))
+            self.assertFalse(ok_30m2s)
+
+        # 3. queue_alert & user_prefs allow 2-star 1H+4H Bull Long cleanly while keeping 4-star-only user protected
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        tb.BATCH_CROSSOVERS.clear()
+        try:
+            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+                 patch("fetcher.get_market_session_info", return_value="London"):
+                q_ok = await tb.queue_alert(
+                    "SOL/USDT", "1H", "BUY", 100.0, 98.5, 102.25,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                )
+                self.assertTrue(q_ok)
+                self.assertTrue(tb.BATCH_CROSSOVERS[-1]["is_1h_4h_bull_long"])
+
+                q_no4h = await tb.queue_alert(
+                    "ADA/USDT", "1H", "BUY", 1.0, 0.985, 1.0225,
+                    states_1h_1d_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                )
+                self.assertFalse(q_no4h)
+
+                q_sell = await tb.queue_alert(
+                    "SOL/USDT", "1H", "SELL", 100.0, 101.5, 97.75,
+                    states_1h_4h_bear, "9/26 EMA Cross", rsi=48.0, adx=25.0,
+                )
+                self.assertFalse(q_sell)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+
+        alert_sample = {
+            "symbol": "SOL/USDT", "tf_label": "1H", "aligned_count": 2,
+            "cross_type": "9/26 EMA Cross", "is_1h_4h_bull_long": True,
+        }
+        with patch("user_prefs.is_user_banned", return_value=False), \
+             patch("user_prefs.get_user_prefs", return_value={"enabled": True, "min_stars": 3, "coin_groups": ["core_10"], "signal_types": ["crossover"]}):
+            self.assertTrue(up.is_alert_allowed_for_user("123", alert_sample))
+        with patch("user_prefs.is_user_banned", return_value=False), \
+             patch("user_prefs.get_user_prefs", return_value={"enabled": True, "min_stars": 4, "coin_groups": ["core_10"], "signal_types": ["crossover"]}):
+            self.assertFalse(up.is_alert_allowed_for_user("123", alert_sample))
+
 
 if __name__ == "__main__":
     unittest.main()

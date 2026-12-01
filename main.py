@@ -1217,6 +1217,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 from state import set_coin_cooldown
                 set_coin_cooldown(symbol, tf=label)
 
+                from market_cache import is_2star_1h_4h_bull_long
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(signal, tf_states, label)
                 cand = {
                     "symbol": symbol,
                     "signal": signal,
@@ -1227,6 +1229,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     "tp": tp,
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
+                    "is_1h_4h_bull_long": is_1h_4h_bull,
+                    "tf_states": tf_states,
                     "is_30m_early": is_30m_early,
                     "is_special": is_special,
                     "unique_key": unique_key,
@@ -1969,13 +1973,16 @@ async def main_loop():
                                             pass
                                     return True, "Eligible (15M 8H-Breakout Runaway Chase + 1H/4H/BTC + Wide ATR SL)"
 
-                                # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups!
-                                if stars < 3:
-                                    return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
-
                                 # 30M Crossovers have negative expectancy in backtest (PF 0.85-0.95 vs 1H PF 1.65) -> signal only
                                 if str(c.get("tf_label", "")).upper() == "30M" or c.get("is_30m_early"):
                                     return False, "30M Crossovers restricted to Telegram signal-only (auto-execution uses 1H+ setups)."
+
+                                # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups,
+                                # plus Option B: verified 2-Star (2/4) 1H BUY strictly when 1H + 4H are Bullish!
+                                from market_cache import is_2star_1h_4h_bull_long
+                                is_2star_bull_long = is_2star_1h_4h_bull_long(sig, c.get("tf_states"), c.get("tf_label", "1H"), cand=c)
+                                if stars < 3 and not is_2star_bull_long:
+                                    return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
 
                                 # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST
                                 from signal_analyser import analyse_signal
@@ -2043,7 +2050,8 @@ async def main_loop():
                                     # For 3-Star and 4-Star setups with verified healthy RSI:
                                     # - Retest setups: pullbacks naturally have low volume and rejection wicks; min score 60 required.
                                     # - 4-Star setups: min score 65 required (allows off-hours session / 24/7 crypto execution).
-                                    min_score_required = 60 if is_retest else (65 if stars >= 4 else 70)
+                                    # - 2-Star (1H+4H Bull Long): HTF score is 10/20 instead of 16-20/20 -> min score 60 keeps bar consistent.
+                                    min_score_required = 60 if (is_retest or is_2star_bull_long) else (65 if stars >= 4 else 70)
                                     if quality_score < min_score_required:
                                         comps = analysis.get("components", {})
                                         comp_summary = (

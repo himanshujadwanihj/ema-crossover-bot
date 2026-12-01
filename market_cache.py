@@ -330,6 +330,22 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
     return True, "Safe"
 
 
+def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str = "1H", cand: dict = None) -> bool:
+    """Option B: Allow 2-Star BUY setups on 1H strictly when BOTH 1H and 4H are Bullish."""
+    if str(signal or "").upper() not in ("BUY", "LONG"):
+        return False
+    tf_u = str(tf_label or (cand or {}).get("tf_label", "")).upper().replace("MIN", "M")
+    if tf_u != "1H":
+        return False
+    states = tf_states or ((cand or {}).get("tf_states") if cand else None) or {}
+    if states:
+        return (
+            str(states.get("1H", "")).lower() == "bullish"
+            and str(states.get("4H", "")).lower() == "bullish"
+        )
+    return bool(cand and cand.get("is_1h_4h_bull_long"))
+
+
 def normalize_timeframe_tokens(tokens: list) -> list:
     """Takes any user input list like ['1h', '1d', '4H'] and normalizes to unique valid TFs in order."""
     normalized = []

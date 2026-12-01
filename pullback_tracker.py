@@ -462,11 +462,13 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         rsi_out = True
 
                     if rsi_out:
-                        # USER DIRECTIVE: If 3★ or 4★ setup with AI score > 77, bypass RSI filter!
+                        # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
+                        from market_cache import is_2star_1h_4h_bull_long
                         target_trend = "bullish" if sig_type == "BUY" else "bearish"
                         al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
+                        is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
                         bypass_retest_rsi = False
-                        if al_cnt >= 3:
+                        if al_cnt >= 3 or is_2s_bull:
                             try:
                                 from signal_analyser import analyse_signal
                                 pb_ai = analyse_signal(
@@ -535,6 +537,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     tf_states.get("1D", "").lower() == target_trend
                 )
 
+                from market_cache import is_2star_1h_4h_bull_long
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
                 retest_cands.append({
                     "symbol": symbol,
                     "signal": sig_type,
@@ -545,6 +549,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "tp": tp1,
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
+                    "is_1h_4h_bull_long": is_1h_4h_bull,
+                    "tf_states": tf_states,
                     "is_30m_early": False,
                     "is_retest": True,
                     "is_special": is_special,

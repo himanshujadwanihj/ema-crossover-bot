@@ -360,13 +360,17 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         return False
 
     # USER DIRECTIVE & DUAL CHANNEL DISTRIBUTION:
-    # 1. Retest alerts: Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐) for HTF.
+    # 1. Retest alerts: Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐) for HTF,
+    #    plus Option B: 2-Star 1H BUY when BOTH 1H + 4H are Bullish.
     #    For Gold Scalps (5M & 15M): Allowed directly without requiring 3/4 stars!
     # 2. Fresh crossovers:
     #    - If timeframe is 5M/15M Gold Scalp: Allowed directly.
-    #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐).
+    #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (or Option B 2★ 1H+4H Bull Long).
+    from market_cache import is_2star_1h_4h_bull_long
+    is_valid_2star_long = is_2star_1h_4h_bull_long(signal, tf_states, tf_label)
+
     if is_retest:
-        if not is_gold_scalp and aligned_count < 3:
+        if not is_gold_scalp and aligned_count < 3 and not is_valid_2star_long:
             logger.info(f"BLOCKED {signal} retest for {symbol} ({tf_label}) — only {aligned_count}/4 stars (minimum 3 required, ignoring 2 stars).")
             return False
     else:
@@ -375,7 +379,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 logger.info(f"BLOCKED {tf_label} crossover for {symbol} — not in ALLOWED_15M_COINS.")
                 return False
         else:
-            if not is_trap_type and not is_squeeze_type and aligned_count < 3:
+            if not is_trap_type and not is_squeeze_type and aligned_count < 3 and not is_valid_2star_long:
                 logger.info(f"BLOCKED {signal} crossover for {symbol} ({tf_label}) — {aligned_count}/4 stars (minimum 3 required for HTF).")
                 return False
 
@@ -407,7 +411,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
 
             if rsi_blocked_reason:
                 bypass_rsi_ai = False
-                if aligned_count >= 3:
+                if aligned_count >= 3 or is_valid_2star_long:
                     try:
                         ai_check = _compute_signal_ai_analysis(
                             symbol=symbol,
@@ -476,6 +480,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "is_dedicated_squeeze": is_dedicated_sq,
         "is_runaway_chase": is_runaway_chase,
         "is_eth_tight_squeeze": is_eth_tight_sq,
+        "is_1h_4h_bull_long": is_valid_2star_long,
     }
     
     if is_retest_sig:
@@ -862,7 +867,7 @@ async def flush_alerts():
         item for item in BATCH_CROSSOVERS
         if (
             (str(item.get("tf_label", "")).upper() in ["15M", "15MIN"] and (item["symbol"] in ALLOWED_15M_COINS or item.get("is_squeeze", False) or "Squeeze" in item.get("cross_type", "")))
-            or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and item.get("aligned_count", 0) >= 3)
+            or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and (item.get("aligned_count", 0) >= 3 or item.get("is_1h_4h_bull_long", False)))
         )
     ]
 
