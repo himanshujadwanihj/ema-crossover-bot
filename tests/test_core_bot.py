@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import logging
 import os
 import unittest
@@ -11,7 +12,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import main as bot_main
 import pullback_tracker as pt
 from config import to_shark_symbol
-from executor import SharkExchangeExecutor
+from executor import MultiAccountExecutor, SharkExchangeExecutor
 
 
 def _extract_eligibility_fn():
@@ -161,6 +162,97 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             await ex.sync_and_manage_live_orders(session=MagicMock())
         ex.modify_stop_loss.assert_not_awaited()
         ex.place_tp_limits.assert_not_awaited()
+
+    async def test_get_open_orders_symbol_filter_matches_contract_pair_aliases(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.shark_get = AsyncMock(return_value=(200, [
+            {"contractPair": "XAU-USDT", "clientOrderId": "c1", "type": "LIMIT"},
+            {"contractName": "SOLUSDT", "clientOrderId": "c2", "type": "LIMIT"},
+        ]))
+        xau_orders = await ex.get_open_orders(MagicMock(), symbol="XAU/USD")
+        self.assertEqual([o["clientOrderId"] for o in xau_orders], ["c1"])
+
+    async def test_execute_fail_closed_nested_data_leverage_cache_and_no_timeout_retry(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_wallet_balance_summary = AsyncMock(return_value="")
+
+        # 1. Fail CLOSED if exchange position fetch fails
+        ex._positions_cache = (0.0, None)
+        ex.shark_get = AsyncMock(return_value=(500, {"error": "down"}))
+        ex.shark_post = AsyncMock()
+        res_fail = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+        self.assertEqual(res_fail["status"], "skipped")
+        ex.shark_post.assert_not_awaited()
+
+        # 2. Nested {"data": {...}} acceptance, leverage cached, and fast execution
+        ex._invalidate_order_caches()
+        ex.get_open_position = AsyncMock(return_value=None)
+        ex._last_positions_fetch_ok = True
+        ex.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        ex.get_available_margin_inr = AsyncMock(return_value=50000.0)
+        ex.update_leverage = AsyncMock(return_value=True)
+        ex.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "ord99", "clientOrderId": "cid99"}}))
+
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: round(float(q), 3)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l: sl):
+            res_ok = await ex.execute_signal_trade(MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0, 103.0)
+
+        self.assertEqual(res_ok["status"], "success")
+        self.assertEqual(res_ok["order_id"], "ord99")
+        self.assertEqual(res_ok["client_order_id"], "cid99")
+        # place-order explicitly passed _retry_on_exc=False so network timeouts never double-place
+        self.assertIs(ex.shark_post.call_args.kwargs.get("_retry_on_exc"), False)
+        await asyncio.gather(*list(ex._bg_tasks), return_exceptions=True)
+
+    async def test_multi_account_cancel_all_open_orders_and_bracket_safety(self):
+        acc1 = SharkExchangeExecutor("Acc1", "test_api_key_123456_1", "test_api_secret_123456_1", "http://127.0.0.1")
+        acc2 = SharkExchangeExecutor("Acc2", "test_api_key_123456_2", "test_api_secret_123456_2", "http://127.0.0.1")
+
+        # Acc1 has no position and an order missing clientOrderId (orderId fallback)
+        acc1.get_open_position = AsyncMock(return_value=None)
+        acc1.get_open_orders = AsyncMock(return_value=[{"symbol": "SOLUSDT", "orderId": "oid1", "type": "LIMIT", "placeType": "ORDER_FORM"}])
+        acc1.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+
+        # Acc2 has open position + SL (reduceOnly even without placeType=POSITION) + extra stale entry
+        acc2.get_open_position = AsyncMock(return_value={"symbol": "SOLUSDT", "positionAmount": "-5"})
+        acc2.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "clientOrderId": "sl_keep", "type": "STOP_MARKET", "reduceOnly": True},
+            {"symbol": "SOLUSDT", "clientOrderId": "ent_cancel", "type": "LIMIT", "placeType": "ORDER_FORM"},
+        ])
+        acc2.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+        acc2._pending_entry_orders["SOLUSDT"] = {"clientOrderId": "ent_cancel"}
+        acc2._session_active_symbols["SOLUSDT"] = 12345.0
+
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [acc1, acc2]
+        multi._parity_synced_pos_ids = set()
+        multi._dispatch_sem = asyncio.Semaphore(5)
+
+        ok = await multi.cancel_all_open_orders(MagicMock(), "SOL/USDT")
+        self.assertTrue(ok)
+        acc1.shark_delete.assert_awaited_once()
+        self.assertEqual(acc1.shark_delete.call_args[0][2], {"orderId": "oid1"})
+        acc2.shark_delete.assert_awaited_once()
+        self.assertEqual(acc2.shark_delete.call_args[0][2], {"clientOrderId": "ent_cancel"})
+        self.assertNotIn("SOLUSDT", acc2._pending_entry_orders)
+        self.assertNotIn("SOLUSDT", acc2._session_active_symbols)
+
+    async def test_just_closed_resets_tp_cache_cleanly(self):
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex._tp_order_count_cache["SOLUSDT"] = 1
+        ex._tp_sl_heal_lock["SOLUSDT_tp1_realigned"] = True
+        ex._tp_sl_heal_lock["SOLUSDT_shock_be"] = 999.0
+        ex._tp_touch_timer["SOLUSDT"] = 999.0
+        ex._reset_symbol_locks("SOLUSDT")
+        self.assertNotIn("SOLUSDT", ex._tp_order_count_cache)
+        self.assertNotIn("SOLUSDT_tp1_realigned", ex._tp_sl_heal_lock)
+        self.assertNotIn("SOLUSDT_shock_be", ex._tp_sl_heal_lock)
+        self.assertNotIn("SOLUSDT", ex._tp_touch_timer)
 
 
 class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):

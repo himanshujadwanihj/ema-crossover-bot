@@ -224,13 +224,16 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             final_price = initial_sl
             now_utc = datetime.now(timezone.utc)
 
-            # REAL-TIME CLOCK 20-MIN EXPIRY CHECK (Does not wait for 1H candle to close!)
+            # REAL-TIME CLOCK 30-MIN EXPIRY CHECK (Does not wait for 1H candle to close!)
             if not limit_filled:
                 has_pos = False
                 if shark_order_placed:
                     from executor import executor
                     pos = await executor.get_open_position(session, symbol)
-                    if pos and float(pos.get("quantity", 0)) > 0:
+                    if pos and any(
+                        abs(float(pos.get(k) or 0)) > 0
+                        for k in ("quantity", "holdQty", "positionAmount", "amount", "size", "volume", "openQty", "posQty")
+                    ):
                         has_pos = True
                         limit_filled = True
                         update_trade_progress(key, limit_filled=True, limit_filled_at=now_utc.isoformat())
@@ -1253,9 +1256,10 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         clean_sym = symbol.upper()
         is_super = any(m in clean_sym for m in ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "XAU", "GOLD"])
 
-        # ── STAGE 1: WATCHLIST COILING CANDIDATE EVALUATION (1H TF & Above per User Directive) ──
-        radar_cand = None
-        if not in_crypto_shock:
+        # Run coiling radar, pullback scan, and crossover scan concurrently so radar API latency never delays trade signals
+        async def _eval_radar():
+            if in_crypto_shock:
+                return None
             try:
                 from config import is_weekend_analysis_blocked
                 if not is_weekend_analysis_blocked(symbol):
@@ -1266,10 +1270,11 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
                         from indicators import evaluate_watchlist_coiling_candidate
                         eval_res = evaluate_watchlist_coiling_candidate(symbol, df_1h, micro_radar, tf_states, tf_label="1H", tf_data=tf_data)
                         if eval_res.get("eligible"):
-                            radar_cand = eval_res
-                            logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({radar_cand['direction']}) | Score: {radar_cand.get('coiling_score')} | Comp: {radar_cand.get('compression_pct')}%")
+                            logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({eval_res['direction']}) | Score: {eval_res.get('coiling_score')} | Comp: {eval_res.get('compression_pct')}%")
+                            return eval_res
             except Exception as e_rad:
                 logger.debug(f"Watchlist coiling evaluation error for {symbol}: {e_rad}")
+            return None
 
         # Update in-memory market cache for instant Telegram filtering
         try:
@@ -1287,20 +1292,21 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         now_ist = datetime.now(timezone.utc).astimezone(tz)
         is_weekend = now_ist.weekday() >= 5
 
-        retest_cand = None
-        from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS
+        from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS, check_symbol_pullbacks
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
         from config import is_weekend_analysis_blocked
         is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and not is_weekend_analysis_blocked(symbol)
 
-        if is_retest_eligible:
-            # Run EMA Support/Resistance Retest Check
-            from pullback_tracker import check_symbol_pullbacks
-            retest_cand = await check_symbol_pullbacks(symbol, tf_data, session=session)
+        async def _eval_pullbacks():
+            if not is_retest_eligible:
+                return None
+            return await check_symbol_pullbacks(symbol, tf_data, session=session)
 
-        # 2. Run Multi-Crossover & Breakout Check (Fresh Crossovers)
-        # BUG #1 FIX: process_symbol_async now returns a LIST of candidates (all TF crossovers)
-        crossover_cands = await process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx)
+        radar_cand, retest_cand, crossover_cands = await asyncio.gather(
+            _eval_radar(),
+            _eval_pullbacks(),
+            process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx),
+        )
 
         # Build unified trades list: crossovers (all TFs) + retest candidates
         trade_cands = []
@@ -1572,7 +1578,7 @@ async def main_loop():
             logger.info(f'AlphaSniper Live Web Dashboard & API server started on port {port_env}!')
         except Exception as e_port:
             logger.warning(f'Could not bind Web Dashboard to PORT {port_env}: {e_port}')
-    semaphore = asyncio.Semaphore(10)
+    semaphore = asyncio.Semaphore(20)
     
     ist_tz = zoneinfo.ZoneInfo("Asia/Kolkata")
     now_ist_boot = datetime.now(timezone.utc).astimezone(ist_tz)
@@ -2054,14 +2060,16 @@ async def main_loop():
                                 rsi_status_lbl = "AI Score > 77 Override" if not is_rsi_valid else "RSI Healthy"
                                 return True, f"Eligible ({stars}★ Confluence, {rsi_status_lbl}, Score: {quality_score}/100, Funding Clean)"
 
-                            eligible_candidates = []
-                            for c in raw_candidates:
+                            async def _eval_elig_safe(cand_item):
                                 try:
-                                    is_ok, reason = await _check_auto_trade_eligibility(c)
+                                    return await _check_auto_trade_eligibility(cand_item)
                                 except Exception as e_elig:
-                                    is_ok = False
-                                    reason = f"Eligibility check error: {e_elig}"
-                                    logger.error(f"Error checking auto-trade eligibility for {c.get('symbol')}: {e_elig}", exc_info=True)
+                                    logger.error(f"Error checking auto-trade eligibility for {cand_item.get('symbol')}: {e_elig}", exc_info=True)
+                                    return False, f"Eligibility check error: {e_elig}"
+
+                            elig_results = await asyncio.gather(*[_eval_elig_safe(c) for c in raw_candidates])
+                            eligible_candidates = []
+                            for c, (is_ok, reason) in zip(raw_candidates, elig_results):
                                 if is_ok:
                                     eligible_candidates.append(c)
                                 else:
@@ -2233,8 +2241,8 @@ async def main_loop():
                                         fail_reason = shark_res.get("reason", "Broker execution rejected")
                                         await notify_signal_rejection(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
                                     
-                                    # Mandatory 1.5-second sequential pause between bulk trade executions
-                                    await asyncio.sleep(1.5)
+                                    # Minimal yield between batch executions without adding multi-second latency
+                                    await asyncio.sleep(0.15)
 
                         # ═════════════════════════════════════════════════════════════════════════════
                         # 2. TELEGRAM CHANNEL BROADCASTS & BACKGROUND DISPATCHERS (RUN AFTER TRADES)
@@ -2307,7 +2315,7 @@ async def main_loop():
                         elapsed = (datetime.now() - start_t).total_seconds()
                         logger.info(f"Scan complete in {elapsed:.1f}s. {total_sent} signals sent.")
                 
-                    await asyncio.sleep(15)
+                    await asyncio.sleep(10)
                 except Exception as e:
                     logger.error(f"Loop error: {e}")
                     await asyncio.sleep(60)
