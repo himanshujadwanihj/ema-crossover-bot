@@ -370,10 +370,10 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 if not AUTO_TRADING_ENABLED:
                     if outcome in ("SL", "LOSS"):
                         from state import record_trade_result
-                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=60, max_consecutive_sl=5)
+                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=60, max_consecutive_sl=5, max_daily_sl=5)
                         if cb_trig:
                             from telegram_bot import send_circuit_breaker_alert
-                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st["consecutive_sl_count"], symbol)
+                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st.get("total_sl_today", cb_st["consecutive_sl_count"]), symbol)
                     elif outcome in ("WIN", "TP1", "TP2", "TP3"):
                         from state import record_trade_result
                         record_trade_result(is_sl=False, symbol=symbol)
@@ -643,36 +643,43 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             cvd_aligned = cvd_metrics.get("is_aligned", True)
                             
                             if cvd_aligned:
+                                from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent
                                 if is_trap_reversal:
                                     # REVERSAL SETUP: Quick 1.5R target back to 26 EMA / Range Boundary
                                     target_r = 1.5
                                     if trap_direction == 'BEAR_TRAP':
                                         entry = round_price(symbol, candle_close)
-                                        sl = round_price(symbol, float(c_low) * 0.998)
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
-                                        if risk > (candle_close * 0.025):
-                                            logger.info(f"FILTERED REVERSAL: {symbol} Bear trap risk {risk/candle_close:.1%} > 2.5% (Wick too long).")
+                                        raw_sl = float(c_low) * 0.998
+                                        raw_risk = abs(entry - raw_sl)
+                                        if raw_risk > (candle_close * 0.025):
+                                            logger.info(f"FILTERED REVERSAL: {symbol} Bear trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY"))
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
                                         tp1 = round_price(symbol, entry + (target_r * risk))
                                         tp2 = tp1
                                         cross_type = "🚀 1H Bear Trap Reversal (Short Squeeze Bounce + SFP ✅)"
                                     else:
                                         entry = round_price(symbol, candle_close)
-                                        sl = round_price(symbol, float(c_high) * 1.002)
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
-                                        if risk > (candle_close * 0.025):
-                                            logger.info(f"FILTERED REVERSAL: {symbol} Bull trap risk {risk/candle_close:.1%} > 2.5% (Wick too long).")
+                                        raw_sl = float(c_high) * 1.002
+                                        raw_risk = abs(raw_sl - entry)
+                                        if raw_risk > (candle_close * 0.025):
+                                            logger.info(f"FILTERED REVERSAL: {symbol} Bull trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
                                         tp1 = round_price(symbol, entry - (target_r * risk))
                                         tp2 = tp1
                                         cross_type = "🩸 1H Bull Trap Reversal (Long Squeeze Flush + SFP ✅)"
                                 else:
                                     # RETEST-ONLY LIMIT DISCIPLINE (V2): Never market-chase late 1H squeeze spikes;
-                                    # always place disciplined retest limit at frozen box boundary + max(1%, 1*ATR) SL floor!
+                                    # always place disciplined retest limit at frozen box boundary with asset-aligned SL bounds!
                                     target_r = 2.2
                                     box_hi_ref = float(radar_entry.get("range_high") or range_high) if has_radar else range_high
                                     box_lo_ref = float(radar_entry.get("range_low") or range_low) if has_radar else range_low
-                                    sl_floor = max(candle_close * 0.010, atr_1h)
+                                    sq_min_sl = get_min_sl_percent(symbol)
+                                    sq_max_sl = get_sl_cap_percent(symbol)
+                                    sl_floor = min(max(candle_close * sq_min_sl, atr_1h), candle_close * sq_max_sl)
 
                                     if sq_signal == 'BUY':
                                         retest_target = box_hi_ref * 1.0015
@@ -684,10 +691,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             sl = min(sl, ema_26_1h - (0.25 * atr_1h))
                                         if (entry - sl) < sl_floor:
                                             sl = entry - sl_floor
-                                        if entry and sl and (entry - sl) > (candle_close * 0.025):
-                                            sl = entry - (candle_close * 0.025)
-                                        sl = round_price(symbol, sl)
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, sl, "BUY"))
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
                                         tp1 = round_price(symbol, entry + (target_r * risk))
                                         tp2 = tp1
                                         cross_type = "🚀 1H Range Breakout (Volume Expansion + CVD ✅)" if not has_radar else "🚀 1H Short-Squeeze Breakout (Retest Limit + CVD ✅)"
@@ -701,10 +706,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             sl = max(sl, ema_26_1h + (0.25 * atr_1h))
                                         if (sl - entry) < sl_floor:
                                             sl = entry + sl_floor
-                                        if entry and sl and (sl - entry) > (candle_close * 0.025):
-                                            sl = entry + (candle_close * 0.025)
-                                        sl = round_price(symbol, sl)
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, sl, "SELL"))
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
                                         tp1 = round_price(symbol, entry - (target_r * risk))
                                         tp2 = tp1
                                         cross_type = "🩸 1H Range Breakdown (Volume Expansion + CVD ✅)" if not has_radar else "🩸 1H Long-Squeeze Breakdown (Retest Limit + CVD ✅)"
@@ -834,9 +837,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
                             else:
                                 raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
+                            from indicators import clamp_sl_to_asset_bounds
                             entry = round_price(symbol, raw_entry)
-                            sl_dist = min(max(1.2 * atr_1h_rc, entry * 0.015), entry * 0.025)
-                            sl = round_price(symbol, (entry - sl_dist) if rc_signal == "BUY" else (entry + sl_dist))
+                            raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
+                            sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
                             risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
                             tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
                             tp2 = tp1
@@ -956,17 +960,16 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     raw_entry = min(c15_close, retest_lim) if eth_sq_sig == "BUY" else max(c15_close, retest_lim)
                                     entry = round_price(symbol, raw_entry)
 
+                                    from indicators import clamp_sl_to_asset_bounds
                                     if eth_sq_sig == "BUY":
                                         raw_sl = min(float(df_15m_rc['low'].iloc[-6:-1].min()) - 0.3 * atr_15_sq, box_mid)
-                                        sl_dist = min(max(entry - raw_sl, entry * 0.007), entry * 0.016)
-                                        sl = round_price(symbol, entry - sl_dist)
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY"))
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
                                         tp1 = round_price(symbol, entry + 2.2 * risk)
                                         cross_type_eth_sq = "🚀 ETH 15M Tight 12H Squeeze Breakout (Pullback Limit + CVD ✅)"
                                     else:
                                         raw_sl = max(float(df_15m_rc['high'].iloc[-6:-1].max()) + 0.3 * atr_15_sq, box_mid)
-                                        sl_dist = min(max(raw_sl - entry, entry * 0.007), entry * 0.016)
-                                        sl = round_price(symbol, entry + sl_dist)
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
                                         tp1 = round_price(symbol, entry - 2.2 * risk)
                                         cross_type_eth_sq = "🩸 ETH 15M Tight 12H Squeeze Breakdown (Pullback Limit + CVD ✅)"

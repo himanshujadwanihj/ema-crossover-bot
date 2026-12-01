@@ -211,10 +211,15 @@ import time
 
 _last_real_stats_cache = {}
 _last_real_stats_time = 0
+_live_px_cache = {}
 
 async def fetch_live_market_price(session, symbol: str) -> float:
-    """Fetches real-time market price across multiple exchanges (Bybit, Binance Vision, Gate, MEXC) with rapid fallback."""
+    """Fetches real-time market price across multiple exchanges (Bybit, Binance Vision, Gate, MEXC) with 3s cache."""
     clean = symbol.replace("/", "").replace(":", "").upper()
+    now_mono = time.monotonic()
+    cached = _live_px_cache.get(clean)
+    if cached and (now_mono - cached[0]) < 3.0 and cached[1] > 0:
+        return cached[1]
     scale_factor = 1.0
     bybit_symbol = clean
     binance_symbol = clean
@@ -274,6 +279,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 if items:
                     px = float(items[0].get("lastPrice") or items[0].get("markPrice") or 0)
                     if px > 0:
+                        _live_px_cache[clean] = (now_mono, px)
                         return px
     except Exception:
         pass
@@ -286,7 +292,9 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 data = await resp.json()
                 px = float(data.get("price") or 0)
                 if px > 0:
-                    return px * scale_factor
+                    val = px * scale_factor
+                    _live_px_cache[clean] = (now_mono, val)
+                    return val
     except Exception:
         pass
 
@@ -299,6 +307,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 data = await resp.json()
                 px = float(data.get("data", {}).get("lastPrice") or 0)
                 if px > 0:
+                    _live_px_cache[clean] = (now_mono, px)
                     return px
     except Exception:
         pass
@@ -313,6 +322,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 if isinstance(data, list) and len(data) > 0:
                     px = float(data[0].get("last") or data[0].get("mark_price") or 0)
                     if px > 0:
+                        _live_px_cache[clean] = (now_mono, px)
                         return px
     except Exception:
         pass
@@ -511,12 +521,13 @@ async def get_real_live_dashboard_payload_async(
                 qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
                 up_at = str(cp.get("updatedAt") or "")
 
-                # User explicit directive: Trades exiting near cost-to-cost / fee buffer (<= ₹15 INR) are BREAKEVEN (BE / CTC)
-                if abs(pnl_inr) <= 15.0:
+                from executor import classify_realized_pnl_outcome
+                outcome_cls = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, executor.usd_inr_rate)
+                if outcome_cls == "BE":
                     c_be += 1
                     be_friction_inr += pnl_inr
                     status_c = "BREAKEVEN (CTC)"
-                elif pnl_inr > 15.0:
+                elif outcome_cls == "WIN":
                     c_wins += 1
                     gross_wins_inr += pnl_inr
                     status_c = "TAKE PROFIT (WIN)"

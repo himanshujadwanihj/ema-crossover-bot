@@ -334,6 +334,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
     async def test_circuit_breaker_alert_text_interleaved_dedup_and_cooldown_reset(self):
         import state as st
         import telegram_bot as tb
+        import time as _t_cb
 
         mem_state = {}
         with patch("state._load", side_effect=lambda: mem_state), \
@@ -343,31 +344,40 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             st.record_trade_result(True, "ETH/USDT")
             st.record_trade_result(True, "BTC/USDT")  # duplicate from Account 2
             st.record_trade_result(True, "ETH/USDT")  # duplicate from Account 2
-            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+            self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
 
-            # Complete 5th SL -> triggers once
+            # A win in between resets consecutive_sl_count, NOT total_sl_today (strict 5 SLs/day cap!)
+            st.record_trade_result(False, "LINK/USDT")
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
+            self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
+
+            # Complete 3rd, 4th, and 5th SL of the day -> triggers daily 5-SL pause until next IST midnight
             st.record_trade_result(True, "SOL/USDT")
             st.record_trade_result(True, "XRP/USDT")
-            trig5, cb5 = st.record_trade_result(True, "DOGE/USDT", max_consecutive_sl=5)
+            trig5, cb5 = st.record_trade_result(True, "DOGE/USDT", max_daily_sl=5)
             self.assertTrue(trig5)
-            self.assertEqual(cb5["consecutive_sl_count"], 5)
+            self.assertEqual(cb5["total_sl_today"], 5)
+            self.assertEqual(cb5["consecutive_sl_count"], 3)
+            self.assertGreater(cb5["paused_until"], _t_cb.time() + 60)
 
-            # 6th SL while already paused must NOT re-trigger duplicate alert or raise streak
-            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", max_consecutive_sl=5)
-            self.assertFalse(trig6)
-            self.assertEqual(cb6["consecutive_sl_count"], 5)
-
-            # Verify alert formatting uses exact streak_count (5, NEVER hardcoded 10!)
+            # Verify alert formatting mentions daily 5-SL cap and next IST midnight resume (frozen at 5th SL)
             with patch("telegram_bot.send_text_alert", new_callable=AsyncMock) as m_send:
-                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "DOGEUSDT")
+                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["total_sl_today"], "DOGEUSDT")
                 sent_msg = m_send.call_args[0][0]
-                self.assertIn("5 Consecutive Stop Losses Hit in a Day!", sent_msg)
+                self.assertIn("5 Stop Losses Hit Today (Daily Max 5 SL Reached)!", sent_msg)
+                self.assertIn("12:00 AM IST", sent_msg)
                 self.assertNotIn("10 Consecutive", sent_msg)
 
-            # Expire cooldown -> must reset consecutive_sl_count back to 0 cleanly
-            mem_state["_CIRCUIT_BREAKER_STATE"]["paused_until"] = 1.0
+            # 6th SL while already paused must NOT re-trigger duplicate alert or raise consecutive streak
+            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", max_daily_sl=5)
+            self.assertFalse(trig6)
+            self.assertEqual(cb6["consecutive_sl_count"], 3)
+
+            # Day rollover -> resets daily counters back to 0 cleanly
+            mem_state["_CIRCUIT_BREAKER_STATE"]["date"] = "1999-01-01"
             paused_now, _, _ = st.is_trading_paused()
             self.assertFalse(paused_now)
+            self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 0)
             self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
 
 
@@ -509,6 +519,14 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         # 2. Gold min SL (0.50%), cap (0.90%), and 1.0x ATR floor
         self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0050)
         self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0090)
+        self.assertEqual(ind.get_min_sl_percent("SOL/USDT"), 0.0100)
+        self.assertEqual(ind.get_sl_cap_percent("SOL/USDT"), 0.0175)
+        self.assertEqual(ind.get_min_sl_percent("ETH/USDT"), 0.0070)
+        self.assertEqual(ind.get_sl_cap_percent("ETH/USDT"), 0.0150)
+        self.assertEqual(ind.get_min_sl_percent("CL/USDT"), 0.0060)
+        self.assertEqual(ind.get_sl_cap_percent("CL/USDT"), 0.0120)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("XAU/USDT", 3600.0, 3595.0, "BUY"), 3600.0 * 0.995, places=4)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("SOL/USDT", 100.0, 97.0, "BUY"), 98.25, places=4)
         gold_idx = pd.date_range("2026-12-01 00:00", periods=60, freq="1h", tz="UTC")
         gold_df = pd.DataFrame({
             "open": [3635.0] * 60, "high": [3641.0] * 60, "low": [3632.0] * 60,
@@ -622,39 +640,39 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 d.update(extra)
             return d
 
-        pos_below = {"symbol": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "101.55", "liquidationPrice": "90.0"}
+        pos_below = {"symbol": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "101.20", "liquidationPrice": "90.0"}
         sl_ord_1 = {"symbol": "SOLUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "98.5", "stopLossPrice": "98.5", "qty": "10"}
-        tp_ord_1 = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.55"}
+        tp_ord_1 = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.20"}
         shared_state = _make_state()
 
-        # 1. +1.03R (< 1.15R threshold 101.725) must NOT arm Auto-BE
+        # 1. +0.80R (< 0.90R threshold 101.35) must NOT arm Auto-BE
         ex1.get_open_positions = AsyncMock(return_value=[pos_below])
         ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, tp_ord_1])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
-             patch("indicators.get_min_sl_percent", return_value=0.012), \
-             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("indicators.get_min_sl_percent", return_value=0.010), \
+             patch("indicators.get_sl_cap_percent", return_value=0.0175), \
              patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         ex1.modify_stop_loss.assert_not_awaited()
 
-        # 2. +1.16R (101.74 >= 101.725) arms fee-buffered BE (100.08) and Auto-Heal does NOT revert SL to 98.8
-        pos_hit = dict(pos_below, markPrice="101.74")
-        tp_ord_hit = dict(tp_ord_1, curMarketPrice="101.74")
-        sl_ord_be = dict(sl_ord_1, stopPrice="100.08", stopLossPrice="100.08")
+        # 2. +0.92R (101.38 >= 101.35) arms +0.12% fee-buffered BE (100.12) and Auto-Heal does NOT revert SL
+        pos_hit = dict(pos_below, markPrice="101.38")
+        tp_ord_hit = dict(tp_ord_1, curMarketPrice="101.38")
+        sl_ord_be = dict(sl_ord_1, stopPrice="100.12", stopLossPrice="100.12")
         ex1.get_open_positions = AsyncMock(return_value=[pos_hit])
         ex1.get_open_orders = AsyncMock(side_effect=[[sl_ord_1, tp_ord_hit], [sl_ord_be]])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
-             patch("indicators.get_min_sl_percent", return_value=0.012), \
-             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("indicators.get_min_sl_percent", return_value=0.010), \
+             patch("indicators.get_sl_cap_percent", return_value=0.0175), \
              patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         self.assertEqual(ex1.modify_stop_loss.await_count, 1)
-        self.assertAlmostEqual(ex1.modify_stop_loss.call_args[0][3], 100.08, places=4)
-        self.assertIn("+1.15R PROFIT LOCK", ex1.send_alert.call_args[0][0])
+        self.assertAlmostEqual(ex1.modify_stop_loss.call_args[0][3], 100.12, places=4)
+        self.assertIn("+0.9R PROFIT LOCK", ex1.send_alert.call_args[0][0])
 
         # 3. Account 2 still has live SL=99.0 while shared_state["be_hit"]=True -> Account 2 MUST ALSO arm BE!
         sl_ord_2 = dict(sl_ord_1)
@@ -663,12 +681,12 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
-             patch("indicators.get_min_sl_percent", return_value=0.012), \
-             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("indicators.get_min_sl_percent", return_value=0.010), \
+             patch("indicators.get_sl_cap_percent", return_value=0.0175), \
              patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
             await ex2.sync_and_manage_live_orders(session=MagicMock())
         self.assertEqual(ex2.modify_stop_loss.await_count, 1)
-        self.assertAlmostEqual(ex2.modify_stop_loss.call_args[0][3], 100.08, places=4)
+        self.assertAlmostEqual(ex2.modify_stop_loss.call_args[0][3], 100.12, places=4)
 
         # 4. ETH 15M Tight Squeeze remains exempt (No Auto-BE)
         ex1.modify_stop_loss.reset_mock()
@@ -685,7 +703,24 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
              patch("state.update_latest_shark_state", return_value=True), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 2)), \
              patch("indicators.get_min_sl_percent", return_value=0.007), \
-             patch("indicators.get_sl_cap_percent", return_value=0.016), \
+             patch("indicators.get_sl_cap_percent", return_value=0.015), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex1.sync_and_manage_live_orders(session=MagicMock())
+        ex1.modify_stop_loss.assert_not_awaited()
+
+        # 5. 2.2R Runaway/Squeeze stays at +1.15R (does not arm at +0.92R, arms at +1.16R)
+        ex1.modify_stop_loss.reset_mock()
+        ex1._tp_sl_heal_lock.clear()
+        sq_state = _make_state({"symbol": "SOLUSDT", "initial_sl": 98.5, "tp1": 103.3, "target_r": 2.2, "unique_key": "15M_RunawayChase_BUY_y"})
+        ex1._tp_order_count_cache = {"SOLUSDT": 1}
+        ex1._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+        ex1.get_open_positions = AsyncMock(return_value=[dict(pos_below, markPrice="101.38")])
+        ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, dict(tp_ord_1, price="103.3", curMarketPrice="101.38")])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: sq_state), \
+             patch("state.update_latest_shark_state", return_value=True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.010), \
+             patch("indicators.get_sl_cap_percent", return_value=0.0175), \
              patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         ex1.modify_stop_loss.assert_not_awaited()
@@ -1034,6 +1069,21 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex.shark_delete.assert_awaited_once_with(
             ex.shark_delete.call_args[0][0], "/v1/order/delete-order", {"clientOrderId": "tp_lock"}
         )
+
+        # 7. execute_fill_protection emergency SL retry moves away from trigger (BUY *0.997, SELL *1.003),
+        # round_price gives 3 decimals for <$10 DOT, and 4%-scaled BE classifier handles ₹19k notional
+        from executor import classify_realized_pnl_outcome, round_price as _rp
+        self.assertEqual(_rp("DOT/USDT", 3.4567), 3.457)
+        self.assertEqual(classify_realized_pnl_outcome(-28.0, entry_price=10.0, qty=19.0, usd_inr_rate=100.0), "BE")
+        self.assertEqual(classify_realized_pnl_outcome(-60.0, entry_price=10.0, qty=19.0, usd_inr_rate=100.0), "SL")
+        ex_fp = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex_fp.send_alert = AsyncMock()
+        ex_fp.get_wallet_balance_summary = AsyncMock(return_value="")
+        ex_fp.get_open_orders = AsyncMock(return_value=[])
+        ex_fp.shark_post = AsyncMock(side_effect=[(400, {"error": "3011"}), (200, {"orderId": "sl_safe"}), (200, {"orderId": "tp_ok"})])
+        with patch("state.get_latest_symbol_state", return_value={}):
+            await ex_fp.execute_fill_protection(MagicMock(), "SOL/USDT", "BUY", "p1", 2.0, sl=100.0, tp1=103.0, tp2=103.0, fill_price=101.5)
+        self.assertAlmostEqual(ex_fp.shark_post.call_args_list[1][0][2]["stopLossPrice"], 99.7, places=2)
 
 
 
