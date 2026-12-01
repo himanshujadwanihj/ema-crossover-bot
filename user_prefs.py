@@ -420,7 +420,8 @@ def is_alert_allowed_for_user(chat_id: str, alert_data: dict) -> bool:
     min_stars = int(u.get("min_stars", 3))
     # ONLY Gold 5M/15M scalps, Pre-Squeeze Radar, and Trap Reversals are exempt from star confluence.
     # All Crossovers, Retests, and Squeeze Breakouts MUST strictly satisfy user's min_stars!
-    is_exempt_from_min_stars = (is_gold_scalp_tf and gold_scalp_enabled) or ("Radar" in cross_type) or ("Trap" in cross_type) or ("SFP" in cross_type) or alert_data.get("is_trap_reversal", False)
+    is_2star_bull_long = bool(alert_data.get("is_1h_4h_bull_long", False))
+    is_exempt_from_min_stars = (is_gold_scalp_tf and gold_scalp_enabled) or ("Radar" in cross_type) or ("Trap" in cross_type) or ("SFP" in cross_type) or alert_data.get("is_trap_reversal", False) or (min_stars <= 3 and is_2star_bull_long)
     if not is_exempt_from_min_stars and aligned_count < min_stars:
         return False
 

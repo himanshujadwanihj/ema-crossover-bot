@@ -318,17 +318,25 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         logger.info(f"🚫 BLOCKED duplicate notification for {symbol} ({tf_label} {signal}) — already alerted recently.")
         return False
 
-    # STRICT USER DIRECTIVE: No trades of commodities, BTC, and ETH on Sat and Sunday in any case
-    from config import is_weekend_trading_blocked
-    if is_weekend_trading_blocked(symbol):
-        logger.info(f"🚫 BLOCKED alert for {symbol} ({tf_label} {signal}) — No commodities, BTC, or ETH on Saturday/Sunday.")
+    # Commodities & US Stocks blocked on Sat & Sun; BTC & ETH analysis/alerts remain active full week.
+    from config import is_weekend_analysis_blocked, is_weekend_trading_blocked, is_eth_symbol
+    if is_weekend_analysis_blocked(symbol):
+        logger.info(f"🚫 BLOCKED alert for {symbol} ({tf_label} {signal}) — Commodities and US stocks closed on Saturday/Sunday.")
         return False
 
-    # STRICT SQUEEZE TIMEFRAME RULE (User Directive: '1 hr squeze pr hi raho fir'):
-    # Squeeze Breakouts are strictly restricted to 1H timeframe only. All lower timeframe squeezes (15M) are banned.
-    is_sq_check = ("Squeeze" in cross_type) or kwargs.get("is_dedicated_squeeze", False) or ("Breakout" in cross_type and "Retest" not in cross_type)
-    if is_sq_check and str(tf_label).upper() not in ["1H", "1HR", "60M"]:
-        logger.info(f"🚫 BLOCKED Squeeze alert for {symbol} ({tf_label}) — Squeeze breakouts strictly restricted to 1H timeframe.")
+    # STRICT SQUEEZE TIMEFRAME RULE:
+    # Generic 15M Squeezes remain blocked; 15M 8H-Breakout Runaway Chase & ETH-only 15M Tight 12H Squeeze are allowed cleanly.
+    is_runaway_chase = kwargs.get("is_runaway_chase", False) or ("Runaway" in cross_type)
+    is_eth_tight_sq = is_eth_symbol(symbol) and (str(tf_label).upper() in ["15M", "15MIN"]) and (
+        kwargs.get("is_eth_tight_squeeze", False) or ("Tight 12H Squeeze" in cross_type)
+    )
+    is_sq_check = (not is_runaway_chase) and (
+        ("Squeeze" in cross_type)
+        or kwargs.get("is_dedicated_squeeze", False)
+        or ("Breakout" in cross_type and "Retest" not in cross_type)
+    )
+    if is_sq_check and str(tf_label).upper() not in ["1H", "1HR", "60M"] and not is_eth_tight_sq:
+        logger.info(f"🚫 BLOCKED Squeeze alert for {symbol} ({tf_label}) — Squeeze breakouts strictly restricted to 1H timeframe (except ETH 15M Tight Squeeze).")
         return False
 
     is_retest = "Retest" in cross_type
@@ -347,31 +355,36 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         logger.info(f"BLOCKED 5M signal for {symbol} — 5M strictly Gold only.")
         return False
 
-    if is_15m and (symbol not in ALLOWED_15M_COINS) and (not is_squeeze_type):
+    if is_15m and (symbol not in ALLOWED_15M_COINS) and (not is_squeeze_type) and (not is_runaway_chase):
         logger.info(f"BLOCKED 15M signal for {symbol} — not in ALLOWED_15M_COINS.")
         return False
 
     # USER DIRECTIVE & DUAL CHANNEL DISTRIBUTION:
-    # 1. Retest alerts: Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐) for HTF.
+    # 1. Retest alerts: Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐) for HTF,
+    #    plus Option B: 2-Star 1H BUY when BOTH 1H + 4H are Bullish.
     #    For Gold Scalps (5M & 15M): Allowed directly without requiring 3/4 stars!
     # 2. Fresh crossovers:
     #    - If timeframe is 5M/15M Gold Scalp: Allowed directly.
-    #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (3/4 ⭐⭐⭐) and 4-Star (4/4 ⭐⭐⭐⭐).
+    #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (or Option B 2★ 1H+4H Bull Long).
+    from market_cache import is_2star_1h_4h_bull_long
+    is_valid_2star_long = is_2star_1h_4h_bull_long(signal, tf_states, tf_label)
+
     if is_retest:
-        if not is_gold_scalp and aligned_count < 3:
+        if not is_gold_scalp and aligned_count < 3 and not is_valid_2star_long:
             logger.info(f"BLOCKED {signal} retest for {symbol} ({tf_label}) — only {aligned_count}/4 stars (minimum 3 required, ignoring 2 stars).")
             return False
     else:
         if is_15m or is_5m:
-            if (symbol not in ALLOWED_15M_COINS and "XAU" not in symbol.upper()) and (not is_squeeze_type):
+            if (symbol not in ALLOWED_15M_COINS and "XAU" not in symbol.upper()) and (not is_squeeze_type) and (not is_runaway_chase):
                 logger.info(f"BLOCKED {tf_label} crossover for {symbol} — not in ALLOWED_15M_COINS.")
                 return False
         else:
-            if not is_trap_type and not is_squeeze_type and aligned_count < 3:
+            if not is_trap_type and not is_squeeze_type and aligned_count < 3 and not is_valid_2star_long:
                 logger.info(f"BLOCKED {signal} crossover for {symbol} ({tf_label}) — {aligned_count}/4 stars (minimum 3 required for HTF).")
                 return False
 
-    # STRICT RSI MOMENTUM GATE (Bypassed for 3★/4★ setups with AI Score > 77):
+    # STRICT RSI MOMENTUM GATE (Bypassed for 3★/4★ or Option B 2★ Bull Long setups with AI Score > 77):
+    ai_check = None
     if rsi is not None:
         try:
             f_rsi = float(rsi)
@@ -381,20 +394,25 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not oversold enough (> 45.0)."
                 elif signal == "SELL" and f_rsi < 55.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not overbought enough (< 55.0)."
+            elif is_runaway_chase:
+                if signal == "BUY" and f_rsi > 72.0:
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} > 72.0 (Runaway chase exhausted)."
+                elif signal == "SELL" and f_rsi < 28.0:
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} < 28.0 (Runaway chase exhausted)."
             elif is_squeeze_type or kwargs.get("is_dedicated_squeeze", False):
-                if signal == "BUY" and not (42.0 <= f_rsi <= 78.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside squeeze breakout bounds [42, 78]."
-                elif signal == "SELL" and not (22.0 <= f_rsi <= 58.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside squeeze breakdown bounds [22, 58]."
+                from market_cache import get_healthy_rsi_bounds
+                sq_min, sq_max = get_healthy_rsi_bounds(signal, tf_label, setup_kind="squeeze")
+                if not (sq_min <= f_rsi <= sq_max):
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside unified squeeze bounds [{sq_min:g}, {sq_max:g}]."
             else:
-                if signal == "BUY" and not (42.0 <= f_rsi <= 62.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [42, 62]."
-                elif signal == "SELL" and not (38.0 <= f_rsi <= 58.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [38, 58]."
+                from market_cache import get_healthy_rsi_bounds
+                r_min, r_max = get_healthy_rsi_bounds(signal, tf_label)
+                if not (r_min <= f_rsi <= r_max):
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [{r_min:g}, {r_max:g}]."
 
             if rsi_blocked_reason:
                 bypass_rsi_ai = False
-                if aligned_count >= 3:
+                if aligned_count >= 3 or is_valid_2star_long:
                     try:
                         ai_check = _compute_signal_ai_analysis(
                             symbol=symbol,
@@ -429,7 +447,10 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     try:
         df_signal = None
         if isinstance(tf_data, dict):
-            df_signal = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get(tf_label)
+            if str(tf_label).upper() in ["15M", "15MIN"]:
+                df_signal = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
+            if df_signal is None:
+                df_signal = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get(tf_label)
         micro = await fetch_futures_microstructure_async(None, symbol, signal, df=df_signal)
     except Exception as e_micro:
         logger.warning(f"Error fetching microstructure for {symbol}: {e_micro}")
@@ -437,12 +458,12 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
 
     session_info = micro.get("session_info") if micro else get_market_session_info()
     
-    # Strictly decouple Squeeze from Retest & Crossovers!
-    # EMA Retests and EMA Crossovers are NEVER Squeeze setups even if BB is pinched.
+    # Strictly decouple Squeeze & Runaway Chase from Retest & Crossovers!
     is_retest_sig = "Retest" in cross_type
     is_cross_sig = ("Cross" in cross_type or "Crossover" in cross_type) and not is_retest_sig
     is_dedicated_sq = (
-        ("Squeeze" in cross_type or "Breakout" in cross_type or "Breakdown" in cross_type or kwargs.get("is_dedicated_squeeze", False))
+        (not is_runaway_chase)
+        and ("Squeeze" in cross_type or "Breakout" in cross_type or "Breakdown" in cross_type or kwargs.get("is_dedicated_squeeze", False))
         and not is_retest_sig
         and not is_cross_sig
     )
@@ -451,12 +472,17 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "symbol": symbol, "tf_label": tf_label, "signal": signal, "entry": entry,
         "sl": sl, "tp": tp, "tf_states": tf_states, "cross_type": cross_type,
         "candle_time": candle_time, "macro_struct": macro_struct, "rr": rr,
-        "tp1": tp1, "tp2": tp2, "tp3": tp2, "rr1": rr1, "rr2": rr2, "rr3": rr2,
+        "tp1": tp1, "tp2": tp1 if tp1 is not None else tp, "tp3": tp1 if tp1 is not None else tp,
+        "rr1": rr1, "rr2": rr1 if rr1 is not None else rr, "rr3": rr1 if rr1 is not None else rr,
         "is_special_list": is_special_list, "tf_data": tf_data, "aligned_count": aligned_count,
         "rsi": rsi, "adx": adx,
         "microstructure": micro, "session_info": session_info, 
         "is_squeeze": is_dedicated_sq,
-        "is_dedicated_squeeze": is_dedicated_sq
+        "is_dedicated_squeeze": is_dedicated_sq,
+        "is_runaway_chase": is_runaway_chase,
+        "is_eth_tight_squeeze": is_eth_tight_sq,
+        "is_1h_4h_bull_long": is_valid_2star_long,
+        "analysis": ai_check if isinstance(ai_check, dict) else None,
     }
     
     if is_retest_sig:
@@ -472,7 +498,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
             logger.info(f"⚡ INSTANT RETEST ALERT DISPATCHED: {symbol} {tf_label} {signal} -> {EMA_SCANNER_CHANNEL}")
         except Exception as e_ret:
             logger.error(f"Error dispatching instant retest alert: {e_ret}")
-    elif is_dedicated_sq:
+    elif is_dedicated_sq or is_runaway_chase:
         BATCH_BREAKOUTS.append(alert_data)
     else:
         BATCH_CROSSOVERS.append(alert_data)
@@ -596,9 +622,11 @@ def _build_single_coin_block(data, index=None):
     close_time_str = calculate_candle_close_time(data.get("candle_time"), tf_label)
     retest_time_str = _format_time(data.get("candle_time"))
 
-    # Squeeze Badge header & Market Dynamic explanation (Strict separation: Dedicated Squeeze takes priority)
+    # Squeeze Badge header & Market Dynamic explanation (Strict separation: Dedicated Squeeze / Runaway takes priority)
     is_dedicated_sq = bool(data.get("is_dedicated_squeeze", False))
-    if is_dedicated_sq:
+    is_runaway_sq = bool(data.get("is_runaway_chase", False) or ("Runaway" in cross_type))
+    is_eth_tight_sq = bool(data.get("is_eth_tight_squeeze", False) or ("Tight 12H Squeeze" in cross_type))
+    if is_dedicated_sq or is_runaway_sq or is_eth_tight_sq:
         is_squeeze = True
         is_retest = False
         is_cross = False
@@ -607,7 +635,27 @@ def _build_single_coin_block(data, index=None):
         is_cross = ("Cross" in cross_type or "Crossover" in cross_type) and not is_retest
         is_squeeze = ("Squeeze" in cross_type or "Breakout" in cross_type or "Breakdown" in cross_type) and not is_retest and not is_cross
     if is_squeeze:
-        if "Bear Trap" in cross_type:
+        if is_eth_tight_sq:
+            sq_icon = "⚡"
+            if signal == "BUY":
+                squeeze_title = "🚀 ETH 15M TIGHT SQUEEZE BREAKOUT"
+                action_desc = "🟢 BUY (LONG) — ETH 12H Tight Coil + 4H Trend"
+                market_dynamic = "⚡ <b>12H Tight Box Expansion:</b> ETH 15M broke 0.5%–2.5% coil on >=1.8x Vol + CVD aligned with 4H trend (Pullback Limit @ 2.2R)."
+            else:
+                squeeze_title = "🩸 ETH 15M TIGHT SQUEEZE BREAKDOWN"
+                action_desc = "🔴 SELL (SHORT) — ETH 12H Tight Coil + 4H Trend"
+                market_dynamic = "⚡ <b>12H Tight Box Breakdown:</b> ETH 15M broke below 0.5%–2.5% coil on >=1.8x Vol + CVD aligned with 4H trend (Pullback Limit @ 2.2R)."
+        elif is_runaway_sq:
+            sq_icon = "⚡"
+            if signal == "BUY":
+                squeeze_title = "🚀 15M RUNAWAY BULLISH BREAKOUT"
+                action_desc = "🟢 BUY (LONG) — 8H Box Trend Expansion"
+                market_dynamic = "⚡ <b>Runaway Surge:</b> 15M broke 8H High on >=1.8x Vol aligned with 1H+4H+BTC (ADX>=22 & Wide 1H ATR SL)."
+            else:
+                squeeze_title = "🩸 15M RUNAWAY BEARISH BREAKDOWN"
+                action_desc = "🔴 SELL (SHORT) — 8H Box Trend Cascade"
+                market_dynamic = "⚡ <b>Runaway Dump:</b> 15M broke 8H Low on >=1.8x Vol aligned with 1H+4H+BTC (ADX>=22 & Wide 1H ATR SL)."
+        elif "Bear Trap" in cross_type:
             sq_icon = "🚀"
             squeeze_title = "🚀 1H BEAR TRAP REVERSAL"
             action_desc = "🟢 BUY (LONG) — Support Reclaim SFP"
@@ -681,19 +729,27 @@ def _build_single_coin_block(data, index=None):
     target_tp = tp1 or data.get("tp")
     f_rr = float(rr1) if rr1 is not None else (float(data.get("rr")) if data.get("rr") is not None else 1.5)
     block += f"🎯 <b>TARGET ({f_rr:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{f_rr:.1f} R:R)\n"
+    try:
+        from config import is_btc_or_eth_symbol, is_weekend_trading_blocked
+        if is_btc_or_eth_symbol(symbol) and is_weekend_trading_blocked(symbol):
+            block += "📊 <b>Mode:</b> <i>Weekend Analysis Only (BTC/ETH live trading Mon–Fri)</i>\n"
+    except Exception:
+        pass
         
     # -- AI SIGNAL ANALYSIS BLOCK --
     try:
-        analysis = _compute_signal_ai_analysis(
-            symbol=symbol,
-            signal=signal,
-            rsi=data.get("rsi"),
-            adx=data.get("adx"),
-            tf_data=data.get("tf_data"),
-            tf_label=tf_label,
-            aligned_count=aligned_count,
-            cross_type=cross_type,
-        )
+        analysis = data.get("analysis")
+        if not (isinstance(analysis, dict) and "score" in analysis):
+            analysis = _compute_signal_ai_analysis(
+                symbol=symbol,
+                signal=signal,
+                rsi=data.get("rsi"),
+                adx=data.get("adx"),
+                tf_data=data.get("tf_data"),
+                tf_label=tf_label,
+                aligned_count=aligned_count,
+                cross_type=cross_type,
+            )
         # Background only -- do NOT append to Telegram message
         logger.info(
             "[AI-ANALYSER] %s %s %s | Score=%s/100 | %s | "
@@ -815,7 +871,7 @@ async def flush_alerts():
         item for item in BATCH_CROSSOVERS
         if (
             (str(item.get("tf_label", "")).upper() in ["15M", "15MIN"] and (item["symbol"] in ALLOWED_15M_COINS or item.get("is_squeeze", False) or "Squeeze" in item.get("cross_type", "")))
-            or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and item.get("aligned_count", 0) >= 3)
+            or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and (item.get("aligned_count", 0) >= 3 or item.get("is_1h_4h_bull_long", False)))
         )
     ]
 
@@ -891,13 +947,24 @@ async def flush_alerts():
     except Exception as e_filter:
         logger.error(f"Error dispatching to filter bot subscribers: {e_filter}")
 
-    # 4. Squeeze Breakouts (Dedicated Independent Alert Flow — Never mixed with Crossovers):
+    # 4. Squeeze Breakouts & 15M Runaway Chasers (Dedicated Independent Alert Flow — Never mixed with Crossovers):
     if BATCH_BREAKOUTS:
         BATCH_BREAKOUTS.sort(key=_get_sort_key)
         for item in BATCH_BREAKOUTS:
             try:
                 sig = item.get("signal", "BUY")
-                if sig == "BUY":
+                ctype_b = str(item.get("cross_type", ""))
+                is_rc_b = bool(item.get("is_runaway_chase") or ("Runaway" in ctype_b))
+                is_eth_sq_b = bool(item.get("is_eth_tight_squeeze") or ("Tight 12H Squeeze" in ctype_b))
+                if is_eth_sq_b:
+                    header = "⚡ <b>ETH 15M TIGHT SQUEEZE BREAKOUT TRIGGERED</b>\n" if sig == "BUY" else "⚡ <b>ETH 15M TIGHT SQUEEZE BREAKDOWN TRIGGERED</b>\n"
+                elif is_rc_b:
+                    header = "⚡ <b>15M RUNAWAY CHASER TRIGGERED (BULLISH SURGE)</b>\n" if sig == "BUY" else "⚡ <b>15M RUNAWAY CHASER TRIGGERED (BEARISH DUMP)</b>\n"
+                elif "Bear Trap" in ctype_b:
+                    header = "🪤 <b>1H BEAR TRAP REVERSAL TRIGGERED</b>\n"
+                elif "Bull Trap" in ctype_b:
+                    header = "🪤 <b>1H BULL TRAP REVERSAL TRIGGERED</b>\n"
+                elif sig == "BUY":
                     header = "🚀 <b>SHORT-SQUEEZE BREAKOUT TRIGGERED (BULLISH PUMP)</b>\n"
                 else:
                     header = "🩸 <b>LONG-SQUEEZE BREAKDOWN TRIGGERED (BEARISH DUMP)</b>\n"
@@ -1886,6 +1953,7 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("🔄 <i>Checking open positions across accounts and synchronizing...</i>", parse_mode="HTML")
     async with aiohttp.ClientSession() as s:
         primary_pos = await executor.primary.get_open_positions(s)
+        primary_orders = await executor.primary.get_open_orders(s)
         target_pos = await target_acc.get_open_positions(s)
         target_orders = await target_acc.get_open_orders(s)
         
@@ -1900,7 +1968,7 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sym = executor.primary.clean_sym(p)
             if sym in target_syms:
                 continue
-            qty = abs(float(p.get("quantity") or p.get("positionAmount") or 0))
+            qty = abs(float(p.get("quantity") or p.get("holdQty") or p.get("positionAmount") or p.get("amount") or p.get("size") or 0))
             if qty <= 0:
                 continue
             pos_dir_raw = str(p.get("positionType") or p.get("positionSide") or p.get("side") or "").upper()
@@ -1909,14 +1977,27 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sl = float(p.get("stopLossPrice") or p.get("stopLoss") or 0)
             tp1 = float(p.get("takeProfitPrice") or p.get("takeProfit") or 0)
             tp2 = float(p.get("takeProfitPrice2") or 0)
+            for ord_p in primary_orders:
+                if executor.primary.clean_sym(ord_p) != sym:
+                    continue
+                st_up = str(ord_p.get("subType") or ord_p.get("linkType") or "").upper()
+                typ_up = str(ord_p.get("type") or "").upper()
+                px_o = float(ord_p.get("stopLossPrice") or ord_p.get("stopPrice") or ord_p.get("price") or 0)
+                if px_o <= 0:
+                    continue
+                if sl <= 0 and ("STOP_LOSS" in st_up or "SL" in st_up or typ_up in ("STOP_MARKET", "STOP_LIMIT", "STOP")):
+                    sl = px_o
+                elif tp1 <= 0 and (ord_p.get("placeType") == "POSITION" or ord_p.get("reduceOnly")) and typ_up == "LIMIT":
+                    tp1 = px_o
             curr_p = await fetch_live_market_price(s, sym)
             use_entry = curr_p if curr_p > 0 else entry
-            if sl == 0:
-                sl = use_entry * 1.022 if sig == "SELL" else use_entry * 0.978
-            if tp1 == 0:
-                tp1 = use_entry * 0.96 if sig == "SELL" else use_entry * 1.04
+            if sl == 0 or (sig == "BUY" and sl >= use_entry) or (sig == "SELL" and sl <= use_entry):
+                sl = use_entry * 1.015 if sig == "SELL" else use_entry * 0.985
+            if tp1 == 0 or (sig == "BUY" and tp1 <= use_entry) or (sig == "SELL" and tp1 >= use_entry):
+                risk_u = abs(use_entry - sl) or (use_entry * 0.015)
+                tp1 = use_entry - 1.5 * risk_u if sig == "SELL" else use_entry + 1.5 * risk_u
             if tp2 == 0:
-                tp2 = use_entry * 0.93 if sig == "SELL" else use_entry * 1.07
+                tp2 = tp1
             res = await target_acc.execute_signal_trade(s, sym, sig, use_entry, sl, tp1, tp2, aligned_count=4, allow_during_maintenance=True)
             synced.append(f"• <b>{sym}</b> [{sig}]: {res.get('status')} ({res.get('reason', 'OK')})")
             
@@ -2577,12 +2658,15 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
     Broadcasts a real-time status update when an active Pre-Squeeze Radar setup:
     1. FAILS (Fakeout wick rejection / lack of volume / CVD selling into breakout)
     2. INVALIDATES (Price breaches the invalidation SL structure level)
-    3. EXPIRES (4-hour coiling window elapsed without breakout)
+    3. EXPIRES (Coiling window elapsed without breakout)
 
-    Ensures complete transparency per user directive:
-    Either the order executes on breakout, OR a clear diagnostic message is dispatched!
+    Suppresses Telegram status blasts for silent background-only radars (is_broadcast=False)
+    that were never alerted to users.
     """
     symbol = radar_data.get("symbol", "")
+    if not radar_data.get("is_broadcast"):
+        logger.debug(f"Suppressing radar {status} alert for background-only symbol {symbol} (never broadcast)")
+        return
     direction = str(radar_data.get("direction", "BUY")).upper()
     trigger_entry = float(radar_data.get("trigger_entry", 0.0))
     invalidation_sl = float(radar_data.get("invalidation_sl", 0.0))
@@ -2663,7 +2747,7 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
 
 async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "") -> None:
     """
-    Sends high-priority Telegram alert when 10 consecutive SLs occur in a day,
+    Sends high-priority Telegram alert when max consecutive SLs (default 5) occur,
     pausing trading for 60 minutes.
     """
     try:
@@ -2678,9 +2762,9 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
     sym_txt = f"🪙 Trigger Coin: <b>{trigger_symbol}</b>\n" if trigger_symbol else ""
     msg = (
         f"🚨 <b>RISK CIRCUIT BREAKER TRIGGERED</b> 🚨\n\n"
-        f"⚠️ <b>10 Consecutive Stop Losses Hit in a Day!</b>\n"
+        f"⚠️ <b>{int(streak_count)} Consecutive Stop Losses Hit in a Day!</b>\n"
         f"{sym_txt}"
-        f"🛑 Consecutive Loss Streak: <b>{streak_count} Trades</b>\n\n"
+        f"🛑 Consecutive Loss Streak: <b>{int(streak_count)} Trades</b>\n\n"
         f"⏸️ <b>TRADING IS PAUSED FOR 60 MINUTES</b>\n"
         f"⏰ Trading Resumes At: <code>{resume_str}</code>\n\n"
         f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are frozen for 60 minutes. Active positions remain protected by exchange TP/SL brackets.</i>"
@@ -2702,3 +2786,180 @@ async def send_circuit_breaker_resumed_alert() -> None:
         await send_text_alert(msg)
     except Exception as e:
         logger.error(f"Failed to send circuit breaker resumed alert: {e}")
+
+
+def build_market_inactivity_message(diag: dict = None) -> str:
+    """
+    Builds a clear, data-backed Telegram update explaining why no trade executed
+    over an extended quiet market period (2.5h+) and confirming nonstop scanning.
+    """
+    import html as _html
+    from market_cache import summarize_market_regime_snapshot
+    from indicators import get_btc_shock_context
+    from state import get_all_active_radars, is_trading_paused, get_circuit_breaker_status
+
+    diag = diag or {}
+    idle_secs = max(0.0, float(diag.get("idle_secs") or 9000.0))
+    idle_hrs = int(idle_secs // 3600)
+    idle_mins = int((idle_secs % 3600) // 60)
+    idle_disp = f"{idle_hrs}h {idle_mins}m" if idle_hrs > 0 else f"{idle_mins}m"
+
+    scans_completed = int(diag.get("scans_completed") or 0)
+    pairs_scanned = int(diag.get("pairs_scanned") or 0)
+    open_pos_cnt = int(diag.get("active_open_positions") or 0)
+    rej_counts = diag.get("rejection_counts") or {}
+    samples = diag.get("recent_samples") or []
+
+    regime = summarize_market_regime_snapshot()
+    shock_ctx = get_btc_shock_context()
+    is_cb_paused, cb_rem_secs, _ = is_trading_paused()
+    cb_state = get_circuit_breaker_status()
+    active_radars = get_all_active_radars() or {}
+
+    reasons = []
+    if is_cb_paused:
+        reasons.append(
+            f"<b>Risk Circuit Breaker Pause:</b> {int(cb_state.get('consecutive_sl_count', 5))} consecutive SLs hit — "
+            f"capital shield active ({cb_rem_secs / 60:.0f}m cooldown left)."
+        )
+
+    if shock_ctx.get("active"):
+        shock_dir = _html.escape(str(shock_ctx.get("direction") or "HIGH VOL"), quote=False)
+        if shock_ctx.get("is_clean_cascade"):
+            reasons.append(
+                f"<b>BTC Volatility Shock ({shock_dir} Cascade):</b> Altcoins capped under strict exposure shield to prevent multi-SL whipsaws."
+            )
+        else:
+            reasons.append(
+                f"<b>BTC Choppy Volatility Shock ({shock_ctx.get('remaining_min', 0):.0f}m left):</b> Altcoin execution paused to avoid whipsaw stop-losses."
+            )
+
+    btc_tfs = regime.get("btc_trends") or {}
+    total_cached = int(regime.get("total_coins") or 0)
+    split_cnt = int(regime.get("htf_split_count") or 0)
+    aligned_cnt = int(regime.get("aligned_3star_count") or 0)
+    ob_cnt = int(regime.get("overbought_count") or 0)
+    os_cnt = int(regime.get("oversold_count") or 0)
+    chop_cnt = int(regime.get("choppy_adx_count") or 0)
+
+    if total_cached > 0:
+        btc_1h = _html.escape(str(btc_tfs.get("1H", "?")), quote=False)
+        btc_4h = _html.escape(str(btc_tfs.get("4H", "?")), quote=False)
+        btc_1d = _html.escape(str(btc_tfs.get("1D", "?")), quote=False)
+        if btc_1h != "?" or btc_4h != "?":
+            reasons.append(
+                f"<b>BTC Structure Split:</b> 1H <code>{btc_1h}</code> vs 4H <code>{btc_4h}</code> / 1D <code>{btc_1d}</code> "
+                f"— opposing higher timeframes."
+            )
+        if split_cnt > 0:
+            reasons.append(
+                f"<b>HTF Counter-Trend Market:</b> <code>{split_cnt}/{total_cached}</code> scanned pairs show conflicting timeframes "
+                f"(only <code>{aligned_cnt}</code> coin(s) cleanly 3★ aligned)."
+            )
+        ext_parts = []
+        if ob_cnt > 0:
+            ext_parts.append(f"<code>{ob_cnt}</code> overbought (RSI&gt;62)")
+        if os_cnt > 0:
+            ext_parts.append(f"<code>{os_cnt}</code> oversold (RSI&lt;38)")
+        if chop_cnt > 0:
+            ext_parts.append(f"<code>{chop_cnt}</code> low-trend chop (ADX&lt;20)")
+        if ext_parts:
+            reasons.append(f"<b>Overextended / Choppy Zone:</b> {', '.join(ext_parts)}.")
+
+    rej_labels = []
+    if rej_counts.get("low_stars"):
+        rej_labels.append(f"{rej_counts['low_stars']} setup(s) &lt; 3★ alignment")
+    if rej_counts.get("rsi_or_score"):
+        rej_labels.append(f"{rej_counts['rsi_or_score']} blocked by extended RSI / AI Score &lt;= 77")
+    if rej_counts.get("btc_gate"):
+        rej_labels.append(f"{rej_counts['btc_gate']} blocked by BTC Micro-Gate")
+    if rej_counts.get("funding_shield"):
+        rej_labels.append(f"{rej_counts['funding_shield']} blocked by crowded Funding Rate")
+    if rej_counts.get("risk_cap"):
+        rej_labels.append(f"{rej_counts['risk_cap']} capped by risk shield")
+
+    if rej_labels:
+        sample_txt = ""
+        if samples:
+            safe_samples = ", ".join(_html.escape(str(s), quote=False) for s in samples[:3])
+            sample_txt = f" <i>(e.g. {safe_samples})</i>"
+        reasons.append(f"<b>Quality Filters Active:</b> {', '.join(rej_labels)}{sample_txt}.")
+    elif not is_cb_paused and not shock_ctx.get("active"):
+        reasons.append(
+            "<b>No Clean Crossovers / Breakouts:</b> Market is consolidating with zero fresh high-conviction EMA crosses, "
+            "1H Squeeze breakouts, or 15M Runaway momentum."
+        )
+
+    if len(active_radars) > 0:
+        reasons.append(
+            f"<b>Coiling Watchlist Active:</b> Tracking <code>{len(active_radars)}</code> 1H Pre-Squeeze setup(s) waiting for volume breakout."
+        )
+
+    reason_bullets = "\n".join(f"• {r}" for r in reasons[:6])
+    pairs_disp = pairs_scanned or total_cached or "all Top 25+ Crypto &amp; Commodities"
+    scan_line = (
+        f"Actively scanning <b>{pairs_disp} pairs</b> every second "
+        f"(<code>{scans_completed}</code> full scans completed cleanly)."
+        if scans_completed > 0
+        else f"Actively scanning <b>{pairs_disp} pairs</b> continuously every few seconds."
+    )
+    pos_line = f"\n📌 <b>Live Open Positions:</b> <code>{open_pos_cnt}</code> active position(s) managed by TP/SL monitor." if open_pos_cnt > 0 else ""
+
+    return (
+        f"📡 <b>LIVE MARKET SCANNER UPDATE: NO NEW TRADES ({idle_disp})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏳ <b>Quiet Window:</b> No trade triggered in the last <b>{idle_disp}</b>\n"
+        f"🔍 <b>Engine Status:</b> {scan_line}{pos_line}\n\n"
+        f"📉 <b>Why Market Is Currently Unfavorable:</b>\n"
+        f"{reason_bullets}\n\n"
+        f"🛡️ <b>Strict Quality Protection:</b>\n"
+        f"We only execute clean <b>3★–4★ aligned</b> setups, verified <b>1H Squeeze Breakouts</b>, or <b>15M Runaway Momentum</b> — "
+        f"protecting capital from low-probability counter-trend traps.\n\n"
+        f"✅ <i>Scanner is running nonstop every second. As soon as favorable market alignment confirms, live trades &amp; alerts will resume automatically!</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+
+async def send_market_inactivity_notice(diag: dict = None) -> list:
+    """
+    Broadcasts the market inactivity/unfavorable-conditions notice to all users:
+    - EMA Cross & EMA Scanner Telegram channels
+    - Master Admin & all configured Shark account users
+    - Filter Bot subscribers (@Alpha_Crypto_SignalBot)
+    """
+    from config import TELEGRAM_CHAT_ID, TELEGRAM_SIGNAL_CHANNEL_ID, TELEGRAM_SCANNER_CHANNEL_ID
+    from executor import executor
+
+    msg = build_market_inactivity_message(diag)
+
+    targets = [
+        TELEGRAM_SIGNAL_CHANNEL_ID or "-1004463573705",
+        TELEGRAM_SCANNER_CHANNEL_ID or "-1004332146822",
+        str(TELEGRAM_CHAT_ID or "771305593").strip(),
+    ]
+    for acc in executor.get_all_configured_accounts():
+        acc_chat = str(getattr(acc, "telegram_chat_id", "") or "").strip()
+        if acc_chat:
+            targets.append(acc_chat)
+
+    dedup_targets = list(dict.fromkeys([t for t in targets if t]))
+    delivered = []
+    for chat_id in dedup_targets:
+        try:
+            sent = await send_text_to_chat(chat_id, msg)
+            if sent is not None:
+                delivered.append(chat_id)
+        except Exception as e_tx:
+            logger.warning(f"Failed sending market inactivity notice to {chat_id}: {e_tx}")
+
+    try:
+        from filter_bot import broadcast_market_status
+        admin_id = str(TELEGRAM_CHAT_ID or "771305593").strip()
+        sub_count = await broadcast_market_status(msg, exclude_chat_ids={admin_id})
+        if sub_count > 0:
+            delivered.append(f"filter_subs:{sub_count}")
+    except Exception as e_fb:
+        logger.warning(f"Failed broadcasting market inactivity notice to filter subscribers: {e_fb}")
+
+    logger.info(f"📢 Dispatched market inactivity update to: {delivered}")
+    return delivered

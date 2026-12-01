@@ -155,15 +155,15 @@ def get_full_watchlist():
 async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bool:
     if not tf_data: return False
 
-    # DAILY RISK CIRCUIT BREAKER: 10 consecutive SLs -> 60-min pause
+    # DAILY RISK CIRCUIT BREAKER: 5 consecutive SLs -> 60-min pause
     from state import is_trading_paused
     is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
     if is_cb_paused:
         return False
 
-    # STRICT USER DIRECTIVE: No trades of commodities, BTC, and ETH on Sat and Sunday in any case
-    from config import is_weekend_trading_blocked
-    if is_weekend_trading_blocked(symbol):
+    # Commodities & US Stocks are closed & excluded from weekend analysis/trades; BTC & ETH analyze 7 days/week.
+    from config import is_weekend_analysis_blocked
+    if is_weekend_analysis_blocked(symbol):
         logger.debug(f"WEEKEND RETEST BLOCKED: {symbol} skipped on Saturday/Sunday.")
         return False
 
@@ -180,7 +180,6 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
     retest_cands = []
     
     for tf, tf_key in tf_map.items():
-            
         try:
             df = tf_data.get(tf_key)
             if df is None or len(df) < 30: continue
@@ -193,6 +192,28 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
             ema9 = row['ema_9']
             candle_time_utc = df.index[-1]
             candle_time_ist = get_ist_time_str(candle_time_utc)
+
+            # Late-candle confirmation & volume pace ratio for crypto 1H (>= 40m) and 4H (>= 200m).
+            # Keeps Gold/commodity/stock 5M/15M scalps and 1D/1W positional timeframes untouched.
+            from market_cache import is_commodity_symbol, is_stock_symbol
+            tf_elapsed_ratio = 1.0
+            tf_upper = str(tf).upper()
+            if tf_upper in ("1H", "4H"):
+                try:
+                    c_ts = pd.Timestamp(candle_time_utc)
+                    if c_ts.tzinfo is None:
+                        c_ts = c_ts.tz_localize("UTC")
+                    else:
+                        c_ts = c_ts.tz_convert("UTC")
+                    elapsed_mins = max(0.0, (pd.Timestamp.now(tz="UTC") - c_ts).total_seconds() / 60.0)
+                    tf_total_mins = 60.0 if tf_upper == "1H" else 240.0
+                    min_late_mins = 0.50 * tf_total_mins  # Uniform 50% candle maturity (30m for 1H, 120m for 4H)
+                    if not is_stock_symbol(symbol) and elapsed_mins < min_late_mins:
+                        logger.info(f"FILTERED RETEST: {symbol} [{tf}] skipped early forming candle ({elapsed_mins:.1f}m < {min_late_mins:.0f}m needed).")
+                        continue
+                    tf_elapsed_ratio = max(0.15, min(1.0, elapsed_mins / tf_total_mins))
+                except Exception:
+                    tf_elapsed_ratio = 1.0
             
             macro_struct = "Unknown"
             try:
@@ -244,22 +265,21 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
             # Resistance Retests only occur in BEARISH trend (EMA 9 < EMA 26) rejecting downward off EMA.
             is_support = False
             is_resistance = False
+            # Strong OHLC close-in-rejection-half (lower 45% for SELL, upper 45% for BUY on HTF)
+            # avoids requiring strict body color while filtering mid-pump/mid-dump candles.
+            ohlc_rej_min = 0.35 if tf in ("5m", "15m") else 0.55
 
             if trend == "BULLISH":
                 # Price came from ABOVE the EMA and must sustain ABOVE/AT the EMA (no dumping below EMA!)
                 if prev_close >= target_ema * 0.998 and cur_close >= target_ema * 0.999:
                     lower_wick_ratio = (cur_close - row['low']) / candle_range
-                    # Strict Institutional Confirmation: Must have >= 25% lower rejection wick (buyers defending EMA)
-                    # and close in upper 65% of the candle (no selling pressure closing on lows)
-                    if lower_wick_ratio >= 0.25 and (cur_close - row['low']) >= (candle_range * 0.35):
+                    if lower_wick_ratio >= ohlc_rej_min:
                         is_support = True
             elif trend == "BEARISH":
                 # Price came from BELOW the EMA and must sustain BELOW/AT the EMA (no pumping above EMA!)
                 if prev_close <= target_ema * 1.002 and cur_close <= target_ema * 1.001:
                     upper_wick_ratio = (row['high'] - cur_close) / candle_range
-                    # Strict Institutional Confirmation: Must have >= 25% upper rejection wick (sellers defending EMA)
-                    # and close in lower 65% of the candle (no buying momentum closing on highs)
-                    if upper_wick_ratio >= 0.25 and (row['high'] - cur_close) >= (candle_range * 0.35):
+                    if upper_wick_ratio >= ohlc_rej_min:
                         is_resistance = True
 
             if is_support:
@@ -295,21 +315,23 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         logger.info(f"COOLDOWN: {symbol} {tf_label} scalp suppressed - already notified in last {cooldown_hours*60:.0f}m.")
                         continue
                 else:
-                    gold_cooldown_hours = 4.0 if is_gold_asset else 3.0
-                    if is_coin_on_cooldown(symbol, tf_label, max_hours=gold_cooldown_hours) or \
+                    # Reserve 3h global Gold lockout strictly for actually executed Shark HTF trades (set in main.py);
+                    # unexecuted/rejected Telegram alerts keep 1.0h per-TF anti-spam so Gold is not locked for 4h.
+                    htf_cooldown_hours = 1.0
+                    if is_coin_on_cooldown(symbol, tf_label, max_hours=htf_cooldown_hours) or \
                        (is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0)):
-                        logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified in the last {gold_cooldown_hours}h.")
+                        logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified/executed in cooldown window.")
                         continue
 
-                # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 4 hours on this TF, pause spam
-                if is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.015, max_hours=4.0):
+                # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 1.5 hours on this TF, pause spam
+                if is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.008, max_hours=1.5):
                     logger.info(f"PAUSED duplicate retest for {symbol} {tf_label} {sig_type} @ {retest_price:.4f}: Price within 1.5% of recent alerted level.")
                     continue
 
                 # ─── HIGH-WINRATE UPGRADES (58% WIN RATE ENGINE) ───────────────────
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
-                if tf_label == "1H":
+                if tf_label == "1H" and not is_gold_asset:
                     h4_trend = get_trend_state(tf_data.get("4H"))
                     if h4_trend and h4_trend.lower() != target_trend:
                         logger.info(f"FILTERED 1H RETEST: {symbol} {sig_type} rejected due to opposing 4H trend ({h4_trend}).")
@@ -364,16 +386,18 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
 
                 # E. SOLUTION 1 - RULE 2: BOUNCE VOLUME COMPARISON
                 # Bounce candle volume must show buyer conviction, not a low-volume drift into support
+                # Pace-normalize forming candle volume by elapsed fraction so late-bar entries aren't unfairly penalized.
                 cur_vol = float(row.get('volume', 0.0))
                 prev_vol = float(prev_row.get('volume', 0.0))
+                paced_cur_vol = cur_vol / tf_elapsed_ratio if tf_elapsed_ratio > 0 else cur_vol
                 if prev_vol > 0 and cur_vol > 0:
                     if sig_type == "BUY" and prev_row['close'] < prev_row['open']:
-                        if cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Weak Bounce Volume ({cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.60 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
                             continue
                     elif sig_type == "SELL" and prev_row['close'] > prev_row['open']:
-                        if cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Weak Rejection Volume ({cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.60 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
                             continue
 
                 # F. SOLUTION 2: BTC REAL-TIME MICRO-GATE & RELATIVE STRENGTH
@@ -382,6 +406,21 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 if not is_safe:
                     logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected by BTC Micro-Gate ({btc_reason}).")
                     continue
+
+                # G. HARD ADX >= 20 FOR ALL CRYPTO & COMMODITIES + TREND-AGE (<= 24 BARS) FOR CRYPTO 1H RETESTS
+                # Eliminates weak/sideways ADX 12-19 chop across Crypto, Gold (5M/15M/1H+), Oil, Silver & Gas.
+                adx_val_chk = (
+                    float(prev_row['adx']) if ('adx' in prev_row and not pd.isna(prev_row['adx']))
+                    else (float(row['adx']) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
+                )
+                from market_cache import is_commodity_symbol, is_stock_symbol
+                if not is_stock_symbol(symbol):
+                    if adx_val_chk < 20.0:
+                        logger.info(f"FILTERED RETEST: {symbol} {tf_label} {sig_type} rejected — Weak Trend ADX {adx_val_chk:.1f} < 20.0 (Chop).")
+                        continue
+                    if (not is_commodity_symbol(symbol)) and tf_label == "1H" and (bars_ago is None or bars_ago < 0 or bars_ago > 24):
+                        logger.info(f"FILTERED RETEST: {symbol} 1H {sig_type} rejected — Exhausted Trend ({bars_ago} bars > 24 since 1H EMA cross).")
+                        continue
 
                 sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data)
                 
@@ -415,21 +454,19 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 macd_sig_val = float(row.get('macd_signal', 0)) if 'macd_signal' in row and not pd.isna(row.get('macd_signal')) else None
 
                 # Strict RSI Retest Filter (ensures healthy pullbacks, rejects falling knives)
+                pb_ai = None
                 if cur_rsi is not None:
-                    rsi_buy_min, rsi_buy_max = (40.0, 65.0) if tf_label in ["5M", "15M"] else (42.0, 62.0)
-                    rsi_sell_min, rsi_sell_max = (35.0, 60.0) if tf_label in ["5M", "15M"] else (38.0, 58.0)
-                    rsi_out = False
-                    if sig_type == "BUY" and not (rsi_buy_min <= cur_rsi <= rsi_buy_max):
-                        rsi_out = True
-                    elif sig_type == "SELL" and not (rsi_sell_min <= cur_rsi <= rsi_sell_max):
-                        rsi_out = True
+                    from market_cache import get_healthy_rsi_bounds, is_2star_1h_4h_bull_long
+                    r_min, r_max = get_healthy_rsi_bounds(sig_type, tf_label)
+                    rsi_out = not (r_min <= cur_rsi <= r_max)
 
                     if rsi_out:
-                        # USER DIRECTIVE: If 3★ or 4★ setup with AI score > 77, bypass RSI filter!
+                        # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
                         target_trend = "bullish" if sig_type == "BUY" else "bearish"
                         al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
+                        is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
                         bypass_retest_rsi = False
-                        if al_cnt >= 3:
+                        if al_cnt >= 3 or is_2s_bull:
                             try:
                                 from signal_analyser import analyse_signal
                                 pb_ai = analyse_signal(
@@ -446,13 +483,19 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                                     tf_label=tf_label,
                                     cross_type=f"{ema_name} {action_name}",
                                 )
-                                if pb_ai.get("score", 0) > 77:
+                                rsi_within_extreme_bounds = (
+                                    (sig_type == "BUY" and cur_rsi <= 68.0) or
+                                    (sig_type == "SELL" and cur_rsi >= 32.0)
+                                )
+                                if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
                                     bypass_retest_rsi = True
-                                    logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★. Bypassing RSI filter.")
+                                    logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
+                                elif pb_ai.get("score", 0) > 77 and not rsi_within_extreme_bounds:
+                                    logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {pb_ai.get('score')}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
                             except Exception:
                                 pass
                         if not bypass_retest_rsi:
-                            logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77.")
+                            logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77 (or capped).")
                             continue
 
                 is_special = symbol in SPECIAL_LIST
@@ -481,8 +524,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 mark_sent(symbol, unified_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
                 logger.info(f"Sent {ema_name} {action_name} Alert for {symbol} {tf_label} {trend}")
                 set_coin_cooldown(symbol, tf_label)
-                if any(k in symbol.upper() for k in ["XAU", "XAUT"]) and tf_label not in ["5M", "15M"]:
-                    set_coin_cooldown(symbol)  # Global cooldown for HTF Gold only
+                # Global 3h Gold HTF cooldown is now armed in main.py ONLY when Shark trade execution succeeds.
                 
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
                 aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_trend)
@@ -492,7 +534,9 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     tf_states.get("1D", "").lower() == target_trend
                 )
 
-                retest_cands.append({
+                from market_cache import is_2star_1h_4h_bull_long
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
+                cand_dict = {
                     "symbol": symbol,
                     "signal": sig_type,
                     "entry": retest_price,
@@ -502,6 +546,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "tp": tp1,
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
+                    "is_1h_4h_bull_long": is_1h_4h_bull,
+                    "tf_states": tf_states,
                     "is_30m_early": False,
                     "is_retest": True,
                     "is_special": is_special,
@@ -517,7 +563,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "body_ratio": b_ratio,
                     "tf_label": tf_label,
                     "cross_type": f"{ema_name} {action_name}",
-                })
+                }
+                if isinstance(pb_ai, dict) and "score" in pb_ai:
+                    cand_dict["quality_score"] = int(pb_ai.get("score", 0))
+                    cand_dict["analysis"] = pb_ai
+                retest_cands.append(cand_dict)
         except Exception as e:
             logger.error(f"Error in pullback tracker for {symbol}: {e}")
     return retest_cands or False

@@ -18,13 +18,16 @@ from indicators import analyze_crossovers, get_trend_state, _compute_indicators,
 from state import (
     is_already_sent, mark_sent, get_all_signals, get_pending_trades, update_trade_outcome, 
     update_trade_progress, update_trade_sl, _parse_iso_dt, clear_all_cooldowns, clear_all_pending_backlogs,
-    is_coin_on_cooldown, set_coin_cooldown, _make_key
+    is_coin_on_cooldown, set_coin_cooldown, _make_key,
+    get_last_trade_activity_ts, record_trade_activity_ts,
+    get_last_inactivity_notice_ts, set_last_inactivity_notice_ts,
 )
 from telegram_bot import (
     send_startup_message, send_text_alert, format_price, queue_alert, flush_alerts, 
-    start_telegram_bot_service, stop_telegram_bot_service, send_text_to_chat
+    start_telegram_bot_service, stop_telegram_bot_service, send_text_to_chat,
+    send_market_inactivity_notice,
 )
-from executor import executor
+from executor import executor, round_price
 from pullback_tracker import check_symbol_pullbacks, WATCHLIST, SPECIAL_LIST
 from market_cache import update_symbol_cache
 
@@ -98,6 +101,25 @@ async def run_startup_reconciliation(session: aiohttp.ClientSession, semaphore: 
             from executor import executor
             shark_bal = await executor.get_wallet_balance_summary(session) if executor.is_configured() else ""
             pos_list = await executor.get_open_positions(session) if executor.is_configured() else []
+            # Seed last real trade timestamp from live/closed Shark history so restarts preserve quiet-market timer
+            try:
+                latest_exch_ts = get_last_trade_activity_ts()
+                for op in (pos_list or []):
+                    for f_ts in ("updatedAt", "createdAt"):
+                        dt_op = _parse_iso_dt(op.get(f_ts))
+                        if dt_op and dt_op.timestamp() > latest_exch_ts:
+                            latest_exch_ts = dt_op.timestamp()
+                if executor.is_configured():
+                    st_cl, closed_raw = await executor.primary.shark_get(session, "/v1/positions/CLOSED")
+                    if st_cl == 200 and isinstance(closed_raw, list):
+                        for cp in closed_raw[:15]:
+                            for f_ts in ("createdAt", "updatedAt"):
+                                dt_cp = _parse_iso_dt(cp.get(f_ts))
+                                if dt_cp and dt_cp.timestamp() > latest_exch_ts:
+                                    latest_exch_ts = dt_cp.timestamp()
+                record_trade_activity_ts(latest_exch_ts if latest_exch_ts > 0 else BOT_START_TIME)
+            except Exception as e_seed:
+                logger.debug(f"Could not seed last trade activity timestamp: {e_seed}")
             recon_msg = (
                 "🔄 <b>BOT RE-ACTIVATED & RECONCILED</b>\n\n"
                 f"• Time: <b>{time_str_recon}</b>\n"
@@ -163,9 +185,9 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             limit_placed_at_str = data.get("limit_placed_at") or sent_at_str
             limit_placed_at = _parse_iso_dt(limit_placed_at_str) or sent_at
 
-            # USER DIRECTIVE: Strict 30-Minute Limit Order Expiry Everywhere!
-            # If entry limit order is not filled within 30 minutes, it is cancelled.
-            limit_cutoff = limit_placed_at + timedelta(minutes=30)
+            # Use trade-specific limit expiry (45m for ETH 15M Tight Squeeze, 30m default elsewhere)
+            limit_expire_mins = float(data.get("limit_expire_mins") or 30.0)
+            limit_cutoff = limit_placed_at + timedelta(minutes=limit_expire_mins)
 
             limit_filled = data.get("limit_filled", False)
             limit_filled_at_str = data.get("limit_filled_at")
@@ -182,12 +204,12 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             raw_tp2 = float(data.get("tp2") or data.get("tp3")) if (data.get("tp2") is not None or data.get("tp3") is not None) else None
 
             if direction == "BUY":
-                tp1 = raw_tp1 if (raw_tp1 and raw_tp1 > entry) else (entry + 2.0 * risk)
-                tp2 = raw_tp2 if (raw_tp2 and raw_tp2 > tp1) else max(tp1 * 1.003, entry + 6.0 * risk)
+                tp1 = raw_tp1 if (raw_tp1 and raw_tp1 > entry) else (entry + 1.5 * risk)
+                tp2 = raw_tp2 if (raw_tp2 and raw_tp2 >= tp1) else tp1
                 tp3 = tp2
             else:
-                tp1 = raw_tp1 if (raw_tp1 and raw_tp1 < entry) else (entry - 2.0 * risk)
-                tp2 = raw_tp2 if (raw_tp2 and raw_tp2 < tp1) else min(tp1 * 0.997, entry - 6.0 * risk)
+                tp1 = raw_tp1 if (raw_tp1 and raw_tp1 < entry) else (entry - 1.5 * risk)
+                tp2 = raw_tp2 if (raw_tp2 and raw_tp2 <= tp1) else tp1
                 tp3 = tp2
 
             tp1_hit = data.get("tp1_hit", False)
@@ -202,13 +224,19 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             final_price = initial_sl
             now_utc = datetime.now(timezone.utc)
 
-            # REAL-TIME CLOCK 20-MIN EXPIRY CHECK (Does not wait for 1H candle to close!)
+            # REAL-TIME CLOCK 30-MIN EXPIRY CHECK (Does not wait for 1H candle to close!)
+            def _pos_has_qty(p_obj):
+                return bool(p_obj) and any(
+                    abs(float(p_obj.get(k) or 0)) > 0
+                    for k in ("quantity", "holdQty", "positionAmount", "amount", "size", "volume", "openQty", "posQty")
+                )
+
             if not limit_filled:
                 has_pos = False
                 if shark_order_placed:
                     from executor import executor
                     pos = await executor.get_open_position(session, symbol)
-                    if pos and float(pos.get("quantity", 0)) > 0:
+                    if _pos_has_qty(pos):
                         has_pos = True
                         limit_filled = True
                         update_trade_progress(key, limit_filled=True, limit_filled_at=now_utc.isoformat())
@@ -230,17 +258,20 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 if candle_dt.tzinfo is None:
                     candle_dt = candle_dt.replace(tzinfo=timezone.utc)
                 
-                # Rule 1: Limit Order Fill Check (Direct Shark API Check)
+                # Rule 1: Limit Order Fill Check (Direct Shark API Check for live orders; candle fill ONLY for paper)
                 if not limit_filled:
                     has_pos = False
                     if shark_order_placed:
                         from executor import executor
                         pos = await executor.get_open_position(session, symbol)
-                        if pos and float(pos.get("quantity", 0)) > 0:
+                        if _pos_has_qty(pos):
                             has_pos = True
                     
-                    if has_pos or (direction == "BUY" and row['low'] <= entry and candle_dt <= limit_cutoff) or \
-                       (direction == "SELL" and row['high'] >= entry and candle_dt <= limit_cutoff):
+                    candle_touched = (not shark_order_placed) and (
+                        (direction == "BUY" and row['low'] <= entry and candle_dt <= limit_cutoff)
+                        or (direction == "SELL" and row['high'] >= entry and candle_dt <= limit_cutoff)
+                    )
+                    if has_pos or candle_touched:
                         limit_filled = True
                         limit_filled_at_dt = candle_dt
                         limit_filled_at_str = candle_dt.isoformat()
@@ -257,10 +288,10 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                     else:
                         continue
 
-                # Rule 4: 18-Hour Time-Based Expiration Gate (from fill time)
+                # Rule 4: 18-Hour Time-Based Expiration Gate (Paper simulation only; Shark live uses authoritative 20H timeout)
                 fill_dt = limit_filled_at_dt or limit_placed_at
                 expire_cutoff = fill_dt + timedelta(hours=18)
-                if candle_dt > expire_cutoff:
+                if (not shark_order_placed) and candle_dt > expire_cutoff:
                     if tp2_hit:
                         outcome = "TP2_EXIT"
                     elif tp1_hit:
@@ -298,22 +329,15 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                         final_price = cur_sl
                         break
 
-                    # 2. Check TP1 Hit (70% profit booked -> move SL to +0.4R profit lock)
+                    # 2. Check TP1 Hit (Unified 100% Full Exit at TP1)
                     if not tp1_hit and row['high'] >= tp1:
                         tp1_hit = True
+                        tp2_hit = True
                         tp1_hit_at_dt = candle_dt
                         tp1_hit_at_str = tp1_hit_at_dt.isoformat()
-                        update_trade_progress(key, tp1_hit=True, be_hit=True, new_sl=profit_lock_sl, tp1_hit_at=tp1_hit_at_str)
-                        cur_sl = profit_lock_sl
-
-                    # 3. Check TP2 Hit (30% Remaining Runner -> FULL WIN)
-                    if tp1_hit and not tp2_hit and row['high'] >= tp2:
-                        tp2_hit = True
-                        tp2_hit_at_dt = candle_dt
-                        tp2_hit_at_str = tp2_hit_at_dt.isoformat()
-                        update_trade_progress(key, tp2_hit=True, new_sl=tp1, tp2_hit_at=tp2_hit_at_str)
+                        update_trade_progress(key, tp1_hit=True, tp2_hit=True, new_sl=tp1, tp1_hit_at=tp1_hit_at_str, tp2_hit_at=tp1_hit_at_str)
                         outcome = "WIN"
-                        final_price = tp2
+                        final_price = tp1
                         break
 
                 elif direction == "SELL":
@@ -323,22 +347,15 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                         final_price = cur_sl
                         break
 
-                    # 2. Check TP1 Hit (70% profit booked -> move SL to +0.4R profit lock)
+                    # 2. Check TP1 Hit (Unified 100% Full Exit at TP1)
                     if not tp1_hit and row['low'] <= tp1:
                         tp1_hit = True
+                        tp2_hit = True
                         tp1_hit_at_dt = candle_dt
                         tp1_hit_at_str = tp1_hit_at_dt.isoformat()
-                        update_trade_progress(key, tp1_hit=True, be_hit=True, new_sl=profit_lock_sl, tp1_hit_at=tp1_hit_at_str)
-                        cur_sl = profit_lock_sl
-
-                    # 3. Check TP2 Hit (30% Remaining Runner -> FULL WIN)
-                    if tp1_hit and not tp2_hit and row['low'] <= tp2:
-                        tp2_hit = True
-                        tp2_hit_at_dt = candle_dt
-                        tp2_hit_at_str = tp2_hit_at_dt.isoformat()
-                        update_trade_progress(key, tp2_hit=True, new_sl=tp1, tp2_hit_at=tp2_hit_at_str)
+                        update_trade_progress(key, tp1_hit=True, tp2_hit=True, new_sl=tp1, tp1_hit_at=tp1_hit_at_str, tp2_hit_at=tp1_hit_at_str)
                         outcome = "WIN"
-                        final_price = tp2
+                        final_price = tp1
                         break
 
             if not limit_filled and now_utc > limit_cutoff:
@@ -366,21 +383,24 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
         except Exception as e:
             logger.error(f"Error resolving {key}: {e}")
 
-async def process_symbol_async(session, symbol, semaphore, tf_data=None):
+async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_ctx=None):
     try:
         from state import is_already_sent, mark_sent
         from pullback_tracker import SPECIAL_LIST
+        from market_cache import is_commodity_symbol, is_stock_symbol
+        in_crypto_shock = bool(
+            shock_ctx and shock_ctx.get("active")
+            and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol)
+        )
         
         if tf_data is None:
             tf_data = await fetch_all_timeframes_async(session, symbol, semaphore)
         if not tf_data: return 0
 
-        # Weekend Commodity & Stock Suppression Rule (Commodities & US Equities closed on Sat/Sun IST)
-        # BTC and ETH are crypto 24/7 and fully ACTIVE on weekends per user directive.
-        # STRICT USER DIRECTIVE: No trades of commodities, BTC, and ETH on Sat and Sunday in any case
-        from config import is_weekend_trading_blocked
-        if is_weekend_trading_blocked(symbol):
-            logger.info(f"WEEKEND TRADING PAUSED: {symbol} skipped — zero trades for commodities, BTC, and ETH on Saturday/Sunday.")
+        # Weekend Analysis Suppression: Commodities & US Equities closed Sat/Sun; BTC & ETH analyze 7 days/week.
+        from config import is_weekend_analysis_blocked, is_btc_or_eth_symbol, is_eth_symbol
+        if is_weekend_analysis_blocked(symbol):
+            logger.info(f"WEEKEND ANALYSIS PAUSED: {symbol} skipped — commodities and US stocks closed on Saturday/Sunday.")
             return 0
 
         from telegram_bot import TF_ORDER
@@ -399,9 +419,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
         from config import ALLOWED_15M_COINS
             
         # -- 0. DEDICATED SQUEEZE BREAKOUT ENGINE (Completely decoupled from EMA Crossovers) --
-        # Evaluates on 1H (Institutional 1H TF and above per User Directive): checks verified coiling radar breakout + CVD confirmation
+        # Paused for crypto during active BTC Volatility Shock to avoid multi-coin whipsaw SLs.
         df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-        if df_1h is not None and len(df_1h) >= 25:
+        if (not in_crypto_shock) and df_1h is not None and len(df_1h) >= 25:
             try:
                 # 1. STRICT CANDLE FRESHNESS GATE: Must be freshly completed 1H candle (within 1 hour)
                 candle_dt = df_1h.index[-2]
@@ -419,8 +439,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                     candle_ts = str(df_1h.index[-2])
 
                     range_width_pct = (range_high - range_low) / max(range_low, 1e-8)
-                    # Valid consolidation range is 0.8% to 8.5% (prevents wild swinging chop from qualifying)
-                    is_valid_consolidation = (0.008 <= range_width_pct <= 0.085)
+                    is_btc_eth_1h = is_btc_or_eth_symbol(symbol)
+                    # BTC & ETH 1H Squeeze requires tighter 0.6%-4.5% box compression (Alts/Commodities keep 0.8%-8.5%)
+                    is_valid_consolidation = (0.006 <= range_width_pct <= 0.045) if is_btc_eth_1h else (0.008 <= range_width_pct <= 0.085)
 
                     from state import get_active_radar, mark_radar_triggered
                     from fetcher import fetch_futures_microstructure_async
@@ -460,8 +481,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
 
                     # ─────────────────────────────────────────────────────────────
                     # DUAL ENGINE: BRANCH A — SFP / LIQUIDITY SWEEP REVERSAL ENGINE
+                    # Disabled across ALL crypto per 120d/41d backtest (-41R BTC/ETH, -30R Alts); Commodities only.
                     # ─────────────────────────────────────────────────────────────
-                    if is_valid_consolidation:
+                    if is_valid_consolidation and is_commodity_symbol(symbol):
                         # 1. BEAR TRAP REVERSAL (Support Sweep + Reclaim -> BUY):
                         if c_low < range_low:
                             sweep_depth_pct = ((range_low - c_low) / range_low) * 100.0
@@ -487,7 +509,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                 logger.info(f"🎯 DETECTED 1H BULL TRAP: {symbol} swept {sweep_depth_pct:.2f}% above resistance, rejected with {upper_wick_ratio:.1%} upper wick (RSI {sq_rsi:.1f}). SELL Reversal Activated!")
 
                     # ─────────────────────────────────────────────────────────────
-                    # DUAL ENGINE: BRANCH B — CONTINUATION BREAKDOWN / BREAKOUT CHASER
+                    # DUAL ENGINE: BRANCH B — PRE-SQUEEZE RADAR (V2: Candle-Close Inv, 6h Window, 1H+4H Align, Retest-Only 2.2R)
                     # ─────────────────────────────────────────────────────────────
                     if not sq_signal:
                         # MODE A: Dedicated Pre-Squeeze Radar (Continuous Lifecycle Tracking)
@@ -496,15 +518,15 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                             radar_invalidation = float(radar_entry.get('invalidation_sl', 0.0))
                             radar_dir = str(radar_entry.get('direction', '')).upper()
 
-                            # 1. Structure Invalidation Check:
+                            # 1. Confirmed 1H Candle-Close Invalidation Check (liquidity sweep wicks do NOT kill active coil):
                             is_invalidated = False
                             invalidation_reason = ""
-                            if radar_dir == 'BUY' and radar_invalidation > 0 and (c_low <= radar_invalidation or candle_close <= radar_invalidation):
+                            if radar_dir == 'BUY' and radar_invalidation > 0 and candle_close <= radar_invalidation:
                                 is_invalidated = True
-                                invalidation_reason = f"Price breached below support invalidation SL ({format_price(radar_invalidation, symbol)}). Coiling structure collapsed."
-                            elif radar_dir == 'SELL' and radar_invalidation > 0 and (c_high >= radar_invalidation or candle_close >= radar_invalidation):
+                                invalidation_reason = f"1H candle closed below support invalidation SL ({format_price(radar_invalidation, symbol)})."
+                            elif radar_dir == 'SELL' and radar_invalidation > 0 and candle_close >= radar_invalidation:
                                 is_invalidated = True
-                                invalidation_reason = f"Price breached above resistance invalidation SL ({format_price(radar_invalidation, symbol)}). Coiling structure collapsed."
+                                invalidation_reason = f"1H candle closed above resistance invalidation SL ({format_price(radar_invalidation, symbol)})."
 
                             if is_invalidated:
                                 from state import mark_radar_invalidated
@@ -514,7 +536,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                 logger.info(f"🛑 RADAR INVALIDATED for {symbol}: {invalidation_reason}")
                                 has_radar = False
 
-                            # 2. 4-Hour Expiration Check (use immutable first_detected_at so re-coiling doesn't reset the timer):
+                            # 2. 6-Hour Expiration Check (use immutable first_detected_at so re-coiling doesn't reset the timer):
                             if has_radar:
                                 created_str = radar_entry.get("first_detected_at") or radar_entry.get("created_at")
                                 if created_str:
@@ -522,64 +544,73 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                         created_dt = datetime.fromisoformat(created_str)
                                         if created_dt.tzinfo is None:
                                             created_dt = created_dt.replace(tzinfo=timezone.utc)
-                                        if (datetime.now(timezone.utc) - created_dt).total_seconds() > 14400:
+                                        if (datetime.now(timezone.utc) - created_dt).total_seconds() > 21600:
                                             from state import mark_radar_expired
                                             from telegram_bot import send_radar_status_update
-                                            exp_reason = "4 hours elapsed without breakout trigger. Consolidation lost momentum."
+                                            exp_reason = "6 hours elapsed without breakout close. Consolidation lost momentum."
                                             mark_radar_expired(symbol)
                                             await send_radar_status_update(radar_entry, status="EXPIRED", reason=exp_reason, candle_close=candle_close)
-                                            logger.info(f"⏱️ RADAR EXPIRED for {symbol} after 4h coiling window.")
+                                            logger.info(f"⏱️ RADAR EXPIRED for {symbol} after 6h coiling window.")
                                             has_radar = False
                                     except Exception:
                                         pass
 
-                            # 3. Breakout vs Fakeout Rejection Check:
+                            # 3. Confirmed Close Breakout Check (pre-close wicks keep WATCHING alive within 6h window):
                             if has_radar:
-                                attempted_breakout = False
-                                if radar_dir == 'BUY' and (c_high >= radar_trigger or candle_close >= radar_trigger):
-                                    attempted_breakout = True
-                                elif radar_dir == 'SELL' and (c_low <= radar_trigger or candle_close <= radar_trigger):
-                                    attempted_breakout = True
-
-                                if attempted_breakout:
-                                    if radar_dir == 'BUY' and candle_close >= (radar_trigger or (range_high * 1.002)):
+                                if radar_dir == 'BUY':
+                                    if candle_close >= (radar_trigger or (range_high * 1.001)):
                                         sq_signal = 'BUY'
-                                    elif radar_dir == 'SELL' and candle_close <= (radar_trigger or (range_low * 0.998)):
+                                    elif c_high >= radar_trigger:
+                                        logger.info(f"🕯️ PRE-CLOSE WICK PROBE for {symbol} BUY ({format_price(c_high, symbol)} -> close {format_price(candle_close, symbol)}) — keeping radar WATCHING.")
+                                elif radar_dir == 'SELL':
+                                    if candle_close <= (radar_trigger or (range_low * 0.999)):
                                         sq_signal = 'SELL'
-                                    else:
-                                        # Wicked past trigger, but closed back inside!
-                                        wick_p = c_high if radar_dir == 'BUY' else c_low
-                                        fail_reason = (
-                                            f"Price wicked to {format_price(wick_p, symbol)} beyond trigger "
-                                            f"({format_price(radar_trigger, symbol)}), but closed back inside range at "
-                                            f"{format_price(candle_close, symbol)}. Fakeout wick rejection!"
-                                        )
-                                        from state import mark_radar_failed
-                                        from telegram_bot import send_radar_status_update
-                                        mark_radar_failed(symbol, fail_reason)
-                                        await send_radar_status_update(radar_entry, status="FAILED", reason=fail_reason, candle_close=candle_close)
-                                        logger.info(f"⚠️ RADAR FAILED (Fakeout): {symbol} — {fail_reason}")
-                                        has_radar = False
+                                    elif c_low <= radar_trigger:
+                                        logger.info(f"🕯️ PRE-CLOSE WICK PROBE for {symbol} SELL ({format_price(c_low, symbol)} -> close {format_price(candle_close, symbol)}) — keeping radar WATCHING.")
 
-                        # MODE B: Direct Multi-Hour Consolidation Breakdown / Breakout
-                        # User Directive: Short Squeezes & Long Squeezes are genuine breakout moves;
-                        # they must NOT be blocked by counter HTF trend!
+                        # MODE B: Direct Multi-Hour Consolidation Breakdown / Breakout (Requires 1H+4H Alignment & Tight BB Pinch)
                         elif is_valid_consolidation:
-                            if candle_close <= (range_low * 0.998):
-                                sq_signal = 'SELL'
-                            elif candle_close >= (range_high * 1.002):
-                                sq_signal = 'BUY'
+                            bb_mid_1h = float(df_1h['close'].iloc[-21:-1].mean()) if len(df_1h) >= 21 else 0.0
+                            bb_std_1h = float(df_1h['close'].iloc[-21:-1].std()) if len(df_1h) >= 21 else 0.0
+                            bb_w_1h = ((4.0 * bb_std_1h) / bb_mid_1h * 100.0) if bb_mid_1h > 0 else 99.0
+                            h1_tr_b = str(tf_states.get("1H", "")).lower()
+                            h4_tr_b = str(tf_states.get("4H", "")).lower()
+                            d1_tr_b = str(tf_states.get("1D", "")).lower()
+                            if bb_w_1h <= 4.5:
+                                d1_ok_sell = (not is_btc_eth_1h) or (d1_tr_b == "bearish")
+                                d1_ok_buy = (not is_btc_eth_1h) or (d1_tr_b == "bullish")
+                                if candle_close <= (range_low * 0.998) and h1_tr_b == "bearish" and h4_tr_b == "bearish" and d1_ok_sell:
+                                    sq_signal = 'SELL'
+                                elif candle_close >= (range_high * 1.002) and h1_tr_b == "bullish" and h4_tr_b == "bullish" and d1_ok_buy:
+                                    sq_signal = 'BUY'
+
+                        # Extra guard for BTC/ETH Stage-1 Radar triggers: ensure tight box + BB/TTM pinch + 4H+1D alignment
+                        if sq_signal and is_btc_eth_1h:
+                            target_tr_1h = "bullish" if sq_signal == "BUY" else "bearish"
+                            h4_cur = str(tf_states.get("4H", "")).lower()
+                            d1_cur = str(tf_states.get("1D", "")).lower()
+                            bb_mid_chk = float(df_1h['close'].iloc[-21:-1].mean()) if len(df_1h) >= 21 else 0.0
+                            bb_std_chk = float(df_1h['close'].iloc[-21:-1].std()) if len(df_1h) >= 21 else 0.0
+                            bb_w_chk = ((4.0 * bb_std_chk) / bb_mid_chk * 100.0) if bb_mid_chk > 0 else 99.0
+                            if not is_valid_consolidation:
+                                logger.info(f"FILTERED BTC/ETH 1H SQUEEZE: {symbol} box {range_width_pct:.2%} outside [0.6%-4.5%].")
+                                sq_signal = None
+                            elif bb_w_chk > 4.5:
+                                logger.info(f"FILTERED BTC/ETH 1H SQUEEZE: {symbol} BB width {bb_w_chk:.2f}% > 4.50%.")
+                                sq_signal = None
+                            elif h4_cur != target_tr_1h or d1_cur != target_tr_1h:
+                                logger.info(f"FILTERED BTC/ETH 1H SQUEEZE: {symbol} {sq_signal} misaligned with 4H={h4_cur} / 1D={d1_cur}.")
+                                sq_signal = None
 
                         if sq_signal:
-                            # Chaser Validation Rules (Responsive triggers for pre-vetted Radar setups):
+                            from market_cache import get_healthy_rsi_bounds
+                            sq_r_min, sq_r_max = get_healthy_rsi_bounds(sq_signal, "1H", setup_kind="squeeze")
                             req_body = 0.35 if has_radar else 0.45
                             fail_reason = None
                             if body_ratio < req_body:
                                 fail_reason = f"Candle body ratio {body_ratio:.1%} < {req_body:.0%} (Weak expansion / long wick trap)."
-                            elif sq_signal == 'BUY' and (sq_rsi > (85.0 if has_radar else 78.0) or sq_rsi < (35.0 if has_radar else 42.0)):
-                                fail_reason = f"RSI {sq_rsi:.1f} outside healthy momentum (has_radar={has_radar})."
-                            elif sq_signal == 'SELL' and (sq_rsi < (15.0 if has_radar else 22.0) or sq_rsi > (65.0 if has_radar else 58.0)):
-                                fail_reason = f"RSI {sq_rsi:.1f} outside healthy momentum (has_radar={has_radar})."
+                            elif not (sq_r_min <= sq_rsi <= sq_r_max):
+                                fail_reason = f"RSI {sq_rsi:.1f} outside unified squeeze bounds [{sq_r_min:g}, {sq_r_max:g}]."
                             elif sq_signal == 'BUY' and upper_wick_ratio > (0.45 if has_radar else 0.38):
                                 fail_reason = f"Upper rejection wick {upper_wick_ratio:.1%} > {'45%' if has_radar else '38%'} (Shooting star / whale trap)."
                             elif sq_signal == 'SELL' and lower_wick_ratio > (0.45 if has_radar else 0.38):
@@ -590,12 +621,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                             if fail_reason:
                                 logger.info(f"FILTERED 1H CHASER: {symbol} rejected — {fail_reason}")
                                 sq_signal = None
-                                if has_radar:
-                                    from state import mark_radar_failed
-                                    from telegram_bot import send_radar_status_update
-                                    mark_radar_failed(symbol, fail_reason)
-                                    await send_radar_status_update(radar_entry, status="FAILED", reason=fail_reason, candle_close=candle_close)
-                                    has_radar = False
 
                     if sq_signal:
                         from market_cache import is_btc_safe_for_altcoins
@@ -603,13 +628,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                         if not is_safe:
                             logger.info(f"FILTERED 1H SIGNAL: {symbol} {sq_signal} rejected by BTC Micro-Gate ({btc_reason}).")
                             sq_signal = None
-                            if has_radar:
-                                from state import mark_radar_failed
-                                from telegram_bot import send_radar_status_update
-                                btc_fail = f"BTC Micro-Gate safety block: {btc_reason} (Market crash risk)."
-                                mark_radar_failed(symbol, btc_fail)
-                                await send_radar_status_update(radar_entry, status="FAILED", reason=btc_fail, candle_close=candle_close)
-                                has_radar = False
 
                         # Breakout Freshness Guard: Reject historical signals older than 65 minutes
                         if sq_signal and candle_ts:
@@ -620,7 +638,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
 
                         unique_sq_key = f"1H_TrapReversal_{trap_direction}_{candle_ts}" if is_trap_reversal else (f"1H_RangeBreak_{sq_signal}_{candle_ts}" if not has_radar else f"1H_SqueezeBreakout_{sq_signal}_{candle_ts}")
                         if sq_signal and not is_already_sent(symbol, unique_sq_key, sq_signal, candle_ts):
-                            micro_1h = await fetch_futures_microstructure_async(session, symbol, sq_signal, df=df_1h)
+                            micro_1h = await fetch_futures_microstructure_async(session, symbol, sq_signal, df=df_1h, closed_only=True)
                             cvd_metrics = micro_1h.get("cvd_metrics", {})
                             cvd_aligned = cvd_metrics.get("is_aligned", True)
                             
@@ -636,7 +654,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bear trap risk {risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
                                         tp1 = round_price(symbol, entry + (target_r * risk))
-                                        tp2 = round_price(symbol, entry + (2.2 * risk))
+                                        tp2 = tp1
                                         cross_type = "🚀 1H Bear Trap Reversal (Short Squeeze Bounce + SFP ✅)"
                                     else:
                                         entry = round_price(symbol, candle_close)
@@ -646,71 +664,57 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bull trap risk {risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
                                         tp1 = round_price(symbol, entry - (target_r * risk))
-                                        tp2 = round_price(symbol, entry - (2.2 * risk))
+                                        tp2 = tp1
                                         cross_type = "🩸 1H Bull Trap Reversal (Long Squeeze Flush + SFP ✅)"
                                 else:
-                                    # DUAL-MODE HYBRID CONTINUATION ENGINE:
-                                    # 1. WATERFALL MOMENTUM CHASE: If extreme volume (>= 2.0x SMA), solid body (>= 58%),
-                                    #    and strong CVD delta alignment exist, CHASE IMMEDIATELY at candle close so the big dump is NEVER missed!
-                                    # 2. DISCIPLINED RETEST LIMIT: In normal/moderate volume, place a resting LIMIT order at range boundary
-                                    #    to avoid buying top / selling bottom and completely eliminate fakeout wick losses.
+                                    # RETEST-ONLY LIMIT DISCIPLINE (V2): Never market-chase late 1H squeeze spikes;
+                                    # always place disciplined retest limit at frozen box boundary + max(1%, 1*ATR) SL floor!
                                     target_r = 2.2
-                                    is_waterfall_rush = (
-                                        vol_20_sma > 0 and 
-                                        breakout_vol >= (2.0 * vol_20_sma) and 
-                                        body_ratio >= 0.58 and
-                                        cvd_aligned
-                                    )
+                                    box_hi_ref = float(radar_entry.get("range_high") or range_high) if has_radar else range_high
+                                    box_lo_ref = float(radar_entry.get("range_low") or range_low) if has_radar else range_low
+                                    sl_floor = max(candle_close * 0.010, atr_1h)
 
                                     if sq_signal == 'BUY':
-                                        retest_target = range_high * 1.0015
-                                        if is_waterfall_rush:
-                                            # Immediate market chase — explosive rally in progress
-                                            entry = candle_close
-                                            logger.info(f"⚡ WATERFALL BREAKOUT RUSH: {symbol} Vol {breakout_vol/vol_20_sma:.1f}x SMA, Body {body_ratio:.1%} -> Immediate chase @ {entry}")
-                                        else:
-                                            # Disciplined pullback tap limit entry
-                                            entry = retest_target if candle_close > retest_target * 1.002 else min(candle_close, retest_target)
-                                            logger.info(f"🎯 RETEST LIMIT DISCIPLINE: {symbol} Normal volume -> Limit entry waiting at retest {entry}")
+                                        retest_target = box_hi_ref * 1.0015
+                                        entry = round_price(symbol, retest_target if candle_close > retest_target * 1.002 else min(candle_close, retest_target))
+                                        logger.info(f"🎯 1H SQUEEZE RETEST LIMIT (V2): {symbol} BUY limit @ {entry} (box high {box_hi_ref})")
 
-                                        sl = float(df_1h['low'].iloc[-4:].min()) * 0.998
+                                        sl = float(df_1h['low'].iloc[-5:-1].min()) * 0.998
                                         if ema_26_1h:
                                             sl = min(sl, ema_26_1h - (0.25 * atr_1h))
-                                        # Max Risk Clamp: Prevent SL from exceeding 2.5% on 10x leverage
+                                        if (entry - sl) < sl_floor:
+                                            sl = entry - sl_floor
                                         if entry and sl and (entry - sl) > (candle_close * 0.025):
-                                            sl = round_price(symbol, entry - (candle_close * 0.025))
+                                            sl = entry - (candle_close * 0.025)
+                                        sl = round_price(symbol, sl)
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
                                         tp1 = round_price(symbol, entry + (target_r * risk))
-                                        tp2 = round_price(symbol, entry + (3.2 * risk))
-                                        cross_type = "🚀 1H Waterfall Breakout (Momentum Rush + CVD ✅)" if is_waterfall_rush else ("🚀 1H Range Breakout (Volume Expansion + CVD ✅)" if not has_radar else "🚀 1H Short-Squeeze Breakout (Retest Bounce + CVD ✅)")
+                                        tp2 = tp1
+                                        cross_type = "🚀 1H Range Breakout (Volume Expansion + CVD ✅)" if not has_radar else "🚀 1H Short-Squeeze Breakout (Retest Limit + CVD ✅)"
                                     else:
-                                        retest_target = range_low * 0.9985
-                                        if is_waterfall_rush:
-                                            # Immediate market chase — panic waterfall dump in progress
-                                            entry = candle_close
-                                            logger.info(f"⚡ WATERFALL BREAKDOWN RUSH: {symbol} Vol {breakout_vol/vol_20_sma:.1f}x SMA, Body {body_ratio:.1%} -> Immediate chase @ {entry}")
-                                        else:
-                                            # Disciplined pullback tap limit entry
-                                            entry = retest_target if candle_close < retest_target * 0.998 else max(candle_close, retest_target)
-                                            logger.info(f"🎯 RETEST LIMIT DISCIPLINE: {symbol} Normal volume -> Limit entry waiting at retest {entry}")
+                                        retest_target = box_lo_ref * 0.9985
+                                        entry = round_price(symbol, retest_target if candle_close < retest_target * 0.998 else max(candle_close, retest_target))
+                                        logger.info(f"🎯 1H SQUEEZE RETEST LIMIT (V2): {symbol} SELL limit @ {entry} (box low {box_lo_ref})")
 
-                                        sl = float(df_1h['high'].iloc[-4:].max()) * 1.002
+                                        sl = float(df_1h['high'].iloc[-5:-1].max()) * 1.002
                                         if ema_26_1h:
                                             sl = max(sl, ema_26_1h + (0.25 * atr_1h))
-                                        # Max Risk Clamp: Prevent SL from exceeding 2.5% on 10x leverage
+                                        if (sl - entry) < sl_floor:
+                                            sl = entry + sl_floor
                                         if entry and sl and (sl - entry) > (candle_close * 0.025):
-                                            sl = round_price(symbol, entry + (candle_close * 0.025))
+                                            sl = entry + (candle_close * 0.025)
+                                        sl = round_price(symbol, sl)
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * 0.015)
                                         tp1 = round_price(symbol, entry - (target_r * risk))
-                                        tp2 = round_price(symbol, entry - (3.2 * risk))
-                                        cross_type = "🩸 1H Waterfall Breakdown (Momentum Rush + CVD ✅)" if is_waterfall_rush else ("🩸 1H Range Breakdown (Volume Expansion + CVD ✅)" if not has_radar else "🩸 1H Long-Squeeze Breakdown (Retest Bounce + CVD ✅)")
+                                        tp2 = tp1
+                                        cross_type = "🩸 1H Range Breakdown (Volume Expansion + CVD ✅)" if not has_radar else "🩸 1H Long-Squeeze Breakdown (Retest Limit + CVD ✅)"
 
                                 if sq_signal:
                                     dyn_sl = sl
                                     rr1 = target_r
-                                    rr2 = 2.2 if is_trap_reversal else 3.2
-                                    lbl1 = f"{target_r}R Target"
-                                    lbl2 = f"{rr2}R Extended"
+                                    rr2 = target_r
+                                    lbl1 = f"{target_r}R Target (100% Exit)"
+                                    lbl2 = lbl1
 
                                     from telegram_bot import queue_alert
                                     sq_queued = await queue_alert(
@@ -733,11 +737,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                         is_dedicated_squeeze=True,
                                         is_trap_reversal=is_trap_reversal
                                     )
+                                    auto_be_1h = 1.2 if (is_btc_eth_1h and not is_trap_reversal) else 0.0
                                     if sq_queued:
-                                        mark_sent(symbol, unique_sq_key, sq_signal, candle_ts, entry=entry, sl=dyn_sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r)
+                                        mark_sent(symbol, unique_sq_key, sq_signal, candle_ts, entry=entry, sl=dyn_sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r, auto_be_r=auto_be_1h)
                                         if has_radar:
                                             mark_radar_triggered(symbol)
-                                        logger.info(f"💥 DEDICATED 1H BREAKOUT/BREAKDOWN/REVERSAL TRIGGERED for {symbol} ({sq_signal}) @ {entry} (Target: {target_r}R = {tp1})")
+                                        logger.info(f"💥 DEDICATED 1H BREAKOUT/BREAKDOWN/REVERSAL TRIGGERED for {symbol} ({sq_signal}) @ {entry} (Target: {target_r}R = {tp1}, AutoBE={auto_be_1h}R)")
 
                                         # AUTO-TRADING ENROLLMENT:
                                         # Capture 1H Squeeze Breakout / Reversal candidate for Shark Exchange execution
@@ -750,6 +755,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                             "tp2": tp2,
                                             "tp": tp1,
                                             "target_r": target_r,
+                                            "auto_be_r": auto_be_1h,
                                             "aligned_count": 4,  # High-conviction verified setup with CVD + volume
                                             "is_3_htf_aligned": True,
                                             "is_30m_early": False,
@@ -762,24 +768,285 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                                             "rsi": sq_rsi,
                                         }
                             elif has_radar:
-                                cvd_fail = "Whale CVD Divergence: Aggressive delta selling detected during breakout candle."
-                                logger.info(f"FILTERED 1H SQUEEZE: {symbol} — {cvd_fail}")
-                                from state import mark_radar_failed
-                                from telegram_bot import send_radar_status_update
-                                mark_radar_failed(symbol, cvd_fail)
-                                await send_radar_status_update(radar_entry, status="FAILED", reason=cvd_fail, candle_close=candle_close)
-                                has_radar = False
+                                logger.info(f"FILTERED 1H SQUEEZE CVD: {symbol} — waiting on closed candle CVD alignment (radar stays WATCHING).")
             except Exception as e_sq_eng:
-                logger.debug(f"Squeeze engine error for {symbol}: {e_sq_eng}")
+                logger.warning(f"Squeeze engine error for {symbol}: {e_sq_eng}", exc_info=True)
+
+        # -- 0B. 15M 8H-BREAKOUT RUNAWAY CHASE ENGINE (Wide 1H ATR SL, 2.2R) --
+        # Catches fast 1-way runaway pumps/dumps on 15M aligned with 1H+4H+BTC (1H ADX>=22, >=1.8x Vol, >=50% Body).
+        rc_candidate = None
+        df_15m_rc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
+        if df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
+            try:
+                from state import is_coin_on_cooldown, set_coin_cooldown
+                c15_dt = df_15m_rc.index[-2]
+                if hasattr(c15_dt, "tzinfo") and c15_dt.tzinfo is None:
+                    c15_dt = c15_dt.replace(tzinfo=timezone.utc)
+                elif not hasattr(c15_dt, "tzinfo"):
+                    c15_dt = pd.to_datetime(c15_dt, utc=True)
+
+                secs_15 = (datetime.now(timezone.utc) - c15_dt).total_seconds()
+                if 0 <= secs_15 <= 1020 and not is_coin_on_cooldown(symbol, "15M_RUNAWAY", max_hours=2.0):
+                    from indicators import _compute_indicators
+                    df_15m_ind = _compute_indicators(df_15m_rc)
+                    df_1h_ind_rc = _compute_indicators(df_1h)
+
+                    d15_hi = float(df_15m_rc['high'].iloc[-34:-2].max())
+                    d15_lo = float(df_15m_rc['low'].iloc[-34:-2].min())
+                    c15_open = float(df_15m_rc['open'].iloc[-2])
+                    c15_high = float(df_15m_rc['high'].iloc[-2])
+                    c15_low = float(df_15m_rc['low'].iloc[-2])
+                    c15_close = float(df_15m_rc['close'].iloc[-2])
+                    c15_vol = float(df_15m_rc['volume'].iloc[-2])
+                    vol_sma_15 = float(df_15m_rc['volume'].iloc[-22:-2].mean()) if len(df_15m_rc) >= 22 else c15_vol
+                    body_15 = abs(c15_close - c15_open) / max(c15_high - c15_low, 1e-8)
+                    rsi_15_rc = float(df_15m_ind['rsi'].iloc[-2]) if 'rsi' in df_15m_ind and not pd.isna(df_15m_ind['rsi'].iloc[-2]) else 50.0
+                    adx_1h_rc = float(df_1h_ind_rc['adx'].iloc[-2]) if 'adx' in df_1h_ind_rc and not pd.isna(df_1h_ind_rc['adx'].iloc[-2]) else 0.0
+                    atr_1h_rc = float(df_1h_ind_rc['atr'].iloc[-2]) if 'atr' in df_1h_ind_rc and not pd.isna(df_1h_ind_rc['atr'].iloc[-2]) else (c15_close * 0.01)
+
+                    h1_tr_rc = str(tf_states.get("1H", "")).lower()
+                    h4_tr_rc = str(tf_states.get("4H", "")).lower()
+                    rc_signal = None
+
+                    if adx_1h_rc >= 22.0 and vol_sma_15 > 0 and c15_vol >= (1.8 * vol_sma_15) and body_15 >= 0.50:
+                        if c15_close > (d15_hi * 1.001) and h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and rsi_15_rc <= 72.0:
+                            rc_signal = "BUY"
+                        elif c15_close < (d15_lo * 0.999) and h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and rsi_15_rc >= 28.0:
+                            rc_signal = "SELL"
+
+                    if rc_signal and in_crypto_shock:
+                        if not shock_ctx.get("is_clean_cascade"):
+                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — BTC shock is two-sided whipsaw.")
+                            rc_signal = None
+                        elif shock_ctx.get("direction") and rc_signal != shock_ctx.get("direction"):
+                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — opposes BTC shock cascade ({shock_ctx.get('direction')}).")
+                            rc_signal = None
+
+                    if rc_signal:
+                        from market_cache import is_btc_safe_for_altcoins
+                        is_btc_ok, btc_rc_reason = is_btc_safe_for_altcoins(rc_signal, symbol, tf_data)
+                        candle_15_ts = str(df_15m_rc.index[-2])
+                        unique_rc_key = f"15M_RunawayChase_{rc_signal}_{candle_15_ts}"
+                        if is_btc_ok and not is_already_sent(symbol, unique_rc_key, rc_signal, candle_15_ts):
+                            target_r = 2.2
+                            live_15m_close = float(df_15m_rc['close'].iloc[-1])
+                            if rc_signal == "BUY":
+                                raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
+                            else:
+                                raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
+                            entry = round_price(symbol, raw_entry)
+                            sl_dist = min(max(1.2 * atr_1h_rc, entry * 0.015), entry * 0.025)
+                            sl = round_price(symbol, (entry - sl_dist) if rc_signal == "BUY" else (entry + sl_dist))
+                            risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
+                            tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
+                            tp2 = tp1
+                            cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
+
+                            from telegram_bot import queue_alert
+                            rc_queued = await queue_alert(
+                                symbol=symbol,
+                                tf_label="15M",
+                                signal=rc_signal,
+                                entry=entry,
+                                sl=sl,
+                                tp=tp1,
+                                tf_states=tf_states,
+                                cross_type=cross_type_rc,
+                                candle_time=candle_15_ts,
+                                macro_struct=macro_struct,
+                                tp1=tp1, tp2=tp2,
+                                rr1=target_r, rr2=target_r,
+                                lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
+                                tf_data=tf_data,
+                                is_special_list=(symbol in SPECIAL_LIST),
+                                rsi=rsi_15_rc,
+                                adx=adx_1h_rc,
+                                is_runaway_chase=True,
+                            )
+                            if rc_queued:
+                                mark_sent(symbol, unique_rc_key, rc_signal, candle_15_ts, entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r)
+                                set_coin_cooldown(symbol, "15M_RUNAWAY")
+                                aligned_rc = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == ("bullish" if rc_signal == "BUY" else "bearish"))
+                                rc_candidate = {
+                                    "symbol": symbol,
+                                    "signal": rc_signal,
+                                    "entry": entry,
+                                    "sl": sl,
+                                    "tp1": tp1,
+                                    "tp2": tp2,
+                                    "tp": tp1,
+                                    "target_r": target_r,
+                                    "aligned_count": max(aligned_rc, 2),
+                                    "is_3_htf_aligned": aligned_rc >= 3,
+                                    "is_30m_early": False,
+                                    "is_special": (symbol in SPECIAL_LIST),
+                                    "is_runaway_chase": True,
+                                    "unique_key": unique_rc_key,
+                                    "candle_ts": candle_15_ts,
+                                    "rr2": target_r,
+                                    "rsi": rsi_15_rc,
+                                    "adx": adx_1h_rc,
+                                    "tf_label": "15M",
+                                    "cross_type": cross_type_rc,
+                                }
+                                logger.info(f"⚡ 15M 8H-BREAKOUT RUNAWAY CHASE TRIGGERED: {symbol} [{rc_signal}] @ {entry} SL={sl} TP={tp1} (ADX={adx_1h_rc:.1f}, Vol={c15_vol/vol_sma_15:.1f}x)")
+                        elif not is_btc_ok:
+                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {btc_rc_reason}")
+            except Exception as e_rc:
+                logger.warning(f"15M runaway chase engine error for {symbol}: {e_rc}", exc_info=True)
+
+        # -- 0C. ETH-ONLY 15M TIGHT 12H SQUEEZE ENGINE (ETH_E7b: 45m Pullback Limit, 2.2R, No Auto-BE) --
+        # Verified 120d ETH edge: 48-bar (12H) box 0.5%-2.5%, Vol>=1.8x, Body>=45%, CVD + 4H trend aligned.
+        eth_15m_sq_cand = None
+        if is_eth_symbol(symbol) and (not in_crypto_shock) and (not sq_candidate) and df_15m_rc is not None and len(df_15m_rc) >= 54:
+            try:
+                from state import is_coin_on_cooldown, set_coin_cooldown
+                c15_dt_sq = df_15m_rc.index[-2]
+                if hasattr(c15_dt_sq, "tzinfo") and c15_dt_sq.tzinfo is None:
+                    c15_dt_sq = c15_dt_sq.replace(tzinfo=timezone.utc)
+                elif not hasattr(c15_dt_sq, "tzinfo"):
+                    c15_dt_sq = pd.to_datetime(c15_dt_sq, utc=True)
+
+                secs_15_sq = (datetime.now(timezone.utc) - c15_dt_sq).total_seconds()
+                if 0 <= secs_15_sq <= 1020 and not is_coin_on_cooldown(symbol, "15M_TIGHT_SQUEEZE", max_hours=1.5):
+                    from indicators import _compute_indicators
+                    from fetcher import fetch_futures_microstructure_async
+                    df_15m_sq_ind = _compute_indicators(df_15m_rc)
+                    box_48 = df_15m_rc.iloc[-50:-2]
+                    box_hi = float(box_48['high'].max())
+                    box_lo = float(box_48['low'].min())
+                    box_width = (box_hi - box_lo) / max(box_lo, 1e-9)
+
+                    if 0.005 <= box_width <= 0.025:
+                        c15_open = float(df_15m_rc['open'].iloc[-2])
+                        c15_high = float(df_15m_rc['high'].iloc[-2])
+                        c15_low = float(df_15m_rc['low'].iloc[-2])
+                        c15_close = float(df_15m_rc['close'].iloc[-2])
+                        c15_vol = float(df_15m_rc['volume'].iloc[-2])
+                        vol_sma_15 = float(df_15m_rc['volume'].iloc[-22:-2].mean()) if len(df_15m_rc) >= 22 else c15_vol
+                        body_15 = abs(c15_close - c15_open) / max(c15_high - c15_low, 1e-8)
+                        rsi_15_sq = float(df_15m_sq_ind['rsi'].iloc[-2]) if 'rsi' in df_15m_sq_ind and not pd.isna(df_15m_sq_ind['rsi'].iloc[-2]) else 50.0
+                        atr_15_sq = float(df_15m_sq_ind['atr'].iloc[-2]) if 'atr' in df_15m_sq_ind and not pd.isna(df_15m_sq_ind['atr'].iloc[-2]) else (c15_close * 0.004)
+                        adx_15_sq = float(df_15m_sq_ind['adx'].iloc[-2]) if 'adx' in df_15m_sq_ind and not pd.isna(df_15m_sq_ind['adx'].iloc[-2]) else 25.0
+
+                        h4_tr_sq = str(tf_states.get("4H", "")).lower()
+                        eth_sq_sig = None
+                        if vol_sma_15 > 0 and c15_vol >= (1.8 * vol_sma_15) and body_15 >= 0.45:
+                            if c15_close > box_hi and h4_tr_sq == "bullish" and 48.0 <= rsi_15_sq <= 74.0:
+                                eth_sq_sig = "BUY"
+                            elif c15_close < box_lo and h4_tr_sq == "bearish" and 26.0 <= rsi_15_sq <= 52.0:
+                                eth_sq_sig = "SELL"
+
+                        if eth_sq_sig:
+                            from market_cache import is_btc_safe_for_altcoins
+                            is_btc_eth_ok, btc_eth_reason = is_btc_safe_for_altcoins(eth_sq_sig, symbol, tf_data)
+                            if not is_btc_eth_ok:
+                                logger.info(f"FILTERED ETH 15M SQUEEZE: {symbol} {eth_sq_sig} rejected by BTC Shield ({btc_eth_reason}).")
+                                eth_sq_sig = None
+
+                        if eth_sq_sig:
+                            candle_15_ts_sq = str(df_15m_rc.index[-2])
+                            unique_eth_sq_key = f"15M_TightSqueeze_{eth_sq_sig}_{candle_15_ts_sq}"
+                            if not is_already_sent(symbol, unique_eth_sq_key, eth_sq_sig, candle_15_ts_sq):
+                                micro_15_sq = await fetch_futures_microstructure_async(session, symbol, eth_sq_sig, df=df_15m_rc, closed_only=True)
+                                cvd_sq_ok = (micro_15_sq.get("cvd_metrics") or {}).get("is_aligned", True)
+                                if cvd_sq_ok:
+                                    box_mid = 0.5 * (box_hi + box_lo)
+                                    retest_lim = (box_hi * 1.001) if eth_sq_sig == "BUY" else (box_lo * 0.999)
+                                    raw_entry = min(c15_close, retest_lim) if eth_sq_sig == "BUY" else max(c15_close, retest_lim)
+                                    entry = round_price(symbol, raw_entry)
+
+                                    if eth_sq_sig == "BUY":
+                                        raw_sl = min(float(df_15m_rc['low'].iloc[-6:-1].min()) - 0.3 * atr_15_sq, box_mid)
+                                        sl_dist = min(max(entry - raw_sl, entry * 0.007), entry * 0.016)
+                                        sl = round_price(symbol, entry - sl_dist)
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
+                                        tp1 = round_price(symbol, entry + 2.2 * risk)
+                                        cross_type_eth_sq = "🚀 ETH 15M Tight 12H Squeeze Breakout (Pullback Limit + CVD ✅)"
+                                    else:
+                                        raw_sl = max(float(df_15m_rc['high'].iloc[-6:-1].max()) + 0.3 * atr_15_sq, box_mid)
+                                        sl_dist = min(max(raw_sl - entry, entry * 0.007), entry * 0.016)
+                                        sl = round_price(symbol, entry + sl_dist)
+                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
+                                        tp1 = round_price(symbol, entry - 2.2 * risk)
+                                        cross_type_eth_sq = "🩸 ETH 15M Tight 12H Squeeze Breakdown (Pullback Limit + CVD ✅)"
+
+                                    tp2 = tp1
+                                    target_r = 2.2
+                                    from telegram_bot import queue_alert
+                                    eth_sq_queued = await queue_alert(
+                                        symbol=symbol,
+                                        tf_label="15M",
+                                        signal=eth_sq_sig,
+                                        entry=entry,
+                                        sl=sl,
+                                        tp=tp1,
+                                        tf_states=tf_states,
+                                        cross_type=cross_type_eth_sq,
+                                        candle_time=candle_15_ts_sq,
+                                        macro_struct=macro_struct,
+                                        tp1=tp1, tp2=tp2,
+                                        rr1=target_r, rr2=target_r,
+                                        lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
+                                        tf_data=tf_data,
+                                        is_special_list=(symbol in SPECIAL_LIST),
+                                        rsi=rsi_15_sq,
+                                        adx=adx_15_sq,
+                                        is_dedicated_squeeze=True,
+                                        is_eth_tight_squeeze=True,
+                                    )
+                                    if eth_sq_queued:
+                                        mark_sent(
+                                            symbol, unique_eth_sq_key, eth_sq_sig, candle_15_ts_sq,
+                                            entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2,
+                                            target_r=target_r, auto_be_r=0.0, limit_expire_mins=45.0,
+                                        )
+                                        set_coin_cooldown(symbol, "15M_TIGHT_SQUEEZE")
+                                        aligned_eth_sq = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == ("bullish" if eth_sq_sig == "BUY" else "bearish"))
+                                        eth_15m_sq_cand = {
+                                            "symbol": symbol,
+                                            "signal": eth_sq_sig,
+                                            "entry": entry,
+                                            "sl": sl,
+                                            "tp1": tp1,
+                                            "tp2": tp2,
+                                            "tp": tp1,
+                                            "target_r": target_r,
+                                            "auto_be_r": 0.0,
+                                            "limit_expire_mins": 45.0,
+                                            "aligned_count": max(aligned_eth_sq, 2),
+                                            "is_3_htf_aligned": aligned_eth_sq >= 3,
+                                            "is_30m_early": False,
+                                            "is_special": (symbol in SPECIAL_LIST),
+                                            "is_dedicated_squeeze": True,
+                                            "is_eth_tight_squeeze": True,
+                                            "unique_key": unique_eth_sq_key,
+                                            "candle_ts": candle_15_ts_sq,
+                                            "rr2": target_r,
+                                            "rsi": rsi_15_sq,
+                                            "adx": adx_15_sq,
+                                            "tf_label": "15M",
+                                            "cross_type": cross_type_eth_sq,
+                                        }
+                                        logger.info(f"⚡ ETH 15M TIGHT 12H SQUEEZE TRIGGERED: {symbol} [{eth_sq_sig}] @ {entry} SL={sl} TP={tp1} (Box={box_width:.2%}, Vol={c15_vol/vol_sma_15:.1f}x)")
+            except Exception as e_eth_sq:
+                logger.warning(f"ETH 15M tight squeeze engine error for {symbol}: {e_eth_sq}", exc_info=True)
 
         # -- 1. EMA CROSSOVER ENGINE --
         # BUG #1 FIX: Collect ALL crossover candidates from ALL timeframes (not just the first one).
         # Previously `return cand` was inside the loop causing all 4H/1D signals to be silently dropped.
         all_crossover_candidates = []
+        sq_alert_dir = None
         if sq_candidate:
             all_crossover_candidates.append(sq_candidate)
+            sq_alert_dir = str(sq_candidate.get("signal") or "").upper()
+        if rc_candidate:
+            all_crossover_candidates.append(rc_candidate)
+        if eth_15m_sq_cand:
+            all_crossover_candidates.append(eth_15m_sq_cand)
 
-        for label in ["5M", "15M", "30M", "1H", "4H", "1D", "1W"]:
+        crossover_labels = [] if in_crypto_shock else ["5M", "15M", "30M", "1H", "4H", "1D", "1W"]
+        for label in crossover_labels:
             is_gold = symbol in ["XAU/USD", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper()
 
             # 5M timeframe: Strictly Gold Scalps only!
@@ -826,7 +1093,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                 MAJOR_PREFIXES = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI", "NEAR", "DOT", "LTC", "UNI", "AAVE", "BCH", "XAU", "XAUT"]
                 is_super = (symbol in SUPER_MAJORS or any(m in symbol for m in MAJOR_PREFIXES))
 
-                if label in ["30M", "30m"] and not is_super:
+                if label in ["30M", "30m"]:
                     target_trend = "bullish" if signal == "BUY" else "bearish"
                     is_1h_aligned = tf_states.get("1H", "").lower() == target_trend
                     aligned_count_check = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_trend)
@@ -843,7 +1110,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                     from indicators import _compute_indicators
                     df_ind = _compute_indicators(df)
                     adx_val = df_ind.iloc[-2].get("adx", 0.0)
-                    is_adx_valid = (not pd.isna(adx_val)) and (adx_val > 15.0)
+                    is_adx_valid = (not pd.isna(adx_val)) and (adx_val >= 20.0)
 
                     candle_body = abs(cross_candle["close"] - cross_candle["open"])
                     candle_range = abs(cross_candle["high"] - cross_candle["low"])
@@ -853,7 +1120,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                     if not (is_vol_surge and is_adx_valid and is_valid_body):
                         logger.debug(
                             f"30M signal for {symbol} [{signal}] skipped — Tech Quality Failed: "
-                            f"Vol Surge:{is_vol_surge}, ADX > 15:{is_adx_valid}, Body >= 25%:{is_valid_body}"
+                            f"Vol Surge:{is_vol_surge}, ADX >= 20:{is_adx_valid}, Body >= 25%:{is_valid_body}"
                         )
                         continue
 
@@ -894,6 +1161,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                 target_trend = "bullish" if signal == "BUY" else "bearish"
                 is_30m_early = "30M Early Cross" in cross_type
 
+                if str(label).upper() == "1H" and sq_alert_dir and str(signal).upper() == sq_alert_dir:
+                    logger.info(f"DEDUP SAME-CYCLE: {symbol} 1H {signal} crossover skipped — 1H Squeeze/Trap already queued.")
+                    continue
+
                 if is_already_sent(symbol, unique_key, signal, candle_ts):
                     continue
                     
@@ -922,6 +1193,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                 is_safe, btc_reason = is_btc_safe_for_altcoins(signal, symbol, tf_data)
                 if not is_safe:
                     logger.info(f"FILTERED CROSSOVER: {symbol} {signal} rejected by BTC Micro-Gate ({btc_reason}).")
+                    record_quiet_scan_event(f"BTC Micro-Gate: {btc_reason}", f"{symbol} {label} {signal}")
                     continue
 
                 logger.info(f"NEW SIGNAL: {signal} {symbol} {label} ({cross_type}) | entry={entry} sl={sl} tp1={tp1} tp2={tp2}")
@@ -934,6 +1206,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                 from telegram_bot import queue_alert
                 is_queued = await queue_alert(symbol, label, signal, entry, sl, tp, tf_states, cross_type, last_1h_cross_time, candle_time=open_time_iso, macro_struct=macro_struct, rr=rr, tp_label=tp_label, tf_data=tf_data, tp1=tp1, tp2=tp2, rr1=rr1, rr2=rr2, lbl1=lbl1, lbl2=lbl2, is_special_list=is_special, rsi=rsi, adx=cross.get("adx"))
                 if not is_queued:
+                    record_quiet_scan_event("RSI / Quality Filter (ADX / Body / RSI)", f"{symbol} {label} {signal}")
                     # Mark candle sent so it doesn't endlessly re-process the exact same completed candle every 5 seconds
                     mark_sent(symbol, unique_key, signal, candle_ts, entry=entry, sl=sl, tp=tp, tp1=tp1, tp2=tp2)
                     continue
@@ -950,6 +1223,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                 from state import set_coin_cooldown
                 set_coin_cooldown(symbol, tf=label)
 
+                from market_cache import is_2star_1h_4h_bull_long
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(signal, tf_states, label)
                 cand = {
                     "symbol": symbol,
                     "signal": signal,
@@ -960,6 +1235,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
                     "tp": tp,
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
+                    "is_1h_4h_bull_long": is_1h_4h_bull,
+                    "tf_states": tf_states,
                     "is_30m_early": is_30m_early,
                     "is_special": is_special,
                     "unique_key": unique_key,
@@ -985,7 +1262,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None):
         logger.error(f"Error processing {symbol}: {e}")
         return None
 
-async def scan_single_symbol_async(session, symbol, semaphore):
+async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
     try:
         tf_data = await fetch_all_timeframes_async(session, symbol, semaphore)
         if not tf_data:
@@ -993,26 +1270,34 @@ async def scan_single_symbol_async(session, symbol, semaphore):
 
         from indicators import get_trend_state
         from telegram_bot import TF_ORDER
+        from market_cache import is_commodity_symbol, is_stock_symbol
+        in_crypto_shock = bool(
+            shock_ctx and shock_ctx.get("active")
+            and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol)
+        )
         tf_states = {l: get_trend_state(tf_data.get(l)) for l in TF_ORDER}
         clean_sym = symbol.upper()
         is_super = any(m in clean_sym for m in ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "XAU", "GOLD"])
 
-        # ── STAGE 1: WATCHLIST COILING CANDIDATE EVALUATION (1H TF & Above per User Directive) ──
-        radar_cand = None
-        try:
-            from config import is_weekend_trading_blocked
-            if not is_weekend_trading_blocked(symbol):
-                df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-                if df_1h is not None and len(df_1h) >= 25:
-                    from fetcher import fetch_futures_microstructure_async
-                    micro_radar = await fetch_futures_microstructure_async(session, symbol, signal=None, df=df_1h)
-                    from indicators import evaluate_watchlist_coiling_candidate
-                    eval_res = evaluate_watchlist_coiling_candidate(symbol, df_1h, micro_radar, tf_states, tf_label="1H")
-                    if eval_res.get("eligible"):
-                        radar_cand = eval_res
-                        logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({radar_cand['direction']}) | Score: {radar_cand.get('coiling_score')} | Comp: {radar_cand.get('compression_pct')}%")
-        except Exception as e_rad:
-            logger.debug(f"Watchlist coiling evaluation error for {symbol}: {e_rad}")
+        # Run coiling radar, pullback scan, and crossover scan concurrently so radar API latency never delays trade signals
+        async def _eval_radar():
+            if in_crypto_shock:
+                return None
+            try:
+                from config import is_weekend_analysis_blocked
+                if not is_weekend_analysis_blocked(symbol):
+                    df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+                    if df_1h is not None and len(df_1h) >= 25:
+                        from fetcher import fetch_futures_microstructure_async
+                        micro_radar = await fetch_futures_microstructure_async(session, symbol, signal=None, df=df_1h)
+                        from indicators import evaluate_watchlist_coiling_candidate
+                        eval_res = evaluate_watchlist_coiling_candidate(symbol, df_1h, micro_radar, tf_states, tf_label="1H", tf_data=tf_data)
+                        if eval_res.get("eligible"):
+                            logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({eval_res['direction']}) | Score: {eval_res.get('coiling_score')} | Comp: {eval_res.get('compression_pct')}%")
+                            return eval_res
+            except Exception as e_rad:
+                logger.debug(f"Watchlist coiling evaluation error for {symbol}: {e_rad}")
+            return None
 
         # Update in-memory market cache for instant Telegram filtering
         try:
@@ -1030,31 +1315,50 @@ async def scan_single_symbol_async(session, symbol, semaphore):
         now_ist = datetime.now(timezone.utc).astimezone(tz)
         is_weekend = now_ist.weekday() >= 5
 
-        retest_cand = None
-        from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS
+        from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS, check_symbol_pullbacks
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
-        from config import is_weekend_trading_blocked
-        is_retest_eligible = ((symbol in retest_allowed_coins) if is_weekend else True) and not is_weekend_trading_blocked(symbol)
+        from config import is_weekend_analysis_blocked
+        is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and not is_weekend_analysis_blocked(symbol)
 
-        if is_retest_eligible:
-            # Run EMA Support/Resistance Retest Check
-            from pullback_tracker import check_symbol_pullbacks
-            retest_cand = await check_symbol_pullbacks(symbol, tf_data, session=session)
+        async def _eval_pullbacks():
+            if not is_retest_eligible:
+                return None
+            return await check_symbol_pullbacks(symbol, tf_data, session=session)
 
-        # 2. Run Multi-Crossover & Breakout Check (Fresh Crossovers)
-        # BUG #1 FIX: process_symbol_async now returns a LIST of candidates (all TF crossovers)
-        crossover_cands = await process_symbol_async(session, symbol, semaphore, tf_data=tf_data)
+        radar_cand, retest_cand, crossover_cands = await asyncio.gather(
+            _eval_radar(),
+            _eval_pullbacks(),
+            process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx),
+        )
 
-        # Build unified trades list: crossovers (all TFs) + retest candidates
-        trade_cands = []
+        # Build unified trades list: deduplicate by (contract_symbol, direction) keeping highest-priority setup
+        raw_cands = []
         if isinstance(crossover_cands, list):
-            trade_cands.extend(crossover_cands)
+            raw_cands.extend(crossover_cands)
         elif isinstance(crossover_cands, dict):
-            trade_cands.append(crossover_cands)  # Backward compat
+            raw_cands.append(crossover_cands)  # Backward compat
         if isinstance(retest_cand, list):
-            trade_cands.extend(retest_cand)
+            raw_cands.extend(retest_cand)
         elif isinstance(retest_cand, dict):
-            trade_cands.append(retest_cand)
+            raw_cands.append(retest_cand)
+
+        from config import clean_contract_symbol as _clean_sym
+        best_by_sym_dir = {}
+        for item in raw_cands:
+            if not isinstance(item, dict):
+                continue
+            dedup_k = (_clean_sym(symbol), str(item.get("signal") or "").upper())
+            rank = (
+                0 if item.get("is_30m_early") else 1,
+                float(item.get("target_r") or item.get("rr2") or 1.5),
+                1 if item.get("is_dedicated_squeeze") or item.get("is_runaway_chase") else 0,
+                int(item.get("aligned_count") or 0),
+                0 if item.get("is_retest") else 1,
+            )
+            prev_pair = best_by_sym_dir.get(dedup_k)
+            if prev_pair is None or rank > prev_pair[0]:
+                best_by_sym_dir[dedup_k] = (rank, item)
+        trade_cands = [pair[1] for pair in best_by_sym_dir.values()]
 
         return {
             "trades": trade_cands,   # List of all candidates for this symbol
@@ -1083,6 +1387,115 @@ async def shark_native_tp_sl_monitor(session):
     await executor.sync_and_manage_live_orders(session)
 
 _rejection_notified_cache = {}
+INACTIVITY_NOTICE_INTERVAL_SECS = 9000  # 2.5 hours (2-3h quiet-market threshold)
+
+_QUIET_SCAN_STATS = {
+    "scans_completed": 0,
+    "pairs_scanned": 0,
+    "rejection_counts": {},
+    "recent_samples": [],
+}
+
+
+def reset_quiet_scan_stats() -> None:
+    _QUIET_SCAN_STATS["scans_completed"] = 0
+    _QUIET_SCAN_STATS["rejection_counts"] = {}
+    _QUIET_SCAN_STATS["recent_samples"] = []
+
+
+def _categorize_rejection_reason(reason: str) -> str:
+    rl = str(reason or "").lower()
+    if "star" in rl or "confluence" in rl:
+        return "low_stars"
+    if "rsi" in rl or "score" in rl or "ai quality" in rl:
+        return "rsi_or_score"
+    if "micro-gate" in rl:
+        return "btc_gate"
+    if "shock" in rl:
+        return "btc_shock"
+    if "funding" in rl or "crowded" in rl:
+        return "funding_shield"
+    if "circuit breaker" in rl:
+        return "circuit_breaker"
+    if "directional limit" in rl or "already exists" in rl or "cap" in rl:
+        return "risk_cap"
+    return "other"
+
+
+def record_quiet_scan_event(reason: str, sample: str = None) -> None:
+    cat = _categorize_rejection_reason(reason)
+    counts = _QUIET_SCAN_STATS["rejection_counts"]
+    counts[cat] = int(counts.get(cat, 0)) + 1
+    if sample:
+        clean_s = str(sample).strip()
+        samples = _QUIET_SCAN_STATS["recent_samples"]
+        if clean_s and clean_s not in samples:
+            samples.append(clean_s)
+            if len(samples) > 4:
+                del samples[0]
+
+
+async def maybe_dispatch_inactivity_notice(
+    session: aiohttp.ClientSession = None,
+    now_ts: float = None,
+    boot_ts: float = None,
+    threshold_secs: float = INACTIVITY_NOTICE_INTERVAL_SECS,
+) -> bool:
+    """
+    Shares a clear live market-condition update with users if no new trade has executed
+    for > 2.5 hours (2-3h quiet threshold), repeating at most once every 2.5 hours.
+    Skipped during Night Maintenance Window and first 120s boot warm-up.
+    """
+    from config import AUTO_TRADING_ENABLED, PAPER_TRADING_ENABLED, is_night_maintenance_window
+
+    if not AUTO_TRADING_ENABLED or PAPER_TRADING_ENABLED:
+        return False
+
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    cur_dt = datetime.fromtimestamp(cur_ts, tz=timezone.utc)
+    if is_night_maintenance_window(cur_dt):
+        return False
+
+    start_ts = float(boot_ts if boot_ts is not None else BOT_START_TIME)
+    if (cur_ts - start_ts) < 120.0:
+        return False
+
+    last_trade_ts = get_last_trade_activity_ts()
+    ref_trade_ts = last_trade_ts if last_trade_ts > 0.0 else start_ts
+    idle_secs = cur_ts - ref_trade_ts
+    if idle_secs < threshold_secs:
+        return False
+
+    last_notice_ts = get_last_inactivity_notice_ts()
+    if (cur_ts - last_notice_ts) < threshold_secs:
+        return False
+
+    open_pos_cnt = 0
+    if session is not None and executor.is_configured():
+        try:
+            open_pos = await executor.get_open_positions(session)
+            open_pos_cnt = len(open_pos) if isinstance(open_pos, list) else 0
+        except Exception:
+            open_pos_cnt = 0
+
+    diag = {
+        "idle_secs": idle_secs,
+        "scans_completed": _QUIET_SCAN_STATS.get("scans_completed", 0),
+        "pairs_scanned": _QUIET_SCAN_STATS.get("pairs_scanned", 0),
+        "active_open_positions": open_pos_cnt,
+        "rejection_counts": dict(_QUIET_SCAN_STATS.get("rejection_counts") or {}),
+        "recent_samples": list(_QUIET_SCAN_STATS.get("recent_samples") or []),
+    }
+    try:
+        delivered = await send_market_inactivity_notice(diag)
+        if delivered:
+            set_last_inactivity_notice_ts(cur_ts)
+            reset_quiet_scan_stats()
+            return True
+    except Exception as e_inact:
+        logger.warning(f"Failed sending market inactivity notice: {e_inact}")
+    return False
+
 
 async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: dict = None):
     """Notifies the user reliably via Telegram when a signal is rejected/filtered from Shark execution."""
@@ -1097,6 +1510,7 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
     setup_lbl = str(cand.get("cross_type") or "")
 
     reason_str = str(reason or "Unspecified rejection reason")
+    record_quiet_scan_event(reason_str, f"{symbol} {tf_lbl} {signal}".strip())
     dedup_key = f"{symbol}_{signal}_{uniq_k}_{c_ts}_{reason_str[:35]}"
     now_ts = time.time()
 
@@ -1205,7 +1619,7 @@ async def main_loop():
             logger.info(f'AlphaSniper Live Web Dashboard & API server started on port {port_env}!')
         except Exception as e_port:
             logger.warning(f'Could not bind Web Dashboard to PORT {port_env}: {e_port}')
-    semaphore = asyncio.Semaphore(10)
+    semaphore = asyncio.Semaphore(20)
     
     ist_tz = zoneinfo.ZoneInfo("Asia/Kolkata")
     now_ist_boot = datetime.now(timezone.utc).astimezone(ist_tz)
@@ -1387,16 +1801,23 @@ async def main_loop():
                                     json.dump({'morning': _morning_notified_date, 'night': _night_notified_date}, f)
                             except: pass
                             
-                        # BTC Volatility Shock Shield Check (Protects crypto from whipsaws; commodities exempt per user directive)
+                        # BTC Volatility Shock Shield Check (Protects crypto from whipsaws; allows clean-cascade 15M Chaser)
                         is_shock_active, shock_rem = await check_btc_volatility_shock(session, semaphore)
+                        from indicators import get_btc_shock_context
+                        shock_ctx = get_btc_shock_context()
                         if is_shock_active:
-                            logger.warning(f"⚡ BTC Volatility Shock ACTIVE ({shock_rem:.1f}m remaining). Altcoins paused; commodities/stocks scanning normally...")
+                            if shock_ctx.get("is_clean_cascade"):
+                                logger.warning(f"⚡ BTC CLEAN CASCADE SHOCK ({shock_ctx.get('direction')}, {shock_rem:.1f}m rem). Regular alts paused; cascade-aligned 15M Runaway Chaser enabled (capped).")
+                            else:
+                                logger.warning(f"🛑 BTC WHIPSAW SHOCK ({shock_rem:.1f}m rem). Altcoins paused; commodities/stocks scanning normally...")
 
                         # DAILY RISK CIRCUIT BREAKER: 5 consecutive SLs -> 60-min pause
                         from state import is_trading_paused
                         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
                         if is_cb_paused:
                             logger.warning(f"⏸️ CIRCUIT BREAKER ACTIVE: 5 consecutive SLs hit ({cb_rem_secs/60:.1f}m remaining). Skipping scan cycle...")
+                            record_quiet_scan_event("Circuit Breaker Pause")
+                            await maybe_dispatch_inactivity_notice(session)
                             await asyncio.sleep(20)
                             continue
                         
@@ -1467,14 +1888,19 @@ async def main_loop():
                                 if major not in active_pairs:
                                     active_pairs.insert(0, major)
                         
-                        if is_shock_active:
+                        if is_shock_active and not shock_ctx.get("is_clean_cascade"):
                             from market_cache import is_commodity_symbol, is_stock_symbol
                             active_pairs = [sym for sym in active_pairs if is_commodity_symbol(sym) or is_stock_symbol(sym)]
                             if not active_pairs:
+                                record_quiet_scan_event("BTC Volatility Shock")
+                                await maybe_dispatch_inactivity_notice(session)
                                 await asyncio.sleep(15)
                                 continue
 
-                        tasks = [scan_single_symbol_async(session, sym, semaphore) for sym in active_pairs]
+                        from market_cache import refresh_btc_pulse_async
+                        await refresh_btc_pulse_async(session, semaphore)
+
+                        tasks = [scan_single_symbol_async(session, sym, semaphore, shock_ctx=shock_ctx) for sym in active_pairs]
                         results = await asyncio.gather(*tasks)
 
                         # ═════════════════════════════════════════════════════════════════════════════
@@ -1513,17 +1939,10 @@ async def main_loop():
                                     if sym_clean == excl_clean or sym_base == excl_base:
                                         return False, f"Symbol {sym} is in AUTO_TRADE_EXCLUDED_SYMBOLS config."
 
-                                # USER DIRECTIVE: Weekdays (Mon-Fri) BTC & ETH can be traded!
-                                # Weekend (Saturday & Sunday): Strictly NO trades on BTC, ETH, and Gold!
-                                import zoneinfo
-                                ist_tz_elig = zoneinfo.ZoneInfo("Asia/Kolkata")
-                                now_ist_elig = datetime.now(ist_tz_elig)
-                                is_weekend_elig = now_ist_elig.weekday() in (5, 6) # 5 = Saturday, 6 = Sunday
-
-                                is_btc_eth_check = sym_base in ("BTC", "ETH")
-                                is_gold_check = any(c_name in sym_clean for c_name in ["XAU", "GOLD", "XAUT", "XAG"])
-
-                                if is_weekend_elig and (is_btc_eth_check or is_gold_check):
+                                # USER DIRECTIVE: Weekdays (Mon-Fri) BTC, ETH & Commodities can be traded!
+                                # Weekend (Saturday & Sunday): Strictly NO live execution for BTC, ETH, and Commodities!
+                                from config import is_weekend_trading_blocked
+                                if is_weekend_trading_blocked(sym):
                                     return False, f"Weekend trading paused for {sym} (Sat/Sun per directive). Weekdays only."
 
                                 # USER DIRECTIVE: Stop US stock tokens in auto-trading (trade only crypto & commodities)
@@ -1551,25 +1970,44 @@ async def main_loop():
                                     return True, "Eligible (1H SFP / Trap Reversal with Reclaim + Sweep Guard)"
 
                                 # USER DIRECTIVE: Squeeze Breakout Trades Included in Auto-Trading!
-                                # Dedicated 1H Squeeze Breakout: already passed institutional 6-point verification (TTM squeeze coiling + volume surge >= 1.5x + CVD aligned + body ratio >= 50% + wick cap <= 35% + BTC micro-gate)
+                                # Dedicated 1H Squeeze Breakout: already passed institutional 6-point verification + V2 Retest-Only
                                 if c.get("is_dedicated_squeeze"):
                                     if rsi is not None:
                                         try:
+                                            from market_cache import get_healthy_rsi_bounds
                                             f_rsi = float(rsi)
-                                            # Squeeze breakout candles surge with high momentum: bounds [42.0 - 78.0] for BUY, [22.0 - 58.0] for SELL
-                                            if sig == "BUY" and not (42.0 <= f_rsi <= 78.0):
-                                                return False, f"Squeeze BUY RSI {f_rsi:.1f} is outside healthy zone [42.0 - 78.0] (Exhaustion > 78.0)."
-                                            elif sig == "SELL" and not (22.0 <= f_rsi <= 58.0):
-                                                return False, f"Squeeze SELL RSI {f_rsi:.1f} is outside healthy zone [22.0 - 58.0] (Exhaustion < 22.0)."
+                                            sq_min, sq_max = get_healthy_rsi_bounds(sig, c.get("tf_label", "1H"), setup_kind="squeeze")
+                                            if not (sq_min <= f_rsi <= sq_max):
+                                                return False, f"Squeeze {sig} RSI {f_rsi:.1f} is outside unified zone [{sq_min:g} - {sq_max:g}]."
                                         except (ValueError, TypeError):
                                             pass
                                     return True, "Eligible (1H Squeeze Breakout with Verified Coiling + CVD)"
 
-                                # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups!
-                                if stars < 3:
+                                # USER DIRECTIVE: 15M 8H-Breakout Runaway Chase (Wide 1H ATR SL, 2.2R)
+                                if c.get("is_runaway_chase"):
+                                    if rsi is not None:
+                                        try:
+                                            f_rsi = float(rsi)
+                                            if sig == "BUY" and f_rsi > 72.0:
+                                                return False, f"Runaway BUY RSI {f_rsi:.1f} > 72.0 (Exhausted)."
+                                            elif sig == "SELL" and f_rsi < 28.0:
+                                                return False, f"Runaway SELL RSI {f_rsi:.1f} < 28.0 (Exhausted)."
+                                        except (ValueError, TypeError):
+                                            pass
+                                    return True, "Eligible (15M 8H-Breakout Runaway Chase + 1H/4H/BTC + Wide ATR SL)"
+
+                                # 30M Crossovers have negative expectancy in backtest (PF 0.85-0.95 vs 1H PF 1.65) -> signal only
+                                if str(c.get("tf_label", "")).upper() == "30M" or c.get("is_30m_early"):
+                                    return False, "30M Crossovers restricted to Telegram signal-only (auto-execution uses 1H+ setups)."
+
+                                # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups,
+                                # plus Option B: verified 2-Star (2/4) 1H BUY strictly when 1H + 4H are Bullish!
+                                from market_cache import is_2star_1h_4h_bull_long
+                                is_2star_bull_long = is_2star_1h_4h_bull_long(sig, c.get("tf_states"), c.get("tf_label", "1H"), cand=c)
+                                if stars < 3 and not is_2star_bull_long:
                                     return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
 
-                                # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST
+                                # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST (or reuse precomputed analysis)
                                 from signal_analyser import analyse_signal
                                 f_rsi_val = None
                                 if rsi is not None:
@@ -1578,58 +2016,68 @@ async def main_loop():
                                     except (ValueError, TypeError):
                                         pass
 
-                                analysis = analyse_signal(
-                                    symbol=sym,
-                                    signal=sig,
-                                    rsi=f_rsi_val,
-                                    adx=c.get("adx"),
-                                    volume=c.get("volume"),
-                                    volume_sma=c.get("volume_sma"),
-                                    macd_line=c.get("macd_line"),
-                                    macd_signal_val=c.get("macd_signal_val"),
-                                    body_ratio=c.get("body_ratio"),
-                                    aligned_count=stars,
-                                    tf_label=c.get("tf_label", "1H"),
-                                    cross_type=c.get("cross_type", ""),
-                                )
+                                pre_analysis = c.get("analysis")
+                                if isinstance(pre_analysis, dict) and "score" in pre_analysis:
+                                    analysis = pre_analysis
+                                else:
+                                    analysis = analyse_signal(
+                                        symbol=sym,
+                                        signal=sig,
+                                        rsi=f_rsi_val,
+                                        adx=c.get("adx"),
+                                        volume=c.get("volume"),
+                                        volume_sma=c.get("volume_sma"),
+                                        macd_line=c.get("macd_line"),
+                                        macd_signal_val=c.get("macd_signal_val"),
+                                        body_ratio=c.get("body_ratio"),
+                                        aligned_count=stars,
+                                        tf_label=c.get("tf_label", "1H"),
+                                        cross_type=c.get("cross_type", ""),
+                                    )
                                 quality_score = int(analysis.get("score", 0))
                                 verdict = analysis.get("verdict", "N/A")
                                 c["quality_score"] = quality_score
                                 c["analysis"] = analysis
 
-                                # Check RSI zone
+                                # Check RSI zone (canonical bounds shared with pullback_tracker & queue_alert)
                                 is_rsi_valid = True
                                 rsi_fail_reason = ""
                                 if f_rsi_val is None:
                                     is_rsi_valid = False
                                     rsi_fail_reason = "RSI indicator value not available"
                                 else:
-                                    if sig == "BUY" and not (42.0 <= f_rsi_val <= 62.0):
+                                    from market_cache import get_healthy_rsi_bounds
+                                    r_min, r_max = get_healthy_rsi_bounds(sig, c.get("tf_label", "1H"))
+                                    if not (r_min <= f_rsi_val <= r_max):
                                         is_rsi_valid = False
-                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy BUY zone [42.0 - 62.0]"
-                                    elif sig == "SELL" and not (38.0 <= f_rsi_val <= 58.0):
-                                        is_rsi_valid = False
-                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy SELL zone [38.0 - 58.0]"
+                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy {sig} zone [{r_min:.1f} - {r_max:.1f}]"
 
                                 is_retest = c.get("is_retest", False) or "retest" in str(c.get("cross_type", "")).lower()
 
                                 # USER DIRECTIVE:
                                 # "If AI score above 77 and RSI sign not there, still execute the trade!
                                 # 3-Star or 4-Star trade RSI sign not there but score above 77 -> execute the trade!"
+                                # Hard RSI Exhaustion Guardrails even on AI Score > 77 bypass:
+                                # Never chase overbought tops (BUY RSI > 68) or short oversold crash bottoms (SELL RSI < 32).
                                 if not is_rsi_valid:
-                                    if quality_score > 77:
+                                    rsi_within_extreme_bounds = (
+                                        f_rsi_val is not None
+                                        and ((sig == "BUY" and f_rsi_val <= 68.0) or (sig == "SELL" and f_rsi_val >= 32.0))
+                                    )
+                                    if quality_score > 77 and rsi_within_extreme_bounds:
                                         logger.info(
                                             f"🚀 AI QUALITY OVERRIDE for {sym} [{sig}]: Score {quality_score}/100 > 77 with {stars}★ Confluence! "
                                             f"Executing trade despite RSI ({rsi_fail_reason}) per user directive."
                                         )
                                     else:
-                                        return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 <= 77; requires healthy RSI)."
+                                        return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 or extreme RSI exhaustion)."
                                 else:
                                     # RSI is healthy!
                                     # For 3-Star and 4-Star setups with verified healthy RSI:
                                     # - Retest setups: pullbacks naturally have low volume and rejection wicks; min score 60 required.
                                     # - 4-Star setups: min score 65 required (allows off-hours session / 24/7 crypto execution).
-                                    min_score_required = 60 if is_retest else (65 if stars >= 4 else 70)
+                                    # - 2-Star (1H+4H Bull Long): HTF score is 10/20 instead of 16-20/20 -> min score 60 keeps bar consistent.
+                                    min_score_required = 60 if (is_retest or is_2star_bull_long) else (65 if stars >= 4 else 70)
                                     if quality_score < min_score_required:
                                         comps = analysis.get("components", {})
                                         comp_summary = (
@@ -1662,25 +2110,32 @@ async def main_loop():
                                 rsi_status_lbl = "AI Score > 77 Override" if not is_rsi_valid else "RSI Healthy"
                                 return True, f"Eligible ({stars}★ Confluence, {rsi_status_lbl}, Score: {quality_score}/100, Funding Clean)"
 
-                            eligible_candidates = []
-                            for c in raw_candidates:
+                            async def _eval_elig_safe(cand_item):
                                 try:
-                                    is_ok, reason = await _check_auto_trade_eligibility(c)
+                                    return await _check_auto_trade_eligibility(cand_item)
                                 except Exception as e_elig:
-                                    is_ok = False
-                                    reason = f"Eligibility check error: {e_elig}"
-                                    logger.error(f"Error checking auto-trade eligibility for {c.get('symbol')}: {e_elig}", exc_info=True)
+                                    logger.error(f"Error checking auto-trade eligibility for {cand_item.get('symbol')}: {e_elig}", exc_info=True)
+                                    return False, f"Eligibility check error: {e_elig}"
+
+                            elig_results = await asyncio.gather(*[_eval_elig_safe(c) for c in raw_candidates])
+                            eligible_candidates = []
+                            for c, (is_ok, reason) in zip(raw_candidates, elig_results):
                                 if is_ok:
                                     eligible_candidates.append(c)
                                 else:
                                     logger.info(f"Auto-trade filtered candidate {c.get('symbol')} [{c.get('signal')}]: {reason}")
                                     from executor import is_us_stock_token
-                                    if is_us_stock_token(c.get("symbol", "")):
-                                        from state import update_trade_outcome, _make_key
-                                        st_k = _make_key(c.get("symbol"), c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                    from config import is_weekend_trading_blocked
+                                    from state import update_trade_outcome, _make_key
+                                    rej_sym = c.get("symbol", "")
+                                    if is_us_stock_token(rej_sym):
+                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_US_STOCK")
+                                    elif is_weekend_trading_blocked(rej_sym):
+                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                        update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
                                     else:
-                                        await notify_signal_rejection(c.get("symbol"), c.get("signal"), reason, cand=c)
+                                        await notify_signal_rejection(rej_sym, c.get("signal"), reason, cand=c)
 
                             if eligible_candidates and not executor.is_configured():
                                 from config import PAPER_TRADING_ENABLED
@@ -1713,7 +2168,7 @@ async def main_loop():
 
                                     stars = c.get("aligned_count", 0)
                                     early = 0.5 if c.get("is_30m_early") else 0.0
-                                    sq_boost = 1.0 if c.get("is_dedicated_squeeze") else 0.0
+                                    sq_boost = 1.0 if (c.get("is_dedicated_squeeze") or c.get("is_runaway_chase")) else 0.0
                                     signal_score = stars + early + sq_boost
                                     rr_score = c.get("rr3") or c.get("rr2") or 1.5
                                     return (tier, signal_score, rr_score)
@@ -1724,10 +2179,19 @@ async def main_loop():
                                 top_candidates = eligible_candidates
                                 logger.info(f"🏆 ALL {len(top_candidates)} ELIGIBLE SETUP(S) SELECTED FOR SHARK EXECUTION (No portfolio cap).")
                                 batch_submitted_by_dir = {"BUY": [], "SELL": []}
+                                batch_touched_shark_syms = set()
+                                shock_crypto_executed = 0
                                 for cand in top_candidates:
                                     sym = cand["symbol"]
                                     sig = cand["signal"]
                                     stars = cand.get("aligned_count", 0)
+                                    from executor import to_shark_symbol
+                                    cand_shark_sym = to_shark_symbol(sym)
+                                    if cand_shark_sym in batch_touched_shark_syms:
+                                        logger.debug(f"Skipping same-batch alias/duplicate for {sym} ({cand_shark_sym})")
+                                        continue
+                                    from market_cache import is_commodity_symbol, is_stock_symbol
+                                    is_cand_exempt_shock = is_commodity_symbol(sym) or is_stock_symbol(sym)
 
                                     # USER DIRECTIVE: Same coin continuation trailing guard
                                     # If an active open position already exists in the SAME direction, pass to executor to trail SL & TP forward!
@@ -1743,27 +2207,48 @@ async def main_loop():
                                             if pos_dir == sig_dir:
                                                 is_same_dir_continuation = True
 
-                                    # USER DIRECTIVE: Max 5 Concurrent Same-Direction At-Risk Trades Shield (Max 5 LONG, Max 5 SHORT)
-                                    # Trades whose live SL is moved to Breakeven (entry price) or Profit-Lock are Zero-Risk & EXEMPT!
-                                    cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
-                                    if not is_same_dir_continuation:
-                                        slot_info = await executor.get_directional_risk_slots(
-                                            session,
-                                            signal=sig,
-                                            max_at_risk=5,
-                                            batch_submitted_syms=batch_submitted_by_dir[cand_dir],
-                                        )
-                                        if slot_info["breakeven_syms"]:
-                                            logger.info(
-                                                f"🛡️ Directional Risk Slots [{cand_dir}]: {slot_info['at_risk_count']}/5 at-risk "
-                                                f"({', '.join(slot_info['at_risk_syms']) or 'None'}) | Breakeven-exempt: "
-                                                f"{', '.join(slot_info['breakeven_syms'])}"
-                                            )
-                                        if not slot_info["allowed"]:
-                                            basket_reason = slot_info["reason"]
-                                            logger.info(f"Skipping {sym} — {basket_reason}")
-                                            await notify_signal_rejection(sym, sig, basket_reason, cand=cand)
+                                    # BTC Shock Basket Cap: max 1 new crypto chase per cycle & max 2 concurrent at-risk positions during shock
+                                    if is_shock_active and not is_cand_exempt_shock and not is_same_dir_continuation:
+                                        if shock_crypto_executed >= 1:
+                                            cap_reason = "BTC Volatility Shock Cap: max 1 crypto chase per cycle to prevent simultaneous SLs."
+                                            logger.info(f"Skipping {sym} — {cap_reason}")
+                                            await notify_signal_rejection(sym, sig, cap_reason, cand=cand)
                                             continue
+
+                                    # USER DIRECTIVE: Max 5 Concurrent Same-Direction At-Risk Trades Shield (tightened to 2 during BTC Shock)
+                                    # Trades whose live SL is moved to Breakeven (entry price) or Profit-Lock are Zero-Risk & EXEMPT!
+                                    # For multi-account continuation signals, an account already holding `sym` can always trail SL/TP,
+                                    # while any secondary account opening a fresh trade on `sym` must still honor its directional cap.
+                                    cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
+                                    slot_cap = 2 if (is_shock_active and not is_cand_exempt_shock) else 5
+                                    slot_info = await executor.get_directional_risk_slots(
+                                        session,
+                                        signal=sig,
+                                        max_at_risk=slot_cap,
+                                        batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+                                    )
+                                    blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
+                                    if is_same_dir_continuation and blocked_acc_names:
+                                        filtered_blocked = []
+                                        for b_name in blocked_acc_names:
+                                            b_acc = next((a for a in executor.get_all_configured_accounts() if a.name == b_name), None)
+                                            b_pos = await b_acc.get_open_position(session, sym) if b_acc else None
+                                            b_qty = abs(float((b_pos or {}).get("quantity") or (b_pos or {}).get("positionAmount") or 0))
+                                            if b_qty <= 0:
+                                                filtered_blocked.append(b_name)
+                                        blocked_acc_names = filtered_blocked
+                                    if slot_info["breakeven_syms"]:
+                                        logger.info(
+                                            f"🛡️ Directional Risk Slots [{cand_dir}]: {slot_info['at_risk_count']}/{slot_cap} at-risk "
+                                            f"({', '.join(slot_info['at_risk_syms']) or 'None'}) | Breakeven-exempt: "
+                                            f"{', '.join(slot_info['breakeven_syms'])}"
+                                        )
+                                    all_acc_names = {a.name for a in executor.get_all_configured_accounts()}
+                                    if (not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names))):
+                                        basket_reason = slot_info["reason"]
+                                        logger.info(f"Skipping {sym} — {basket_reason}")
+                                        await notify_signal_rejection(sym, sig, basket_reason, cand=cand)
+                                        continue
 
                                     # Verify duplicate check before submitting order (bypassed if same-direction continuation trailing)
                                     if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):
@@ -1779,22 +2264,31 @@ async def main_loop():
                                             session, sym, sig, cand["entry"], cand["sl"], 
                                             cand["tp1"], cand["tp2"],
                                             aligned_count=stars,
-                                            adx=cand.get("adx")
+                                            adx=cand.get("adx"),
+                                            skip_accounts=blocked_acc_names,
                                         )
                                     except Exception as e_exec:
                                         logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
                                         await notify_signal_rejection(sym, sig, f"Shark Broker Exception: {e_exec}", cand=cand)
                                         continue
 
+                                    if shark_res and shark_res.get("status") in ("success", "partial_success", "trailed"):
+                                        batch_touched_shark_syms.add(cand_shark_sym)
                                     if shark_res and shark_res.get("status") in ("success", "partial_success"):
+                                        if is_shock_active and not is_cand_exempt_shock:
+                                            shock_crypto_executed += 1
                                         from executor import to_shark_symbol
                                         sh_sym = to_shark_symbol(sym)
                                         if sh_sym not in batch_submitted_by_dir[cand_dir]:
                                             batch_submitted_by_dir[cand_dir].append(sh_sym)
-                                        from state import update_trade_progress, _make_key
+                                        from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd
                                         state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
                                         t_qty = shark_res.get("total_qty", 0)
                                         update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
+                                        if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
+                                            _set_exec_cd(sym)  # Arm 3h global HTF Gold cooldown ONLY after actual Shark order placement
+                                        record_trade_activity_ts()
+                                        reset_quiet_scan_stats()
                                         logger.info(f"Marked shark_order_placed=True for {state_key}")
                                         failed_accs = shark_res.get("failed_accounts") or []
                                         real_failures = [
@@ -1805,13 +2299,15 @@ async def main_loop():
                                             part_reason = " | ".join([f"{f['account']}: {f['reason']}" for f in real_failures])
                                             await notify_signal_rejection(sym, sig, f"Partial Account Rejection: {part_reason}", cand=cand)
                                     elif shark_res and shark_res.get("status") == "trailed":
+                                        record_trade_activity_ts()
+                                        reset_quiet_scan_stats()
                                         logger.info(f"✅ Position for {sym} successfully trailed SL/TP on continuation signal.")
                                     elif shark_res and shark_res.get("status") in ("skipped", "error"):
                                         fail_reason = shark_res.get("reason", "Broker execution rejected")
                                         await notify_signal_rejection(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
                                     
-                                    # Mandatory 1.5-second sequential pause between bulk trade executions
-                                    await asyncio.sleep(1.5)
+                                    # Minimal yield between batch executions without adding multi-second latency
+                                    await asyncio.sleep(0.15)
 
                         # ═════════════════════════════════════════════════════════════════════════════
                         # 2. TELEGRAM CHANNEL BROADCASTS & BACKGROUND DISPATCHERS (RUN AFTER TRADES)
@@ -1876,11 +2372,15 @@ async def main_loop():
                         if now_ist.hour != 22:
                             daily_digest_sent_today = False
 
+                        _QUIET_SCAN_STATS["scans_completed"] = int(_QUIET_SCAN_STATS.get("scans_completed", 0)) + 1
+                        _QUIET_SCAN_STATS["pairs_scanned"] = len(active_pairs)
+                        await maybe_dispatch_inactivity_notice(session)
+
                         total_sent = len(raw_candidates)
                         elapsed = (datetime.now() - start_t).total_seconds()
                         logger.info(f"Scan complete in {elapsed:.1f}s. {total_sent} signals sent.")
                 
-                    await asyncio.sleep(15)
+                    await asyncio.sleep(10)
                 except Exception as e:
                     logger.error(f"Loop error: {e}")
                     await asyncio.sleep(60)
@@ -1891,7 +2391,7 @@ if __name__ == "__main__":
     from dynamic_config import set_dyn_config
     
     new_cfg = {
-        "ADX_THRESHOLD": 15.0, 
+        "ADX_THRESHOLD": 20.0, 
         "VOLUME_MULTIPLIER": 1.2,
         "BODY_RATIO": 0.25,
         "RSI_MIN": 45.0,
