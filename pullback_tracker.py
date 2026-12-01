@@ -180,7 +180,12 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
     retest_cands = []
     
     for tf, tf_key in tf_map.items():
-            
+        # Skip BTC/ETH on 1H EMA Retest (120d PF=0.69; BTC/ETH trade 1H Squeeze/Breakout instead)
+        if tf_key == "1H":
+            from config import is_btc_or_eth_symbol
+            if is_btc_or_eth_symbol(symbol):
+                continue
+
         try:
             df = tf_data.get(tf_key)
             if df is None or len(df) < 30: continue
@@ -244,22 +249,21 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
             # Resistance Retests only occur in BEARISH trend (EMA 9 < EMA 26) rejecting downward off EMA.
             is_support = False
             is_resistance = False
+            # Strong OHLC close-in-rejection-half (lower 45% for SELL, upper 45% for BUY on HTF)
+            # avoids requiring strict body color while filtering mid-pump/mid-dump candles.
+            ohlc_rej_min = 0.35 if tf in ("5m", "15m") else 0.55
 
             if trend == "BULLISH":
                 # Price came from ABOVE the EMA and must sustain ABOVE/AT the EMA (no dumping below EMA!)
                 if prev_close >= target_ema * 0.998 and cur_close >= target_ema * 0.999:
                     lower_wick_ratio = (cur_close - row['low']) / candle_range
-                    # Strict Institutional Confirmation: Must have >= 25% lower rejection wick (buyers defending EMA)
-                    # and close in upper 65% of the candle (no selling pressure closing on lows)
-                    if lower_wick_ratio >= 0.25 and (cur_close - row['low']) >= (candle_range * 0.35):
+                    if lower_wick_ratio >= ohlc_rej_min:
                         is_support = True
             elif trend == "BEARISH":
                 # Price came from BELOW the EMA and must sustain BELOW/AT the EMA (no pumping above EMA!)
                 if prev_close <= target_ema * 1.002 and cur_close <= target_ema * 1.001:
                     upper_wick_ratio = (row['high'] - cur_close) / candle_range
-                    # Strict Institutional Confirmation: Must have >= 25% upper rejection wick (sellers defending EMA)
-                    # and close in lower 65% of the candle (no buying momentum closing on highs)
-                    if upper_wick_ratio >= 0.25 and (row['high'] - cur_close) >= (candle_range * 0.35):
+                    if upper_wick_ratio >= ohlc_rej_min:
                         is_resistance = True
 
             if is_support:
@@ -382,6 +386,18 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 if not is_safe:
                     logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected by BTC Micro-Gate ({btc_reason}).")
                     continue
+
+                # G. HARD ADX >= 20 CHOP FILTER FOR CRYPTO HTF RETESTS
+                # Eliminates weak/sideways ADX 14-18 chop coins where correlated SLs cluster.
+                adx_val_chk = (
+                    float(prev_row['adx']) if ('adx' in prev_row and not pd.isna(prev_row['adx']))
+                    else (float(row['adx']) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
+                )
+                from market_cache import is_commodity_symbol, is_stock_symbol
+                if tf_label not in ("5M", "15M") and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol):
+                    if adx_val_chk < 20.0:
+                        logger.info(f"FILTERED RETEST: {symbol} {tf_label} {sig_type} rejected — Weak Trend ADX {adx_val_chk:.1f} < 20.0 (Chop).")
+                        continue
 
                 sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data)
                 

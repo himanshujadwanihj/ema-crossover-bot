@@ -841,6 +841,27 @@ class SharkExchangeExecutor:
             else:
                 at_risk_syms.append(p_sym)
 
+        # Also include unfilled resting LIMIT entry orders in the same direction so consecutive
+        # scan cycles cannot stack > max_at_risk correlated orders before fills arrive.
+        for o_ent in open_orders:
+            place_u = str(o_ent.get("placeType") or "").upper()
+            sub_u = str(o_ent.get("subType") or "").upper()
+            typ_u = str(o_ent.get("type") or "").upper()
+            if (
+                place_u == "POSITION"
+                or o_ent.get("reduceOnly")
+                or sub_u in ("STOP_LOSS", "TAKE_PROFIT")
+                or typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+            ):
+                continue
+            o_sym = self.clean_sym(o_ent)
+            if not o_sym or o_sym in at_risk_syms or o_sym in breakeven_syms:
+                continue
+            o_side = str(o_ent.get("side") or "").upper()
+            o_dir = "BUY" if o_side in ("BUY", "LONG") else ("SELL" if o_side in ("SELL", "SHORT") else "")
+            if o_dir == cand_dir:
+                at_risk_syms.append(o_sym)
+
         # Account for new same-direction trades already submitted earlier in this batch loop
         extra_syms = [
             s for s in (batch_submitted_syms or [])
@@ -1258,6 +1279,7 @@ class SharkExchangeExecutor:
             logger.info(f"SHARK ORDER PLACED SUCCESSFULLY: {clean_sym} OrderID={order_id} ClientID={actual_cid}")
             self._tp_sl_heal_lock.pop(clean_sym + "_continuation_trail", None)
             self._tp_sl_heal_lock.pop(clean_sym + "_tp1_realigned", None)
+            self._tp_sl_heal_lock.pop(clean_sym + "_enforced_tp1", None)
             self._session_active_symbols[clean_sym] = time.time()
             self._pending_entry_orders[clean_sym] = {
                 "clientOrderId": actual_cid,
@@ -1991,36 +2013,49 @@ class SharkExchangeExecutor:
                             except Exception:
                                 pass
 
-                if order_time is not None:
+                sym = clean_contract_symbol(o.get("symbol") or self.clean_sym(o) or "")
+                night_active = is_night_maintenance_window()
+                should_cancel = False
+                cancel_reason = ""
+                elapsed_mins = 0.0
+                order_expire_mins = float(max_minutes)
+
+                if night_active:
+                    should_cancel = True
+                    cancel_reason = "Night Maintenance Window (12:30 AM - 05:30 AM IST) — purging unfilled entry limit to prevent sleep-time fills."
+                elif order_time is not None:
                     elapsed_mins = (now_utc - order_time).total_seconds() / 60.0
-                    sym = clean_contract_symbol(o.get("symbol") or "")
-                    order_expire_mins = float(max_minutes)
                     if sym:
                         from state import get_latest_symbol_state
                         st_exp = get_latest_symbol_state(sym)
                         if st_exp and st_exp.get("limit_expire_mins"):
                             order_expire_mins = float(st_exp["limit_expire_mins"])
                     if elapsed_mins >= order_expire_mins:
-                        cid = o.get("clientOrderId")
-                        if not cid and sym in self._pending_entry_orders:
-                            cid = self._pending_entry_orders[sym].get("clientOrderId")
-                        
-                        if cid:
-                            st, res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
-                            if st in (200, 201):
-                                logger.info(f"EXCHANGE SWEEPER: Cancelled expired entry order {cid} for {sym} (Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins)")
-                                self._pending_entry_orders.pop(sym, None)
-                                self._session_active_symbols.pop(sym, None)
-                                from telegram_bot import send_text_alert
-                                msg = (
-                                    f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({int(order_expire_mins)}-MIN LIMIT EXPIRATION)</b>\n\n"
-                                    f"<b>Asset:</b> {sym}\n"
-                                    f"<b>Status:</b> Entry limit not filled within {int(order_expire_mins)} minutes.\n"
-                                    f"<b>Action:</b> ✅ Order cancelled directly on exchange with ₹0 INR loss."
-                                )
-                                await self.send_alert(msg)
-                            else:
-                                logger.warning(f"EXCHANGE SWEEPER: Shark returned {st} when cancelling {cid} for {sym}: {res}")
+                        should_cancel = True
+                        cancel_reason = f"Entry limit not filled within {int(order_expire_mins)} minutes."
+
+                if should_cancel:
+                    cid = o.get("clientOrderId")
+                    if not cid and sym in self._pending_entry_orders:
+                        cid = self._pending_entry_orders[sym].get("clientOrderId")
+
+                    if cid:
+                        st, res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
+                        if st in (200, 201):
+                            log_tag = "NIGHT PURGE" if night_active else f"Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins"
+                            logger.info(f"EXCHANGE SWEEPER: Cancelled entry order {cid} for {sym} ({log_tag})")
+                            self._pending_entry_orders.pop(sym, None)
+                            self._session_active_symbols.pop(sym, None)
+                            hdr = "NIGHT MAINTENANCE LIMIT PURGE" if night_active else f"{int(order_expire_mins)}-MIN LIMIT EXPIRATION"
+                            msg = (
+                                f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({hdr})</b>\n\n"
+                                f"<b>Asset:</b> {sym}\n"
+                                f"<b>Status:</b> {cancel_reason}\n"
+                                f"<b>Action:</b> ✅ Order cancelled directly on exchange with ₹0 INR loss."
+                            )
+                            await self.send_alert(msg)
+                        else:
+                            logger.warning(f"EXCHANGE SWEEPER: Shark returned {st} when cancelling {cid} for {sym}: {res}")
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
 
@@ -2085,6 +2120,8 @@ class SharkExchangeExecutor:
             current_syms = {clean_contract_symbol(self.clean_sym(p)) for p in positions if clean_contract_symbol(self.clean_sym(p))}
             just_closed = set(self._known_live_positions.keys()) - current_syms
             if just_closed:
+                for c_sym_done in just_closed:
+                    self._tp_sl_heal_lock.pop(c_sym_done + "_enforced_tp1", None)
                 st_cl, closed_list = await self.shark_get(session, "/v1/positions/CLOSED")
                 if st_cl == 200 and isinstance(closed_list, list):
                     for c_sym in just_closed:
@@ -2304,12 +2341,19 @@ class SharkExchangeExecutor:
 
                 tps_hit = max(0, prev_tp_count - current_tp_count)
 
-                # Load TP prices from state or fallback estimation
+                # Load TP prices from state (ignoring stale opposite-direction entries) or cached target
                 tp1 = tp2 = tp3 = None
-                if state_entry:
-                    tp1 = state_entry.get("tp1")
-                    tp2 = state_entry.get("tp2")
-                    tp3 = state_entry.get("tp3")
+                is_cont_trailed = bool(state_entry and state_entry.get("continuation_trailed"))
+                cached_tp1 = None if is_cont_trailed else self._tp_sl_heal_lock.get(sym + "_enforced_tp1")
+                if cached_tp1:
+                    tp1 = tp2 = tp3 = cached_tp1
+                elif state_entry:
+                    st_sig = str(state_entry.get("direction") or state_entry.get("signal") or "").upper()
+                    st_dir_ok = (not st_sig) or ((st_sig in ("BUY", "LONG")) == (direction == "BUY"))
+                    if st_dir_ok:
+                        tp1 = state_entry.get("tp1")
+                        tp2 = state_entry.get("tp2")
+                        tp3 = state_entry.get("tp3")
 
                 live_sl_order_p = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
                 orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
@@ -2417,34 +2461,21 @@ class SharkExchangeExecutor:
                 tp3 = tp1
 
                 if not (state_entry and (state_entry.get("tp1_hit") or state_entry.get("continuation_trailed"))):
+                    from state import update_latest_shark_state
                     if direction == "BUY":
                         if not tp1 or tp1 < (entry_price + (target_r - 0.02) * risk_step):
                             new_tp1 = round_price(sym, entry_price + target_r * risk_step)
                             logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [BUY]: {sym} TP1 {tp1} brought to minimum {target_r}R: {new_tp1}")
                             tp1 = tp2 = tp3 = new_tp1
-                            from state import _load, _save
-                            st_map = _load()
-                            for k_st in list(st_map.keys()):
-                                if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                    st_map[k_st]["tp1"] = tp1
-                                    st_map[k_st]["tp2"] = tp1
-                                    st_map[k_st]["tp3"] = tp1
-                                    _save(st_map)
-                                    break
+                            self._tp_sl_heal_lock[sym + "_enforced_tp1"] = new_tp1
+                            update_latest_shark_state(sym, {"tp1": tp1, "tp2": tp1, "tp3": tp1})
                     else:
                         if not tp1 or tp1 > (entry_price - (target_r - 0.02) * risk_step):
                             new_tp1 = round_price(sym, entry_price - target_r * risk_step)
                             logger.info(f"🎯 MINIMUM {target_r}R ENFORCED [SELL]: {sym} TP1 {tp1} brought to minimum {target_r}R: {new_tp1}")
                             tp1 = tp2 = tp3 = new_tp1
-                            from state import _load, _save
-                            st_map = _load()
-                            for k_st in list(st_map.keys()):
-                                if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                    st_map[k_st]["tp1"] = tp1
-                                    st_map[k_st]["tp2"] = tp1
-                                    st_map[k_st]["tp3"] = tp1
-                                    _save(st_map)
-                                    break
+                            self._tp_sl_heal_lock[sym + "_enforced_tp1"] = new_tp1
+                            update_latest_shark_state(sym, {"tp1": tp1, "tp2": tp1, "tp3": tp1})
 
                 # ── Strict Fill Verification & False TP1 Auto-Correction Shield ───────────────
                 orig_qty = float(pos.get("primaryOrdersQty") or (state_entry.get("total_qty") if state_entry else 0) or pos_qty_abs)
@@ -3226,6 +3257,11 @@ class MultiAccountExecutor:
                     sync_key = (acc_b.name, pos_id)
                     if sync_key in self._parity_synced_pos_ids:
                         continue
+                    # Retry throttle (120s) on failed/skipped syncs so we don't spam every 6s
+                    retry_attr = f"_parity_retry_{acc_b.name}_{pos_id}"
+                    last_try = getattr(self, "_parity_retry_ts", {}).get(retry_attr, 0.0)
+                    if time.time() - last_try < 120.0:
+                        continue
 
                     b_entry_orders = [
                         o for o in acc_orders[acc_b.name].get(sym, [])
@@ -3234,10 +3270,12 @@ class MultiAccountExecutor:
                     if age_sec is None or age_sec < 60 or age_sec > 900:
                         continue
 
-                    self._parity_synced_pos_ids.add(sync_key)
+                    if not hasattr(self, "_parity_retry_ts"):
+                        self._parity_retry_ts = {}
+                    self._parity_retry_ts[retry_attr] = time.time()
                     hybrid_limit_px = round_price(sym, entry_a * (1.0005 if direction == "BUY" else 0.9995))
 
-                    async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_a, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name):
+                    async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_a, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name, sk=sync_key):
                         for o_ent in ents:
                             cid = o_ent.get("clientOrderId")
                             if cid:
@@ -3247,9 +3285,12 @@ class MultiAccountExecutor:
                             f"but missing on [{a_b.name}] — placing LIMIT @ {px}"
                         )
                         res_sync = await a_b.execute_signal_trade(
-                            session, s_sym, d_dir, px, s_sl, s_tp, tp2=s_tp, force_market=False
+                            session, s_sym, d_dir, px, s_sl, s_tp, tp2=s_tp,
+                            allow_during_maintenance=True, force_market=False
                         )
                         logger.info(f"🔄 HYBRID LIMIT SYNC RESULT [{a_b.name}] {s_sym}: {res_sync}")
+                        if isinstance(res_sync, dict) and res_sync.get("status") in ("success", "trailed"):
+                            self._parity_synced_pos_ids.add(sk)
 
                     sync_tasks.append(self._run_bounded(_do_sync))
 

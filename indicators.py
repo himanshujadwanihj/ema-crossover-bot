@@ -113,13 +113,13 @@ def get_sl_cap_percent(symbol: str) -> float:
     elif "ETH" in sym:
         return 0.0160 # 1.60% max SL for ETH
     elif "SOL" in sym:
-        return 0.0200 # 2.00% max SL for SOL
+        return 0.0250 # 2.50% max SL for SOL (prevents premature noise caps)
     else:
-        return 0.0220 # 2.20% max SL for Altcoins (Strictly prevents large SL!)
+        return 0.0250 # 2.50% max SL for Altcoins (Strictly prevents large SL!)
 
 def get_min_sl_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0080
+        return 0.0120
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
         return 0.0035 # 0.35% min SL for Gold (~$14 buffer at $4000)
@@ -134,9 +134,9 @@ def get_min_sl_percent(symbol: str) -> float:
     elif "ETH" in sym:
         return 0.0070 # 0.70% min SL for ETH
     elif "SOL" in sym:
-        return 0.0080 # 0.80% min SL for SOL
+        return 0.0120 # 1.20% min SL for SOL (backtest-verified floor)
     else:
-        return 0.0080 # 0.80% min SL for Altcoins
+        return 0.0120 # 1.20% min SL for Altcoins (avoids micro-wick stopouts)
 
 def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = 1.5) -> tuple:
     """
@@ -748,10 +748,24 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
             body_move_pct = (abs(c - o) / o) * 100.0
             body_ratio = abs(c - o) / max(h - l, 1e-8)
 
-            if body_move_pct >= 1.2 or candle_range_pct >= 1.5:
+            # Rolling 1H (4x15m) & 2H (8x15m) directional velocity catches steady squeezes without a single giant 15m bar
+            ret_1h = ((c - float(df_btc.iloc[-6]['open'])) / float(df_btc.iloc[-6]['open'])) * 100.0 if len(df_btc) >= 6 and float(df_btc.iloc[-6]['open']) > 0 else 0.0
+            ret_2h = ((c - float(df_btc.iloc[-10]['open'])) / float(df_btc.iloc[-10]['open'])) * 100.0 if len(df_btc) >= 10 and float(df_btc.iloc[-10]['open']) > 0 else 0.0
+
+            single_bar_shock = (body_move_pct >= 1.2 or candle_range_pct >= 1.5)
+            rolling_shock = (abs(ret_1h) >= 1.2 or abs(ret_2h) >= 1.5)
+
+            if single_bar_shock or rolling_shock:
                 new_until = now_utc + timedelta(minutes=30)
-                shock_dir = "BUY" if c > o else "SELL"
-                is_clean_cascade = bool(body_ratio >= 0.45)
+                if single_bar_shock:
+                    shock_dir = "BUY" if c > o else "SELL"
+                    is_clean_cascade = bool(body_ratio >= 0.45)
+                else:
+                    dom_ret = ret_1h if abs(ret_1h) >= 1.2 else ret_2h
+                    shock_dir = "BUY" if dom_ret > 0 else "SELL"
+                    is_clean_cascade = True
+                    body_move_pct = max(body_move_pct, abs(dom_ret))
+                    candle_range_pct = max(candle_range_pct, abs(dom_ret))
 
                 if _btc_shock_until is None or new_until > _btc_shock_until:
                     _btc_shock_until = new_until

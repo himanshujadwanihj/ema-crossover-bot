@@ -150,6 +150,13 @@ def update_btc_pulse(tf_data: dict) -> None:
             elif c1_close < c1_ema26 and c1_ema9 <= c1_ema26:
                 btc_1h_bearish = True
 
+        btc_2h_ret = 0.0
+        if df_1h is not None and len(df_1h) >= 3:
+            c1_prev2 = float(df_1h['close'].iloc[-3])
+            c1_now = float(df_1h['close'].iloc[-1])
+            if c1_prev2 > 0:
+                btc_2h_ret = ((c1_now - c1_prev2) / c1_prev2) * 100.0
+
         btc_4h_ret = 0.0
         if df_4h is not None and len(df_4h) >= 2:
             btc_4h_ret = float(((df_4h['close'].iloc[-1] - df_4h['close'].iloc[-2]) / df_4h['close'].iloc[-2]) * 100.0)
@@ -159,6 +166,7 @@ def update_btc_pulse(tf_data: dict) -> None:
             "btc_15m_pumping": pumping_15m,
             "btc_1h_bullish": btc_1h_bullish,
             "btc_1h_bearish": btc_1h_bearish,
+            "btc_2h_ret": btc_2h_ret,
             "btc_4h_ret": btc_4h_ret,
             "updated_at": datetime.now(timezone.utc)
         }
@@ -233,17 +241,22 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
 
     sig_clean = str(signal).upper()
 
-    # Rule 1: BTC Micro-Gate (15M Correlation)
+    # Rule 1: BTC Micro-Gate (15M Correlation) & 2H Velocity Reversal Shield
+    btc_2h_ret = float(pulse.get("btc_2h_ret", 0.0))
     if sig_clean in ["BUY", "LONG"]:
         if pulse.get("btc_15m_dumping", False):
             return False, "BTC currently dumping below 15M 9 EMA"
         if pulse.get("btc_1h_bearish", False):
             return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
+        if btc_2h_ret <= -0.8:
+            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -0.8% — Altcoin Longs blocked"
     elif sig_clean in ["SELL", "SHORT"]:
         if pulse.get("btc_15m_pumping", False):
             return False, "BTC currently pumping above 15M 9 EMA"
         if pulse.get("btc_1h_bullish", False):
             return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
+        if btc_2h_ret >= 0.8:
+            return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +0.8% — Altcoin Shorts blocked"
 
     # Rule 2: Altcoin Relative Strength (vs BTC 4H)
     if sig_clean in ["BUY", "LONG"] and alt_tf_data:
