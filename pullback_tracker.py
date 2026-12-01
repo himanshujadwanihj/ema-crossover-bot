@@ -381,8 +381,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected by BTC Micro-Gate ({btc_reason}).")
                     continue
 
-                # G. HARD ADX >= 20 CHOP FILTER FOR CRYPTO HTF RETESTS
-                # Eliminates weak/sideways ADX 14-18 chop coins where correlated SLs cluster.
+                # G. HARD ADX >= 20 & TREND-AGE (<= 24 BARS) FILTER FOR CRYPTO HTF RETESTS
+                # Eliminates weak/sideways ADX 14-18 chop coins and stale/exhausted (>24h) 1H trends.
                 adx_val_chk = (
                     float(prev_row['adx']) if ('adx' in prev_row and not pd.isna(prev_row['adx']))
                     else (float(row['adx']) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
@@ -391,6 +391,9 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 if tf_label not in ("5M", "15M") and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol):
                     if adx_val_chk < 20.0:
                         logger.info(f"FILTERED RETEST: {symbol} {tf_label} {sig_type} rejected — Weak Trend ADX {adx_val_chk:.1f} < 20.0 (Chop).")
+                        continue
+                    if tf_label == "1H" and (bars_ago is None or bars_ago < 0 or bars_ago > 24):
+                        logger.info(f"FILTERED RETEST: {symbol} 1H {sig_type} rejected — Exhausted Trend ({bars_ago} bars > 24 since 1H EMA cross).")
                         continue
 
                 sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data)
