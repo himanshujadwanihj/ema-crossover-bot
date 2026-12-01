@@ -180,12 +180,6 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
     retest_cands = []
     
     for tf, tf_key in tf_map.items():
-        # Skip BTC/ETH on 1H EMA Retest (120d PF=0.69; BTC/ETH trade 1H Squeeze/Breakout instead)
-        if tf_key == "1H":
-            from config import is_btc_or_eth_symbol
-            if is_btc_or_eth_symbol(symbol):
-                continue
-
         try:
             df = tf_data.get(tf_key)
             if df is None or len(df) < 30: continue
