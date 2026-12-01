@@ -675,10 +675,23 @@ def get_today_ist_str() -> str:
     return datetime.now(tz_ist).strftime("%Y-%m-%d")
 
 
+def _next_ist_midnight_ts(now_ts: float = None) -> float:
+    """Returns Unix timestamp for the next 00:00:00 IST (start of next calendar day)."""
+    try:
+        import zoneinfo
+        tz_ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+    except Exception:
+        tz_ist = timezone(timedelta(hours=5, minutes=30))
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    now_ist = datetime.fromtimestamp(cur_ts, tz=tz_ist)
+    next_mid = (now_ist + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return next_mid.timestamp()
+
+
 def get_circuit_breaker_status() -> dict:
     """
     Retrieves the current circuit breaker status.
-    Automatically resets counters when a new calendar day begins or when a 60m cooldown finishes.
+    Automatically resets counters when a new IST calendar day begins.
     """
     state = _load()
     cb = state.get("_CIRCUIT_BREAKER_STATE")
@@ -690,6 +703,7 @@ def get_circuit_breaker_status() -> dict:
             "date": today_str,
             "consecutive_sl_count": 0,
             "total_sl_today": 0,
+            "daily_sl_offset": 0,
             "total_tp_today": 0,
             "paused_until": 0.0,
             "pause_reason": "",
@@ -704,6 +718,7 @@ def get_circuit_breaker_status() -> dict:
             cb["paused_until"] = 0.0
             cb["pause_reason"] = ""
             cb["consecutive_sl_count"] = 0
+            cb["daily_sl_offset"] = int(cb.get("total_sl_today", 0) or 0)
             dirty = True
     if dirty:
         state["_CIRCUIT_BREAKER_STATE"] = cb
@@ -713,7 +728,7 @@ def get_circuit_breaker_status() -> dict:
 
 def is_trading_paused() -> tuple:
     """
-    Checks if trading is currently paused due to circuit breaker (5 consecutive SLs).
+    Checks if trading is currently paused due to daily 5-SL circuit breaker.
     Returns (is_paused: bool, remaining_seconds: float, reason: str).
     """
     cb = get_circuit_breaker_status()
@@ -721,19 +736,26 @@ def is_trading_paused() -> tuple:
     now_ts = time.time()
     if now_ts < paused_until:
         rem = paused_until - now_ts
-        reason = cb.get("pause_reason") or f"5 Consecutive SLs Hit ({cb.get('consecutive_sl_count', 5)} streak)"
+        reason = cb.get("pause_reason") or f"Daily Limit Reached: {cb.get('total_sl_today', 5)} Stop Losses Hit Today"
         return True, rem, reason
     return False, 0.0, ""
 
 
-def record_trade_result(is_sl: bool, symbol: str = "", pnl: float = 0.0, pause_minutes: int = 60, max_consecutive_sl: int = 5) -> tuple:
+def record_trade_result(
+    is_sl: bool,
+    symbol: str = "",
+    pnl: float = 0.0,
+    pause_minutes: int = 60,
+    max_consecutive_sl: int = 5,
+    max_daily_sl: int = 5,
+) -> tuple:
     """
-    Records a trade outcome (SL or TP/WIN) for the daily circuit breaker.
+    Records a trade outcome (SL or TP/WIN) for the daily 5-SL circuit breaker.
     - Deduplicates simultaneous/interleaved multi-account closes of the same symbol within 180s
       so copy-trading accounts never double-count 1 SL/TP twice.
-    - If SL: increments consecutive_sl_count. If >= max_consecutive_sl (5) and not already paused,
-      pauses trading for pause_minutes (60 min).
-    - If WIN/TP/BE: resets consecutive_sl_count to 0.
+    - Tracks total SLs in the IST day (total_sl_today): wins reset consecutive_sl_count,
+      NOT total_sl_today, so hitting max_daily_sl (5) total SLs in a day pauses trading until
+      00:00 AM IST the next day.
     Returns (circuit_breaker_triggered: bool, cb_state: dict).
     """
     cb = get_circuit_breaker_status()
@@ -762,28 +784,33 @@ def record_trade_result(is_sl: bool, symbol: str = "", pnl: float = 0.0, pause_m
     already_paused = now_ts < float(cb.get("paused_until") or 0.0)
     if is_sl:
         cb["total_sl_today"] = int(cb.get("total_sl_today", 0)) + 1
+        daily_offset = int(cb.get("daily_sl_offset", 0) or 0)
+        active_daily_sls = max(0, cb["total_sl_today"] - daily_offset)
         if not already_paused:
             cb["consecutive_sl_count"] = int(cb.get("consecutive_sl_count", 0)) + 1
             cb["last_trigger_symbol"] = symbol
 
-            # Check threshold (5 consecutive SLs)
-            if cb["consecutive_sl_count"] >= max_consecutive_sl:
-                cb["paused_until"] = now_ts + (pause_minutes * 60)
-                cb["pause_reason"] = f"Circuit Breaker: {cb['consecutive_sl_count']} Consecutive SLs Hit in a Day"
+            # Trigger strictly at 5 SLs in a day (even if separated by wins/BEs)
+            if active_daily_sls >= max_daily_sl or cb["consecutive_sl_count"] >= max_consecutive_sl:
+                cb["paused_until"] = _next_ist_midnight_ts(now_ts)
+                cb["pause_reason"] = (
+                    f"Circuit Breaker: {active_daily_sls} Stop Losses Hit Today (Max {max_daily_sl}/day)"
+                )
                 cb.setdefault("trigger_history", []).append({
                     "time_iso": datetime.now(timezone.utc).isoformat(),
                     "consecutive_sl_count": cb["consecutive_sl_count"],
+                    "total_sl_today": cb["total_sl_today"],
                     "trigger_symbol": symbol,
                     "paused_until_ts": cb["paused_until"],
                     "pause_minutes": pause_minutes
                 })
                 triggered = True
                 logger.warning(
-                    f"🚨 CIRCUIT BREAKER TRIGGERED: {cb['consecutive_sl_count']} consecutive SLs hit today. "
-                    f"Trading PAUSED for {pause_minutes} minutes until {datetime.fromtimestamp(cb['paused_until']).strftime('%H:%M:%S')}!"
+                    f"🚨 CIRCUIT BREAKER TRIGGERED: {active_daily_sls}/{max_daily_sl} SLs hit today. "
+                    f"Trading PAUSED until next IST midnight ({datetime.fromtimestamp(cb['paused_until']).strftime('%Y-%m-%d %H:%M:%S')})!"
                 )
     else:
-        # Win or Breakeven resets consecutive streak!
+        # Win or Breakeven resets consecutive streak only (daily SL count stays until midnight IST)
         cb["consecutive_sl_count"] = 0
         cb["total_tp_today"] = int(cb.get("total_tp_today", 0)) + 1
 
@@ -870,5 +897,6 @@ def resume_trading_manually() -> None:
     cb["paused_until"] = 0.0
     cb["pause_reason"] = "Manual Resume"
     cb["consecutive_sl_count"] = 0
+    cb["daily_sl_offset"] = int(cb.get("total_sl_today", 0) or 0)
     state["_CIRCUIT_BREAKER_STATE"] = cb
     _save(state)

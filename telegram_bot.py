@@ -1089,16 +1089,20 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
         realized_pnl = sum(float(p.get("realizedProfitInMarginAsset") or 0) for p in today_closed)
         pnl_sign = "+" if realized_pnl >= 0 else ""
 
+        from executor import classify_realized_pnl_outcome
         closed_lines = []
         for cp in today_closed:
             sym_c = executor.clean_sym(cp)
             pos_t = str(cp.get("positionType") or "SHORT").upper()
             sig_c = "SHORT" if pos_t in ("SHORT", "SELL") else "LONG"
             pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
+            entry_c = float(cp.get("entryPrice") or 0.0)
+            qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
             sign = "+" if pnl_inr >= 0 else ""
-            if abs(pnl_inr) <= 15.0:
+            cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, executor.usd_inr_rate)
+            if cls_r == "BE":
                 status_txt = "BREAKEVEN (CTC)"
-            elif pnl_inr > 15.0:
+            elif cls_r == "WIN":
                 status_txt = "TP WIN"
             else:
                 status_txt = "SL HIT"
@@ -1573,12 +1577,16 @@ async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool =
     last_trade_str = "None yet"
 
     if st_cl == 200 and isinstance(closed_raw, list) and closed_raw:
+        from executor import classify_realized_pnl_outcome
         for idx, cp in enumerate(closed_raw):
             pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
-            if abs(pnl_inr) <= 15.0:
+            entry_c = float(cp.get("entryPrice") or 0.0)
+            qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
+            cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, acc.usd_inr_rate)
+            if cls_r == "BE":
                 c_be += 1
                 be_friction += pnl_inr
-            elif pnl_inr > 15.0:
+            elif cls_r == "WIN":
                 c_wins += 1
                 gross_wins += pnl_inr
             else:
@@ -1589,7 +1597,7 @@ async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool =
                 csym = acc.clean_sym(cp)
                 cpos_t = str(cp.get("positionType") or "SHORT").upper()
                 csig = "BUY" if cpos_t in ("LONG", "BUY") else "SELL"
-                cstat = "WIN 🎯" if pnl_inr > 15 else ("LOSS 🔴" if pnl_inr < -15 else "BE ⚖️")
+                cstat = "WIN 🎯" if cls_r == "WIN" else ("LOSS 🔴" if cls_r == "SL" else "BE ⚖️")
                 csign = "+" if pnl_inr >= 0 else ""
                 last_trade_str = f"<b>{csym}</b> [{csig}] <code>{csign}₹{pnl_inr:,.2f}</code> ({cstat})"
 
@@ -1762,12 +1770,16 @@ async def build_account_trades_card(acc, session, acc_idx: int = 1, is_admin: bo
         
         ts_clean = up_at[:16].replace("T", " ") if up_at else "Recent"
         
-        if abs(pnl_inr) <= 15.0:
+        from executor import classify_realized_pnl_outcome
+        entry_c = float(cp.get("entryPrice") or 0.0)
+        qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
+        cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, acc.usd_inr_rate)
+        if cls_r == "BE":
             c_be += 1
             be_friction += pnl_inr
             status_txt = "BE"
             icon = "⚖️"
-        elif pnl_inr > 15.0:
+        elif cls_r == "WIN":
             c_wins += 1
             gross_wins += pnl_inr
             status_txt = "WIN"
@@ -2747,8 +2759,8 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
 
 async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "") -> None:
     """
-    Sends high-priority Telegram alert when max consecutive SLs (default 5) occur,
-    pausing trading for 60 minutes.
+    Sends high-priority Telegram alert when max daily SLs (default 5 in an IST day) occur,
+    pausing trading until 12:00 AM IST the next day.
     """
     try:
         import zoneinfo
@@ -2757,17 +2769,17 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
         tz_ist = timezone(timedelta(hours=5, minutes=30))
     
     resume_dt = datetime.fromtimestamp(paused_until_ts, tz=tz_ist)
-    resume_str = resume_dt.strftime("%I:%M %p IST")
+    resume_str = resume_dt.strftime("%d %b, %I:%M %p IST")
 
     sym_txt = f"🪙 Trigger Coin: <b>{trigger_symbol}</b>\n" if trigger_symbol else ""
     msg = (
         f"🚨 <b>RISK CIRCUIT BREAKER TRIGGERED</b> 🚨\n\n"
-        f"⚠️ <b>{int(streak_count)} Consecutive Stop Losses Hit in a Day!</b>\n"
+        f"⚠️ <b>{int(streak_count)} Stop Losses Hit Today (Daily Max 5 SL Reached)!</b>\n"
         f"{sym_txt}"
-        f"🛑 Consecutive Loss Streak: <b>{int(streak_count)} Trades</b>\n\n"
-        f"⏸️ <b>TRADING IS PAUSED FOR 60 MINUTES</b>\n"
+        f"🛑 Daily SL Count: <b>{int(streak_count)}/5 Trades</b>\n\n"
+        f"⏸️ <b>TRADING IS PAUSED FOR REST OF TODAY</b>\n"
         f"⏰ Trading Resumes At: <code>{resume_str}</code>\n\n"
-        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are frozen for 60 minutes. Active positions remain protected by exchange TP/SL brackets.</i>"
+        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are paused until tomorrow (12:00 AM IST). Active positions remain protected by exchange TP/SL brackets.</i>"
     )
     try:
         await send_text_alert(msg)
@@ -2819,8 +2831,8 @@ def build_market_inactivity_message(diag: dict = None) -> str:
     reasons = []
     if is_cb_paused:
         reasons.append(
-            f"<b>Risk Circuit Breaker Pause:</b> {int(cb_state.get('consecutive_sl_count', 5))} consecutive SLs hit — "
-            f"capital shield active ({cb_rem_secs / 60:.0f}m cooldown left)."
+            f"<b>Risk Circuit Breaker Pause:</b> {int(cb_state.get('total_sl_today', 5))} SLs hit today (Daily Max 5) — "
+            f"capital shield active ({cb_rem_secs / 60:.0f}m left until reset)."
         )
 
     if shock_ctx.get("active"):

@@ -98,28 +98,28 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 def get_sl_cap_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0220
+        return 0.0175
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
         return 0.0090 # 0.90% max SL for Gold (~$33 max at $3650)
     elif "XAG" in sym or "SILVER" in sym:
-        return 0.0150 # 1.50% max SL for Silver
+        return 0.0120 # 1.20% max SL for Silver (capped for 4% margin safety)
     elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
-        return 0.0180 # 1.80% max SL for Crude Oil / Gas
+        return 0.0120 # 1.20% max SL for Crude Oil / Gas
     elif any(c in sym for c in ("COPPER", "BRONZE", "HG")):
-        return 0.0180 # 1.80% max SL for Copper / Bronze
+        return 0.0120 # 1.20% max SL for Copper / Bronze
     elif "BTC" in sym:
         return 0.0120 # 1.20% max SL for BTC
     elif "ETH" in sym:
-        return 0.0160 # 1.60% max SL for ETH
+        return 0.0150 # 1.50% max SL for ETH
     elif "SOL" in sym:
-        return 0.0250 # 2.50% max SL for SOL (prevents premature noise caps)
+        return 0.0175 # 1.75% max SL for SOL (aligned to 4% margin risk)
     else:
-        return 0.0250 # 2.50% max SL for Altcoins (Strictly prevents large SL!)
+        return 0.0175 # 1.75% max SL for Altcoins (aligned to 4% margin risk)
 
 def get_min_sl_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0120
+        return 0.0100
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
         return 0.0050 # 0.50% min SL for Gold (protects 5M/15M/1H against micro-wick stopouts)
@@ -134,9 +134,25 @@ def get_min_sl_percent(symbol: str) -> float:
     elif "ETH" in sym:
         return 0.0070 # 0.70% min SL for ETH
     elif "SOL" in sym:
-        return 0.0120 # 1.20% min SL for SOL (backtest-verified floor)
+        return 0.0100 # 1.00% min SL for SOL
     else:
-        return 0.0120 # 1.20% min SL for Altcoins (avoids micro-wick stopouts)
+        return 0.0100 # 1.00% min SL for Altcoins (avoids micro-wick stopouts)
+
+
+def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, direction: str) -> float:
+    """Clamps an SL price into the asset's [get_min_sl_percent, get_sl_cap_percent] distance from ref_price."""
+    ref = float(ref_price or 0.0)
+    if ref <= 0:
+        return float(sl_price or 0.0)
+    is_buy = str(direction or "").upper() in ("BUY", "LONG")
+    min_pct = get_min_sl_percent(symbol)
+    max_pct = get_sl_cap_percent(symbol)
+    sl_val = float(sl_price or 0.0)
+    if sl_val <= 0 or (is_buy and sl_val >= ref) or ((not is_buy) and sl_val <= ref):
+        dist = ref * min(max(0.015, min_pct), max_pct)
+    else:
+        dist = min(max(abs(ref - sl_val), ref * min_pct), ref * max_pct)
+    return (ref - dist) if is_buy else (ref + dist)
 
 def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = 1.5) -> tuple:
     """
