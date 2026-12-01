@@ -51,7 +51,8 @@ from config import (
     TELEGRAM_CHAT_ID,
     clean_contract_symbol,
     to_shark_symbol,
-    get_symbol_price_multiplier
+    get_symbol_price_multiplier,
+    is_night_maintenance_window,
 )
 from telegram_bot import format_price, send_text_alert, send_text_to_chat
 
@@ -370,6 +371,8 @@ class SharkExchangeExecutor:
         self._notified_filled_positions = set()  # set of positionIds already notified of entry fill to Telegram
         self._last_positions_fetch_ok = True
         self._last_orders_fetch_ok = True
+        self._sweep_first_seen = {}  # order/symbol key -> UTC datetime fallback if exchange payload omits timestamp
+        self._missing_ts_logged = set()
 
     async def send_alert(self, message: str):
         """Sends isolated alert to this specific account's Telegram DM and CCs Master Admin."""
@@ -1964,47 +1967,77 @@ class SharkExchangeExecutor:
         try:
             all_orders = await self.get_open_orders(session)
             if not all_orders:
+                self._sweep_first_seen.clear()
                 return
 
             now_utc = datetime.now(timezone.utc)
+            night_active = is_night_maintenance_window(now_utc)
+            active_track_keys = set()
+
             for o in all_orders:
-                # Skip POSITION bracket orders (SL/TP) — we ONLY sweep un-filled ENTRY orders
-                place_type = str(o.get("placeType") or "").upper()
-                is_reduce_only = o.get("reduceOnly", False)
-                sub_type = str(o.get("subType") or "").upper()
-                order_type = str(o.get("type") or "").upper()
+                try:
+                    # Skip POSITION bracket orders (SL/TP) — we ONLY sweep un-filled ENTRY orders
+                    place_type = str(o.get("placeType") or "").upper()
+                    is_reduce_only = bool(o.get("reduceOnly", False))
+                    sub_type = str(o.get("subType") or "").upper()
+                    order_type = str(o.get("type") or "").upper()
 
-                # NOTE: Never check linkType in ('ORDER_SL', 'ORDER_TP') here! Primary ENTRY limit orders submitted
-                # with an attached SL carry linkType='ORDER_SL'. Checking linkType caused sweeper to skip all entry orders!
-                if place_type == "POSITION" or is_reduce_only or sub_type in ("STOP_LOSS", "TAKE_PROFIT") or order_type in ("STOP_MARKET", "STOP_LIMIT", "STOP"):
-                    continue
+                    # NOTE: Never check linkType in ('ORDER_SL', 'ORDER_TP') here! Primary ENTRY limit orders submitted
+                    # with an attached SL carry linkType='ORDER_SL'. Checking linkType caused sweeper to skip all entry orders!
+                    if place_type == "POSITION" or is_reduce_only or sub_type in ("STOP_LOSS", "TAKE_PROFIT") or order_type in ("STOP_MARKET", "STOP_LIMIT", "STOP"):
+                        continue
 
-                # Parse order creation time (handles numeric ms/s timestamps, ISO strings, and state fallback)
-                order_time = None
-                raw_time = o.get("time") or o.get("createdAt") or o.get("timestamp") or o.get("created_at")
-                if raw_time is not None:
-                    try:
-                        raw_s = str(raw_time).strip()
-                        if raw_s.replace(".", "", 1).isdigit():
-                            ts_num = float(raw_s)
-                            if ts_num > 1e11:  # Milliseconds
-                                ts_num /= 1000.0
-                            order_time = datetime.fromtimestamp(ts_num, tz=timezone.utc)
-                        else:
-                            clean_t_str = raw_s.replace("Z", "+00:00").replace(" ", "T")
-                            order_time = datetime.fromisoformat(clean_t_str)
-                            if order_time.tzinfo is None:
-                                order_time = order_time.replace(tzinfo=timezone.utc)
-                    except Exception as parse_err:
-                        logger.debug(f"Order time parse error for raw {raw_time}: {parse_err}")
+                    sym = clean_contract_symbol(
+                        self.clean_sym(o) or o.get("symbol") or o.get("contractPair") or o.get("contractName") or ""
+                    )
+                    cid = o.get("clientOrderId")
+                    if not cid and sym and sym in self._pending_entry_orders:
+                        cid = self._pending_entry_orders[sym].get("clientOrderId")
+                    oid = o.get("orderId") or o.get("id")
+                    track_key = str(cid or oid or sym or id(o))
+                    active_track_keys.add(track_key)
 
-                # Fallback to state limit_placed_at if exchange order payload lacks parseable timestamp
-                if order_time is None:
-                    sym_fallback = clean_contract_symbol(o.get("symbol") or "")
-                    if sym_fallback:
+                    # Parse order creation time (handles numeric us/ms/s timestamps, ISO strings, and fallbacks)
+                    order_time = None
+                    raw_time = (
+                        o.get("time") or o.get("createdAt") or o.get("createTime") or o.get("createdTime")
+                        or o.get("timestamp") or o.get("created_at") or o.get("updateTime") or o.get("updatedAt")
+                        or o.get("transactTime")
+                    )
+                    if raw_time is not None:
+                        try:
+                            raw_s = str(raw_time).strip()
+                            if raw_s.replace(".", "", 1).isdigit():
+                                ts_num = float(raw_s)
+                                if ts_num > 1e14:  # Microseconds
+                                    ts_num /= 1e6
+                                elif ts_num > 1e11:  # Milliseconds
+                                    ts_num /= 1000.0
+                                order_time = datetime.fromtimestamp(ts_num, tz=timezone.utc)
+                            else:
+                                clean_t_str = raw_s.replace("Z", "+00:00").replace(" ", "T")
+                                order_time = datetime.fromisoformat(clean_t_str)
+                                if order_time.tzinfo is None:
+                                    order_time = order_time.replace(tzinfo=timezone.utc)
+                        except Exception as parse_err:
+                            logger.debug(f"Order time parse error for raw {raw_time}: {parse_err}")
+
+                    # Fallback 1: in-memory _pending_entry_orders placed_at timestamp
+                    if order_time is None and sym and sym in self._pending_entry_orders:
+                        p_ts = self._pending_entry_orders[sym].get("placed_at")
+                        if p_ts:
+                            try:
+                                order_time = datetime.fromtimestamp(float(p_ts), tz=timezone.utc)
+                            except Exception:
+                                pass
+
+                    # Fallback 2: state limit_placed_at / sent_at ONLY for matching active PENDING entry
+                    st_exp = None
+                    if sym:
                         from state import get_latest_symbol_state
-                        st = get_latest_symbol_state(sym_fallback)
-                        placed_str = st.get("limit_placed_at") or st.get("sent_at")
+                        st_exp = get_latest_symbol_state(sym)
+                    if order_time is None and st_exp and st_exp.get("outcome", "PENDING") == "PENDING":
+                        placed_str = st_exp.get("limit_placed_at") or st_exp.get("sent_at")
                         if placed_str:
                             try:
                                 order_time = datetime.fromisoformat(str(placed_str).replace("Z", "+00:00"))
@@ -2013,49 +2046,64 @@ class SharkExchangeExecutor:
                             except Exception:
                                 pass
 
-                sym = clean_contract_symbol(o.get("symbol") or self.clean_sym(o) or "")
-                night_active = is_night_maintenance_window()
-                should_cancel = False
-                cancel_reason = ""
-                elapsed_mins = 0.0
-                order_expire_mins = float(max_minutes)
+                    # Fallback 3: in-memory first-seen clock so order still expires after max_minutes
+                    if order_time is None:
+                        if track_key not in self._sweep_first_seen:
+                            self._sweep_first_seen[track_key] = now_utc
+                            if track_key not in self._missing_ts_logged:
+                                self._missing_ts_logged.add(track_key)
+                                logger.warning(f"EXCHANGE SWEEPER: No creation timestamp on open entry order for {sym} (keys={list(o.keys())}); tracking from now.")
+                        order_time = self._sweep_first_seen[track_key]
 
-                if night_active:
-                    should_cancel = True
-                    cancel_reason = "Night Maintenance Window (12:30 AM - 05:30 AM IST) — purging unfilled entry limit to prevent sleep-time fills."
-                elif order_time is not None:
-                    elapsed_mins = (now_utc - order_time).total_seconds() / 60.0
-                    if sym:
-                        from state import get_latest_symbol_state
-                        st_exp = get_latest_symbol_state(sym)
-                        if st_exp and st_exp.get("limit_expire_mins"):
-                            order_expire_mins = float(st_exp["limit_expire_mins"])
-                    if elapsed_mins >= order_expire_mins:
+                    should_cancel = False
+                    cancel_reason = ""
+                    elapsed_mins = max(0.0, (now_utc - order_time).total_seconds() / 60.0)
+                    order_expire_mins = float(max_minutes)
+
+                    if night_active:
                         should_cancel = True
-                        cancel_reason = f"Entry limit not filled within {int(order_expire_mins)} minutes."
+                        cancel_reason = "Night Maintenance Window (12:30 AM - 05:30 AM IST) — purging unfilled entry limit to prevent sleep-time fills."
+                    else:
+                        if (
+                            st_exp
+                            and st_exp.get("outcome", "PENDING") == "PENDING"
+                            and not st_exp.get("tp1_hit")
+                            and st_exp.get("limit_expire_mins")
+                        ):
+                            order_expire_mins = min(60.0, float(st_exp["limit_expire_mins"]))
+                        if elapsed_mins >= order_expire_mins:
+                            should_cancel = True
+                            cancel_reason = f"Entry limit not filled within {int(order_expire_mins)} minutes."
 
-                if should_cancel:
-                    cid = o.get("clientOrderId")
-                    if not cid and sym in self._pending_entry_orders:
-                        cid = self._pending_entry_orders[sym].get("clientOrderId")
-
-                    if cid:
-                        st, res = await self.shark_delete(session, "/v1/order/delete-order", {"clientOrderId": str(cid)})
-                        if st in (200, 201):
-                            log_tag = "NIGHT PURGE" if night_active else f"Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins"
-                            logger.info(f"EXCHANGE SWEEPER: Cancelled entry order {cid} for {sym} ({log_tag})")
-                            self._pending_entry_orders.pop(sym, None)
-                            self._session_active_symbols.pop(sym, None)
-                            hdr = "NIGHT MAINTENANCE LIMIT PURGE" if night_active else f"{int(order_expire_mins)}-MIN LIMIT EXPIRATION"
-                            msg = (
-                                f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({hdr})</b>\n\n"
-                                f"<b>Asset:</b> {sym}\n"
-                                f"<b>Status:</b> {cancel_reason}\n"
-                                f"<b>Action:</b> ✅ Order cancelled directly on exchange with ₹0 INR loss."
-                            )
-                            await self.send_alert(msg)
+                    if should_cancel:
+                        del_param = {"clientOrderId": str(cid)} if cid else ({"orderId": str(oid)} if oid else None)
+                        if del_param:
+                            st_code, res = await self.shark_delete(session, "/v1/order/delete-order", del_param)
+                            if st_code in (200, 201):
+                                log_tag = "NIGHT PURGE" if night_active else f"Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins"
+                                logger.info(f"EXCHANGE SWEEPER: Cancelled entry order {del_param} for {sym} ({log_tag})")
+                                self._pending_entry_orders.pop(sym, None)
+                                self._session_active_symbols.pop(sym, None)
+                                self._sweep_first_seen.pop(track_key, None)
+                                hdr = "NIGHT MAINTENANCE LIMIT PURGE" if night_active else f"{int(order_expire_mins)}-MIN LIMIT EXPIRATION"
+                                msg = (
+                                    f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({hdr})</b>\n\n"
+                                    f"<b>Asset:</b> {sym}\n"
+                                    f"<b>Status:</b> {cancel_reason}\n"
+                                    f"<b>Action:</b> ✅ Order cancelled directly on exchange with ₹0 INR loss."
+                                )
+                                await self.send_alert(msg)
+                            else:
+                                logger.warning(f"EXCHANGE SWEEPER: Shark returned {st_code} when cancelling {del_param} for {sym}: {res}")
                         else:
-                            logger.warning(f"EXCHANGE SWEEPER: Shark returned {st} when cancelling {cid} for {sym}: {res}")
+                            logger.warning(f"EXCHANGE SWEEPER: Expired entry order for {sym} missing clientOrderId/orderId (keys={list(o.keys())})")
+                except Exception as o_err:
+                    logger.error(f"Error sweeping individual entry order {o.get('symbol') or o.get('clientOrderId')}: {o_err}")
+
+            # Prune disappeared orders from first-seen tracker
+            for k_old in list(self._sweep_first_seen.keys()):
+                if k_old not in active_track_keys:
+                    self._sweep_first_seen.pop(k_old, None)
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
 
