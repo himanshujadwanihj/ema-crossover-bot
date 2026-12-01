@@ -8,36 +8,34 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ── Telegram ──────────────────────────────────────────────────────────────────
-TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "8921341725:AAFRPRj9xxPIuEyNLTR8Iob0TtIC54n1hfE")
-TELEGRAM_CHAT_ID: str   = os.getenv("TELEGRAM_CHAT_ID", "771305593")
-if not TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID == "8921341725":
-    TELEGRAM_CHAT_ID = "771305593"
+TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID: str   = os.getenv("TELEGRAM_CHAT_ID", "")
 
 TELEGRAM_NEWS_CHANNEL_ID: str = os.getenv("TELEGRAM_NEWS_CHANNEL_ID", "-1004354909509")
-TELEGRAM_SIGNAL_CHANNEL_ID: str = "-1004463573705"   # EMA Cross Channel
-TELEGRAM_SCANNER_CHANNEL_ID: str = "-1004332146822"  # EMA Scanner Channel
-TELEGRAM_TRADING_CHANNEL_ID: str = "771305593"        # Personal DM Chat ID for Trading Activity
+TELEGRAM_SIGNAL_CHANNEL_ID: str = os.getenv("TELEGRAM_SIGNAL_CHANNEL_ID", "-1004463573705")   # EMA Cross Channel
+TELEGRAM_SCANNER_CHANNEL_ID: str = os.getenv("TELEGRAM_SCANNER_CHANNEL_ID", "-1004332146822")  # EMA Scanner Channel
+TELEGRAM_TRADING_CHANNEL_ID: str = os.getenv("TELEGRAM_TRADING_CHANNEL_ID", TELEGRAM_CHAT_ID)
 
 # ── New Filter Mini App Bot (AlphaCryptoSignals @Alpha_Crypto_SignalBot) ───────
-FILTER_BOT_TOKEN: str = os.getenv("FILTER_BOT_TOKEN", "8990708294:AAHQAUYGrFSPs7Pi2bAYNvLexheJeqZeAMM")
+FILTER_BOT_TOKEN: str = os.getenv("FILTER_BOT_TOKEN", "")
 
 # ── Shark Exchange Auto-Trader Settings (Multi-Account Enabled) ───────────────
-AUTO_TRADING_ENABLED: bool = True   # Live Real Money Auto-Trading on Shark Exchange
+AUTO_TRADING_ENABLED: bool = os.getenv("AUTO_TRADING_ENABLED", "true").lower() in ("true", "1", "yes")
 PAPER_TRADING_ENABLED: bool = False  # User Directive: Paper trading completely paused; 100% focus on Live Trading
 
-# Account 1 (Main Account / Master)
+# Account 1 (Main Account / Master — configured via environment variables)
 SHARK_ACC1_NAME: str         = os.getenv("SHARK_ACC1_NAME", "Main_Account")
-SHARK_API_KEY: str           = os.getenv("SHARK_API_KEY", "052e905d55872cc219fdf28b92012287")
-SHARK_API_SECRET: str        = os.getenv("SHARK_API_SECRET", "b8c561b45bd6328ea3aa5cbb789847e4")
+SHARK_API_KEY: str           = os.getenv("SHARK_API_KEY", "")
+SHARK_API_SECRET: str        = os.getenv("SHARK_API_SECRET", "")
 SHARK_ACC1_API_KEY: str      = os.getenv("SHARK_ACC1_API_KEY", SHARK_API_KEY)
 SHARK_ACC1_API_SECRET: str   = os.getenv("SHARK_ACC1_API_SECRET", SHARK_API_SECRET)
-SHARK_ACC1_CHAT_ID: str      = os.getenv("SHARK_ACC1_CHAT_ID", os.getenv("TELEGRAM_CHAT_ID", "771305593"))
+SHARK_ACC1_CHAT_ID: str      = os.getenv("SHARK_ACC1_CHAT_ID", TELEGRAM_CHAT_ID)
 
-# Account 2 (Anuj Sharma)
-SHARK_ACC2_NAME: str         = os.getenv("SHARK_ACC2_NAME", "Anuj Sharma")
-SHARK_ACC2_API_KEY: str      = os.getenv("SHARK_ACC2_API_KEY", "8a3e3c38374368cf13196e0f93134d4b")
-SHARK_ACC2_API_SECRET: str   = os.getenv("SHARK_ACC2_API_SECRET", "b4078240b33fe11328acd091a39df141")
-SHARK_ACC2_CHAT_ID: str      = os.getenv("SHARK_ACC2_CHAT_ID", "1010973596")
+# Account 2 (Secondary Copy Account — configured via environment variables)
+SHARK_ACC2_NAME: str         = os.getenv("SHARK_ACC2_NAME", "Account_2")
+SHARK_ACC2_API_KEY: str      = os.getenv("SHARK_ACC2_API_KEY", "")
+SHARK_ACC2_API_SECRET: str   = os.getenv("SHARK_ACC2_API_SECRET", "")
+SHARK_ACC2_CHAT_ID: str      = os.getenv("SHARK_ACC2_CHAT_ID", "")
 
 # Account 3 (Optional 3rd Account)
 SHARK_ACC3_NAME: str         = os.getenv("SHARK_ACC3_NAME", "Account_3")
@@ -68,18 +66,18 @@ def get_shark_accounts() -> list:
             "name": SHARK_ACC1_NAME,
             "api_key": SHARK_ACC1_API_KEY,
             "api_secret": SHARK_ACC1_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC1_CHAT_ID or "771305593"),
+            "telegram_chat_id": str(SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
             "leverage": AUTO_TRADE_LEVERAGE,
             "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
         })
-    # Account 2 (Anuj Sharma)
+    # Account 2 (Secondary Copy Account)
     if SHARK_ACC2_API_KEY and SHARK_ACC2_API_SECRET and len(SHARK_ACC2_API_KEY) > 10:
         accounts.append({
             "id": 2,
             "name": SHARK_ACC2_NAME,
             "api_key": SHARK_ACC2_API_KEY,
             "api_secret": SHARK_ACC2_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC2_CHAT_ID or SHARK_ACC1_CHAT_ID or "771305593"),
+            "telegram_chat_id": str(SHARK_ACC2_CHAT_ID or SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
             "leverage": AUTO_TRADE_LEVERAGE,
             "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
         })
@@ -90,7 +88,7 @@ def get_shark_accounts() -> list:
             "name": SHARK_ACC3_NAME,
             "api_key": SHARK_ACC3_API_KEY,
             "api_secret": SHARK_ACC3_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC3_CHAT_ID or SHARK_ACC1_CHAT_ID or "771305593"),
+            "telegram_chat_id": str(SHARK_ACC3_CHAT_ID or SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
             "leverage": AUTO_TRADE_LEVERAGE,
             "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
         })

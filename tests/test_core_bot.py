@@ -1095,6 +1095,43 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await ex_fp.execute_fill_protection(MagicMock(), "SOL/USDT", "BUY", "p1", 2.0, sl=100.0, tp1=103.0, tp2=103.0, fill_price=101.5)
         self.assertAlmostEqual(ex_fp.shark_post.call_args_list[1][0][2]["stopLossPrice"], 99.7, places=2)
 
+        # 8. orderId fallback when clientOrderId is omitted in modify_stop_loss and update_trailing_sl_on_tp_hit
+        ex_oid = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex_oid.send_alert = AsyncMock()
+        ex_oid.get_open_position = AsyncMock(return_value={
+            "symbol": "SOLUSDT", "positionId": "pos_oid", "quantity": "2.0",
+            "entryPrice": "100.0", "liquidationPrice": "90.0",
+        })
+        ex_oid.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_oid_only",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+            "stopLossPrice": "98.5", "stopPrice": "98.5",
+        }])
+        ex_oid.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex_oid.shark_post = AsyncMock(return_value=(200, {"orderId": "sl_new_ok"}))
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: float(q)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq, is_trailed=False: sl):
+            self.assertTrue(await ex_oid.modify_stop_loss(MagicMock(), "SOLUSDT", "BUY", 100.12, 2.0, is_trailed=True))
+        ex_oid.shark_delete.assert_awaited_once_with(
+            ex_oid.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "sl_oid_only"}
+        )
+
+        # Full TP1 exit cleanup uses orderId fallback cleanly via shark_delete (no missing cancel_order AttributeError)
+        ex_oid.shark_delete.reset_mock()
+        ex_oid.get_open_position = AsyncMock(return_value=None)
+        ex_oid.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_rest_oid",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+        }])
+        with patch("state.get_latest_symbol_state", return_value={"initial_sl": 98.5, "signal": "BUY", "total_qty": 2.0}), \
+             patch("state._load", return_value={}), \
+             patch("state._save"):
+            await ex_oid.update_trailing_sl_on_tp_hit(MagicMock(), "SOLUSDT", "TP1", 100.0, 102.25, 102.25)
+        ex_oid.shark_delete.assert_awaited_once_with(
+            ex_oid.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "sl_rest_oid"}
+        )
+
 
 
 if __name__ == "__main__":

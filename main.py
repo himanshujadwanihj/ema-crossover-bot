@@ -2223,7 +2223,7 @@ async def main_loop():
                                     # For multi-account continuation signals, an account already holding `sym` can always trail SL/TP,
                                     # while any secondary account opening a fresh trade on `sym` must still honor its directional cap.
                                     cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
-                                    slot_cap = 2 if (is_shock_active and not is_cand_exempt_shock) else 5
+                                    slot_cap = 2 if ((is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
                                     slot_info = await executor.get_directional_risk_slots(
                                         session,
                                         signal=sig,
