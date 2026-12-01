@@ -225,15 +225,18 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             now_utc = datetime.now(timezone.utc)
 
             # REAL-TIME CLOCK 30-MIN EXPIRY CHECK (Does not wait for 1H candle to close!)
+            def _pos_has_qty(p_obj):
+                return bool(p_obj) and any(
+                    abs(float(p_obj.get(k) or 0)) > 0
+                    for k in ("quantity", "holdQty", "positionAmount", "amount", "size", "volume", "openQty", "posQty")
+                )
+
             if not limit_filled:
                 has_pos = False
                 if shark_order_placed:
                     from executor import executor
                     pos = await executor.get_open_position(session, symbol)
-                    if pos and any(
-                        abs(float(pos.get(k) or 0)) > 0
-                        for k in ("quantity", "holdQty", "positionAmount", "amount", "size", "volume", "openQty", "posQty")
-                    ):
+                    if _pos_has_qty(pos):
                         has_pos = True
                         limit_filled = True
                         update_trade_progress(key, limit_filled=True, limit_filled_at=now_utc.isoformat())
@@ -255,17 +258,20 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 if candle_dt.tzinfo is None:
                     candle_dt = candle_dt.replace(tzinfo=timezone.utc)
                 
-                # Rule 1: Limit Order Fill Check (Direct Shark API Check)
+                # Rule 1: Limit Order Fill Check (Direct Shark API Check for live orders; candle fill ONLY for paper)
                 if not limit_filled:
                     has_pos = False
                     if shark_order_placed:
                         from executor import executor
                         pos = await executor.get_open_position(session, symbol)
-                        if pos and float(pos.get("quantity", 0)) > 0:
+                        if _pos_has_qty(pos):
                             has_pos = True
                     
-                    if has_pos or (direction == "BUY" and row['low'] <= entry and candle_dt <= limit_cutoff) or \
-                       (direction == "SELL" and row['high'] >= entry and candle_dt <= limit_cutoff):
+                    candle_touched = (not shark_order_placed) and (
+                        (direction == "BUY" and row['low'] <= entry and candle_dt <= limit_cutoff)
+                        or (direction == "SELL" and row['high'] >= entry and candle_dt <= limit_cutoff)
+                    )
+                    if has_pos or candle_touched:
                         limit_filled = True
                         limit_filled_at_dt = candle_dt
                         limit_filled_at_str = candle_dt.isoformat()
@@ -282,10 +288,10 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                     else:
                         continue
 
-                # Rule 4: 18-Hour Time-Based Expiration Gate (from fill time)
+                # Rule 4: 18-Hour Time-Based Expiration Gate (Paper simulation only; Shark live uses authoritative 20H timeout)
                 fill_dt = limit_filled_at_dt or limit_placed_at
                 expire_cutoff = fill_dt + timedelta(hours=18)
-                if candle_dt > expire_cutoff:
+                if (not shark_order_placed) and candle_dt > expire_cutoff:
                     if tp2_hit:
                         outcome = "TP2_EXIT"
                     elif tp1_hit:
@@ -2169,6 +2175,7 @@ async def main_loop():
                                     # Trades whose live SL is moved to Breakeven (entry price) or Profit-Lock are Zero-Risk & EXEMPT!
                                     cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
                                     slot_cap = 2 if (is_shock_active and not is_cand_exempt_shock) else 5
+                                    blocked_acc_names = []
                                     if not is_same_dir_continuation:
                                         slot_info = await executor.get_directional_risk_slots(
                                             session,
@@ -2176,6 +2183,7 @@ async def main_loop():
                                             max_at_risk=slot_cap,
                                             batch_submitted_syms=batch_submitted_by_dir[cand_dir],
                                         )
+                                        blocked_acc_names = slot_info.get("blocked_accounts") or []
                                         if slot_info["breakeven_syms"]:
                                             logger.info(
                                                 f"🛡️ Directional Risk Slots [{cand_dir}]: {slot_info['at_risk_count']}/{slot_cap} at-risk "
@@ -2202,7 +2210,8 @@ async def main_loop():
                                             session, sym, sig, cand["entry"], cand["sl"], 
                                             cand["tp1"], cand["tp2"],
                                             aligned_count=stars,
-                                            adx=cand.get("adx")
+                                            adx=cand.get("adx"),
+                                            skip_accounts=blocked_acc_names,
                                         )
                                     except Exception as e_exec:
                                         logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

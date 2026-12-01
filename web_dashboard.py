@@ -821,6 +821,7 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
         
         async with aiohttp.ClientSession() as s:
             primary_pos = await executor.primary.get_open_positions(s)
+            primary_orders = await executor.primary.get_open_orders(s)
             target_pos = await target_acc.get_open_positions(s)
             target_orders = await target_acc.get_open_orders(s)
             
@@ -838,7 +839,7 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                     skipped.append({"symbol": sym, "reason": "Already active or resting on target account"})
                     continue
                     
-                qty = abs(float(p.get("quantity") or p.get("positionAmount") or 0))
+                qty = abs(float(p.get("quantity") or p.get("holdQty") or p.get("positionAmount") or p.get("amount") or p.get("size") or 0))
                 if qty <= 0:
                     continue
                     
@@ -849,15 +850,28 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                 sl = float(p.get("stopLossPrice") or p.get("stopLoss") or 0)
                 tp1 = float(p.get("takeProfitPrice") or p.get("takeProfit") or 0)
                 tp2 = float(p.get("takeProfitPrice2") or 0)
+                for ord_p in primary_orders:
+                    if executor.primary.clean_sym(ord_p) != sym:
+                        continue
+                    st_up = str(ord_p.get("subType") or ord_p.get("linkType") or "").upper()
+                    typ_up = str(ord_p.get("type") or "").upper()
+                    px_o = float(ord_p.get("stopLossPrice") or ord_p.get("stopPrice") or ord_p.get("price") or 0)
+                    if px_o <= 0:
+                        continue
+                    if sl <= 0 and ("STOP_LOSS" in st_up or "SL" in st_up or typ_up in ("STOP_MARKET", "STOP_LIMIT", "STOP")):
+                        sl = px_o
+                    elif tp1 <= 0 and (ord_p.get("placeType") == "POSITION" or ord_p.get("reduceOnly")) and typ_up == "LIMIT":
+                        tp1 = px_o
                 
                 curr_p = await fetch_live_market_price(s, sym)
                 use_entry = curr_p if curr_p > 0 else entry
-                if sl == 0:
-                    sl = use_entry * 1.022 if sig == "SELL" else use_entry * 0.978
-                if tp1 == 0:
-                    tp1 = use_entry * 0.96 if sig == "SELL" else use_entry * 1.04
+                if sl == 0 or (sig == "BUY" and sl >= use_entry) or (sig == "SELL" and sl <= use_entry):
+                    sl = use_entry * 1.015 if sig == "SELL" else use_entry * 0.985
+                if tp1 == 0 or (sig == "BUY" and tp1 <= use_entry) or (sig == "SELL" and tp1 >= use_entry):
+                    risk_u = abs(use_entry - sl) or (use_entry * 0.015)
+                    tp1 = use_entry - 1.5 * risk_u if sig == "SELL" else use_entry + 1.5 * risk_u
                 if tp2 == 0:
-                    tp2 = use_entry * 0.93 if sig == "SELL" else use_entry * 1.07
+                    tp2 = tp1
                     
                 logger.info(f"🔄 SYNC POSITIONS: Executing {sym} [{sig}] on {target_acc.name} at entry {use_entry}")
                 res = await target_acc.execute_signal_trade(

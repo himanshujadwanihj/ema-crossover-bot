@@ -378,6 +378,7 @@ class SharkExchangeExecutor:
         self._positions_cache = (0.0, None)
         self._leverage_configured = {}  # clean_sym -> leverage cached per session to avoid pre-order POST latency
         self._bg_tasks = set()
+        self._recent_closed_ts = {}  # clean_sym -> epoch sec when closed on exchange (guards parity re-entry)
 
     def _invalidate_order_caches(self) -> None:
         self._orders_cache = (0.0, None)
@@ -1187,9 +1188,7 @@ class SharkExchangeExecutor:
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
-        - Enforces 7x Leverage.
-        - Enforces ₹1,000 INR Margin cap.
-        - Excludes BTC and ETH from execution.
+        - Enforces configured dynamic leverage (default 10x) & 2.0% free-margin sizing (Min ₹500).
         - Enforces Single Order Margin Shield (rejects duplicate margin blocks).
         - Submits Entry Limit Order with Stop-Loss attached.
         """
@@ -2261,6 +2260,7 @@ class SharkExchangeExecutor:
             if just_closed:
                 for c_sym_done in just_closed:
                     self._reset_symbol_locks(c_sym_done)
+                    self._recent_closed_ts[c_sym_done] = time.time()
                 st_cl, closed_list = await self.shark_get(session, "/v1/positions/CLOSED")
                 if st_cl == 200 and isinstance(closed_list, list):
                     for c_sym in just_closed:
@@ -3084,6 +3084,7 @@ class MultiAccountExecutor:
     def __init__(self):
         self.accounts: list[SharkExchangeExecutor] = []
         self._parity_synced_pos_ids: set[tuple[str, str]] = set()
+        self._parity_retry_ts: dict[str, float] = {}
         self._dispatch_sem = asyncio.Semaphore(15)
         self._init_accounts()
 
@@ -3173,6 +3174,82 @@ class MultiAccountExecutor:
 
     cancel_open_orders_for_symbol = cancel_all_open_orders
 
+    async def place_tp_limits(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        direction: str,
+        entry: float,
+        tp1: float,
+        tp2: float,
+        tp3: float = None,
+        initial_sl: float = None,
+        adx: float = None,
+    ) -> bool:
+        """Places/refreshes TP limits across ALL configured accounts holding an open position for symbol."""
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if not configured_accs:
+            return False
+
+        async def _place_if_open(acc):
+            pos = await acc.get_open_position(session, symbol)
+            if not pos:
+                return None
+            return await acc.place_tp_limits(
+                session, symbol, direction, entry, tp1, tp2,
+                tp3=tp3, initial_sl=initial_sl, adx=adx,
+            )
+
+        results = await asyncio.gather(*[
+            self._run_bounded(lambda a=acc: _place_if_open(a), max_retries=1)
+            for acc in configured_accs
+        ], return_exceptions=True)
+        return any(r is True for r in results)
+
+    async def modify_stop_loss(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        direction: str,
+        new_sl: float,
+        qty: float,
+        is_trailed: bool = False,
+    ) -> bool:
+        """Modifies SL across ALL configured accounts holding an open position for symbol."""
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if not configured_accs:
+            return False
+
+        async def _mod_if_open(acc):
+            pos = await acc.get_open_position(session, symbol)
+            if not pos:
+                return None
+            return await acc.modify_stop_loss(session, symbol, direction, new_sl, qty, is_trailed=is_trailed)
+
+        results = await asyncio.gather(*[
+            self._run_bounded(lambda a=acc: _mod_if_open(a), max_retries=1)
+            for acc in configured_accs
+        ], return_exceptions=True)
+        return any(r is True for r in results)
+
+    async def close_position_market(self, session: aiohttp.ClientSession, symbol: str, reason: str = "TIMEOUT") -> bool:
+        """Closes active position across ALL configured accounts holding symbol."""
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if not configured_accs:
+            return False
+
+        async def _close_if_open(acc):
+            pos = await acc.get_open_position(session, symbol)
+            if not pos:
+                return None
+            return await acc.close_position_market(session, symbol, reason=reason)
+
+        results = await asyncio.gather(*[
+            self._run_bounded(lambda a=acc: _close_if_open(a), max_retries=1)
+            for acc in configured_accs
+        ], return_exceptions=True)
+        return any(r is True for r in results)
+
     async def get_open_position(self, session: aiohttp.ClientSession, symbol: str) -> dict:
         # Check primary first, then secondary configured accounts
         p = await self.primary.get_open_position(session, symbol)
@@ -3208,15 +3285,18 @@ class MultiAccountExecutor:
         max_at_risk: int = 5,
         batch_submitted_syms: list = None,
     ) -> dict:
-        """Checks directional risk slots across accounts; never lets 1 full account block 199 others."""
+        """Checks directional risk slots per account; tracks blocked_accounts so full accounts strictly keep their cap."""
         configured_accs = [acc for acc in self.accounts if acc.is_configured()]
         if len(configured_accs) <= 1:
-            return await self.primary.get_directional_risk_slots(
+            res_single = await self.primary.get_directional_risk_slots(
                 session,
                 signal=signal,
                 max_at_risk=max_at_risk,
                 batch_submitted_syms=batch_submitted_syms,
             )
+            res_single = dict(res_single)
+            res_single["blocked_accounts"] = [] if res_single.get("allowed", False) else [self.primary.name]
+            return res_single
         results = await asyncio.gather(*[
             self._run_bounded(
                 lambda a=acc: a.get_directional_risk_slots(
@@ -3226,12 +3306,17 @@ class MultiAccountExecutor:
             )
             for acc in configured_accs
         ], return_exceptions=True)
-        valid = [r for r in results if isinstance(r, dict)]
-        allowed_any = any(r.get("allowed", False) for r in valid)
-        primary_res = valid[0] if valid else {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "reason": "OK"}
-        if allowed_any and not primary_res.get("allowed", False):
-            primary_res = dict(primary_res)
-            primary_res["allowed"] = True
+        blocked_accounts = []
+        valid_pairs = []
+        for acc, r in zip(configured_accs, results):
+            if isinstance(r, dict):
+                valid_pairs.append((acc, r))
+                if not r.get("allowed", False):
+                    blocked_accounts.append(acc.name)
+        allowed_any = any(r.get("allowed", False) for _, r in valid_pairs)
+        primary_res = dict(valid_pairs[0][1]) if valid_pairs else {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "reason": "OK"}
+        primary_res["allowed"] = allowed_any
+        primary_res["blocked_accounts"] = blocked_accounts
         return primary_res
 
     async def execute_signal_trade(
@@ -3247,18 +3332,21 @@ class MultiAccountExecutor:
         aligned_count: int = 3,
         adx: float = None,
         allow_during_maintenance: bool = False,
-        force_market: bool = False
+        force_market: bool = False,
+        skip_accounts: list = None,
     ) -> dict:
         """
-        Executes trade across ALL configured accounts concurrently (Copy Trading)!
+        Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
         Each account sizes independently based on its own free margin on Shark Exchange.
-        Reports per-account success, trailing, skipped, and error outcomes explicitly so
-        failures on secondary accounts are never swallowed silently.
+        Accounts listed in `skip_accounts` (e.g. already at Max 5 directional slots) are cleanly skipped.
         """
-        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        skip_set = {str(x) for x in (skip_accounts or [])}
+        all_configured = [acc for acc in self.accounts if acc.is_configured()]
+        configured_accs = [acc for acc in all_configured if acc.name not in skip_set]
         if not configured_accs:
-            logger.warning("No configured Shark Exchange accounts available for execution.")
-            return {"status": "skipped", "reason": "No accounts configured", "failed_accounts": [], "account_results": []}
+            reason_msg = f"All accounts blocked or skipped ({', '.join(sorted(skip_set)) or 'None configured'})"
+            logger.info(f"Skipping multi-account dispatch for {symbol} [{signal}]: {reason_msg}")
+            return {"status": "skipped", "reason": reason_msg, "failed_accounts": [], "account_results": []}
 
         if not allow_during_maintenance:
             from config import is_night_maintenance_window
@@ -3387,18 +3475,36 @@ class MultiAccountExecutor:
         if len(self._parity_synced_pos_ids) > 1000:
             self._parity_synced_pos_ids.clear()
 
+        # Record positions already open simultaneously across accounts so a slightly earlier TP/SL close
+        # on Account B never misleads parity into re-opening a finished trade.
+        for acc_i in configured_accs:
+            for sym_i, pos_i in acc_pos[acc_i.name].items():
+                pid_i = str(pos_i.get("positionId") or pos_i.get("id") or pos_i.get("createdAt") or sym_i)
+                for acc_j in configured_accs:
+                    if acc_j.name != acc_i.name and sym_i in acc_pos[acc_j.name]:
+                        self._parity_synced_pos_ids.add((acc_j.name, pid_i))
+
         sync_tasks = []
         now_utc = datetime.now(timezone.utc)
         for acc_a in configured_accs:
             for sym, pos_a in acc_pos[acc_a.name].items():
                 pos_id = str(pos_a.get("positionId") or pos_a.get("id") or pos_a.get("createdAt") or sym)
-                created_raw = pos_a.get("createdAt")
+                created_raw = pos_a.get("createdAt") or pos_a.get("createdTime") or pos_a.get("time") or pos_a.get("updatedAt")
                 age_sec = None
-                if created_raw:
+                if created_raw is not None:
                     try:
-                        c_dt = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
-                        if c_dt.tzinfo is None:
-                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        raw_s = str(created_raw).strip()
+                        if raw_s.replace(".", "", 1).isdigit():
+                            ts_n = float(raw_s)
+                            if ts_n > 1e14:
+                                ts_n /= 1e6
+                            elif ts_n > 1e11:
+                                ts_n /= 1000.0
+                            c_dt = datetime.fromtimestamp(ts_n, tz=timezone.utc)
+                        else:
+                            c_dt = datetime.fromisoformat(raw_s.replace("Z", "+00:00").replace(" ", "T"))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=timezone.utc)
                         age_sec = (now_utc - c_dt).total_seconds()
                     except Exception:
                         pass
@@ -3406,7 +3512,8 @@ class MultiAccountExecutor:
                 # Extract direction, mark/entry, SL, and TP from Account A
                 p_dir_raw = str(pos_a.get("positionType") or pos_a.get("positionSide") or pos_a.get("side") or "").upper()
                 direction = "BUY" if p_dir_raw in ("LONG", "BUY") else "SELL"
-                entry_a = float(pos_a.get("markPrice") or pos_a.get("lastPrice") or pos_a.get("entryPrice") or 0)
+                pos_entry_a = float(pos_a.get("entryPrice") or pos_a.get("avgPrice") or 0)
+                entry_a = float(pos_a.get("markPrice") or pos_a.get("lastPrice") or pos_entry_a or 0)
                 if entry_a <= 0:
                     continue
 
@@ -3416,7 +3523,7 @@ class MultiAccountExecutor:
                     px_o = float(o.get("stopLossPrice") or o.get("stopPrice") or o.get("price") or 0)
                     if px_o <= 0:
                         continue
-                    if "STOP_LOSS" in st_up or "SL" in st_up or str(o.get("type", "")).upper() == "STOP_MARKET":
+                    if "STOP_LOSS" in st_up or "SL" in st_up or str(o.get("type", "")).upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP"):
                         sl_a = px_o
                     elif o.get("placeType") == "POSITION" and str(o.get("type", "")).upper() == "LIMIT":
                         tp_a = px_o
@@ -3432,6 +3539,11 @@ class MultiAccountExecutor:
                     sync_key = (acc_b.name, pos_id)
                     if sync_key in self._parity_synced_pos_ids:
                         continue
+                    # Do NOT re-open on Account B if Account B recently closed this symbol (already finished trade)
+                    last_closed_b = getattr(acc_b, "_recent_closed_ts", {}).get(sym, 0.0)
+                    if last_closed_b and (time.time() - last_closed_b < 1800.0):
+                        self._parity_synced_pos_ids.add(sync_key)
+                        continue
                     # Retry throttle (120s) on failed/skipped syncs so we don't spam every 6s
                     retry_attr = f"_parity_retry_{acc_b.name}_{pos_id}"
                     last_try = getattr(self, "_parity_retry_ts", {}).get(retry_attr, 0.0)
@@ -3445,10 +3557,22 @@ class MultiAccountExecutor:
                     if age_sec is None or age_sec < 60 or age_sec > 900:
                         continue
 
+                    hybrid_limit_px = round_price(sym, entry_a * (1.0005 if direction == "BUY" else 0.9995))
+
+                    # Guard against copying an already-BE/trailed trade or extended move with poor R:R (<0.80R)
+                    is_be_or_crossed = (
+                        (direction == "BUY" and (sl_a >= hybrid_limit_px * 0.999 or hybrid_limit_px >= tp_a))
+                        or (direction == "SELL" and (sl_a <= hybrid_limit_px * 1.001 or hybrid_limit_px <= tp_a))
+                    )
+                    rem_risk = abs(hybrid_limit_px - sl_a)
+                    rem_reward = abs(tp_a - hybrid_limit_px)
+                    if is_be_or_crossed or rem_risk <= 0 or (rem_reward / rem_risk) < 0.80:
+                        self._parity_synced_pos_ids.add(sync_key)
+                        continue
+
                     if not hasattr(self, "_parity_retry_ts"):
                         self._parity_retry_ts = {}
                     self._parity_retry_ts[retry_attr] = time.time()
-                    hybrid_limit_px = round_price(sym, entry_a * (1.0005 if direction == "BUY" else 0.9995))
 
                     async def _do_sync(a_b=acc_b, s_sym=sym, d_dir=direction, px=hybrid_limit_px, s_sl=sl_a, s_tp=tp_a, ents=b_entry_orders, a_name=acc_a.name, sk=sync_key):
                         for o_ent in ents:
@@ -3500,73 +3624,3 @@ async def check_and_apply_retest_trailing_sl(
     # User Explicit Directive: "no trailing needed" — Fixed 1 TP 1 SL mode active
     logger.debug(f"Retest trailing SL is disabled for {symbol} (Fixed 1 TP 1 SL mode active).")
     return False
-
-    for key, val in state.items():
-        if not isinstance(val, dict):
-            continue
-        parts = key.split("|")
-        if len(parts) < 3:
-            continue
-
-        k_sym = clean_contract_symbol(parts[0])
-        k_dir = parts[2]
-        outcome = val.get("outcome", "PENDING")
-
-        # Must be same symbol, same direction, and currently active (PENDING)
-        if k_sym == clean_sym and k_dir == direction and outcome == "PENDING":
-            cur_sl = float(val.get("cur_sl") or val.get("sl") or 0.0)
-            entry = float(val.get("entry") or 0.0)
-
-            should_trail = False
-            if direction == "BUY":
-                # For Longs: Only trail UP (higher stop = tighter risk / locked profit)
-                if new_sl > cur_sl:
-                    should_trail = True
-            elif direction == "SELL":
-                # For Shorts: Only trail DOWN (lower stop = tighter risk / locked profit)
-                if cur_sl > 0 and new_sl < cur_sl:
-                    should_trail = True
-
-
-            if should_trail:
-                val["cur_sl"] = new_sl
-                val["retest_trailed"] = True
-                val["retest_trailed_at"] = datetime.now(timezone.utc).isoformat()
-                state[key] = val
-                _save(state)
-
-                # GUARD: Only hit Shark Exchange API & send Telegram if a real order was placed
-                shark_order_placed = val.get("shark_order_placed", False)
-                if shark_order_placed:
-                    # Update live bracket order on Shark Exchange
-                    total_qty = float(val.get("total_qty") or 1.0)
-                    success = await executor.modify_stop_loss(session, clean_sym, direction, new_sl, total_qty)
-
-                    if not success:
-                        logger.warning(f"Retest trail: modify_stop_loss failed for {clean_sym}. SL may be closed. Skipping Telegram.")
-                        continue
-
-                    # Send Telegram notification ONLY if SL was successfully updated on exchange
-                    pnl_lock_str = ""
-                    if direction == "BUY" and entry > 0 and new_sl > entry:
-                        pnl_lock_str = f" 💰 (Locked in +{((new_sl - entry)/entry*100):.2f}% profit!)"
-                    elif direction == "SELL" and entry > 0 and new_sl < entry:
-                        pnl_lock_str = f" 💰 (Locked in +{((entry - new_sl)/entry*100):.2f}% profit!)"
-
-                    msg = (
-                        f"🛡️ <b>DYNAMIC RETEST TRAIL ACTIVATED (SHARK EXCHANGE)</b>\n\n"
-                        f"<b>Asset:</b> {clean_sym} [{direction}]\n"
-                        f"<b>Trigger:</b> Confirmed {tf_label} {'Support' if direction == 'BUY' else 'Resistance'} Retest\n"
-                        f"<b>Stop-Loss Trailed:</b> <s>{format_price(cur_sl)}</s> ➔ <b>{format_price(new_sl)}</b>{pnl_lock_str}\n"
-                        f"<b>Protection Shield:</b> One-way structural ratchet active on exchange. Risk reduced!"
-                    )
-                    from telegram_bot import send_text_alert as _send_alert
-                    await _send_alert(msg)
-                    logger.info(f"Retest SL Trailed for {clean_sym}: {cur_sl} -> {new_sl} ({tf_label})")
-                else:
-                    logger.debug(f"Retest detected for {clean_sym} but no Shark order placed — state updated silently.")
-
-                trailed = True
-                break
-
-    return trailed

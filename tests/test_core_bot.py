@@ -254,6 +254,83 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SOLUSDT_shock_be", ex._tp_sl_heal_lock)
         self.assertNotIn("SOLUSDT", ex._tp_touch_timer)
 
+    async def test_multi_account_slot_parity_and_fill_parity_guards(self):
+        acc1 = SharkExchangeExecutor("Acc1", "test_api_key_123456_1", "test_api_secret_123456_1", "http://127.0.0.1")
+        acc2 = SharkExchangeExecutor("Acc2", "test_api_key_123456_2", "test_api_secret_123456_2", "http://127.0.0.1")
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [acc1, acc2]
+        multi._parity_synced_pos_ids = set()
+        multi._dispatch_sem = asyncio.Semaphore(5)
+
+        # 1. Directional slot parity: Acc1 full (blocked), Acc2 free -> only Acc1 skipped
+        acc1.get_directional_risk_slots = AsyncMock(return_value={
+            "allowed": False, "at_risk_count": 5, "max_at_risk": 5,
+            "at_risk_syms": ["A", "B", "C", "D", "E"], "breakeven_syms": [], "reason": "Full",
+        })
+        acc2.get_directional_risk_slots = AsyncMock(return_value={
+            "allowed": True, "at_risk_count": 3, "max_at_risk": 5,
+            "at_risk_syms": ["A", "B", "C"], "breakeven_syms": [], "reason": "OK",
+        })
+        slot_info = await multi.get_directional_risk_slots(MagicMock(), signal="BUY", max_at_risk=5)
+        self.assertTrue(slot_info["allowed"])
+        self.assertEqual(slot_info["blocked_accounts"], ["Acc1"])
+
+        acc1.execute_signal_trade = AsyncMock(return_value={"status": "success", "total_qty": 1.0})
+        acc2.execute_signal_trade = AsyncMock(return_value={"status": "success", "total_qty": 1.0})
+        with patch("config.is_night_maintenance_window", return_value=False):
+            disp_res = await multi.execute_signal_trade(
+                MagicMock(), "SOL/USDT", "BUY", 100.0, 98.0, 103.0,
+                skip_accounts=slot_info["blocked_accounts"],
+            )
+        self.assertEqual(disp_res["status"], "success")
+        acc1.execute_signal_trade.assert_not_awaited()
+        acc2.execute_signal_trade.assert_awaited_once()
+
+        # 2. Fill parity guards: numeric ms createdAt, recent close guard, seen-together guard, poor R:R guard
+        now_ms = str(int((datetime.now(timezone.utc) - timedelta(minutes=2)).timestamp() * 1000))
+        acc1.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "positionId": "p_sol", "createdAt": now_ms, "quantity": "5", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "100.2"},
+            {"symbol": "ETHUSDT", "positionId": "p_eth", "createdAt": now_ms, "quantity": "2", "positionType": "LONG", "entryPrice": "2000.0", "markPrice": "2005.0"},
+            {"symbol": "BTCUSDT", "positionId": "p_btc", "createdAt": now_ms, "quantity": "0.1", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "102.6"},
+        ])
+        acc1.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "98.0"},
+            {"symbol": "SOLUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "103.0"},
+            {"symbol": "ETHUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "1960.0"},
+            {"symbol": "ETHUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "2060.0"},
+            {"symbol": "BTCUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "98.0"},
+            {"symbol": "BTCUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "103.0"},
+        ])
+        # Acc2 holds ETHUSDT (seen together), recently closed SOLUSDT -> ONLY nothing synced! Then clear SOLUSDT close -> SOLUSDT syncs cleanly while BTCUSDT (0.09R) is blocked!
+        import time as _t
+        acc2._recent_closed_ts = {"SOLUSDT": _t.time() - 30.0}
+        acc2.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "ETHUSDT", "positionId": "p_eth_b", "createdAt": now_ms, "quantity": "2", "positionType": "LONG", "entryPrice": "2000.0", "markPrice": "2005.0"},
+        ])
+        acc2.get_open_orders = AsyncMock(return_value=[])
+        acc2.execute_signal_trade = AsyncMock(return_value={"status": "success"})
+
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            await multi.sync_accounts_fill_parity(MagicMock())
+        acc2.execute_signal_trade.assert_not_awaited()
+        self.assertIn(("Acc2", "p_eth"), multi._parity_synced_pos_ids)
+        self.assertIn(("Acc2", "p_btc"), multi._parity_synced_pos_ids)
+
+        # Now test fresh SOLUSDT with numeric ms createdAt and NO recent close on Acc2 -> MUST sync cleanly!
+        multi._parity_synced_pos_ids.discard(("Acc2", "p_sol"))
+        acc2._recent_closed_ts.clear()
+        multi._parity_retry_ts = {}
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            await multi.sync_accounts_fill_parity(MagicMock())
+        acc2.execute_signal_trade.assert_awaited_once()
+        self.assertEqual(acc2.execute_signal_trade.call_args[0][1], "SOLUSDT")
+
+    async def test_live_resolve_ignores_binance_wick_fake_fill(self):
+        with open(os.path.join(REPO_ROOT, "main.py"), encoding="utf-8") as f:
+            msrc = f.read()
+        self.assertIn("candle_touched = (not shark_order_placed) and (", msrc)
+        self.assertIn("if (not shark_order_placed) and candle_dt > expire_cutoff:", msrc)
+
 
 class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
     async def test_main_eligibility_30m_rsi_and_gold_alias_dedup(self):
