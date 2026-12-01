@@ -110,15 +110,33 @@ def sanitize_payload(obj):
     return obj
 
 
+def classify_realized_pnl_outcome(
+    pnl_inr: float,
+    entry_price: float = 0.0,
+    qty: float = 0.0,
+    usd_inr_rate: float = USD_INR_RATE,
+) -> str:
+    """Classifies a closed position's PnL as 'BE', 'WIN', or 'SL' using a 4%-scaled fee/slippage band."""
+    pnl_val = float(pnl_inr or 0.0)
+    notional_inr = (
+        float(entry_price or 0.0) * abs(float(qty or 0.0)) * float(usd_inr_rate or 102.0)
+        if (entry_price and entry_price > 0 and qty and abs(qty) > 0)
+        else 0.0
+    )
+    be_thresh = max(15.0, min(45.0, round(notional_inr * 0.0018, 2))) if notional_inr > 0 else 15.0
+    if abs(pnl_val) <= be_thresh:
+        return "BE"
+    return "WIN" if pnl_val > be_thresh else "SL"
+
+
 def round_price(symbol: str, price: float):
     """
     Rounds price according to Shark Exchange precision rules:
     - BTC: max 1 decimal
-    - ETH, SOL, BNB, XAU, CL: max 2 decimals
-    - Mid-tier (NEAR, AVAX, LINK): max 3 decimals
-    - High-value (>= 1000): max 1 decimal
-    - Mid-value (>= 10): max 2 decimals
-    - Low-cost altcoins: max 4 decimals
+    - ETH, SOL, BNB, XAU, CL, LTC, BCH, AAVE, ETC: max 2 decimals
+    - Silver/Copper/NatGas: max 3 decimals
+    - Mid-tier (>= 10): max 2 decimals; ($1–$10 coins incl. LINK/AVAX/DOT/NEAR/ATOM): max 3 decimals
+    - Low-cost altcoins: max 4+ decimals
     """
     if price is None:
         return 0.0
@@ -129,7 +147,7 @@ def round_price(symbol: str, price: float):
         return 0.0
     if 'BTC' in clean:
         rounded = round(p, 1)
-    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'CL', 'OIL', 'WTI', 'BRENT', 'LTC', 'BCH', 'AAVE', 'LINK', 'AVAX', 'DOT', 'NEAR', 'ATOM', 'ETC')):
+    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'CL', 'OIL', 'WTI', 'BRENT', 'LTC', 'BCH', 'AAVE', 'ETC')):
         rounded = round(p, 2)
     elif any(c in clean for c in ('XAG', 'SILVER', 'COPPER', 'BRONZE', 'HG', 'NATGAS')):
         rounded = round(p, 3)
@@ -879,9 +897,11 @@ class SharkExchangeExecutor:
                     st_entry = get_latest_symbol_state(clean_sym)
                     tp1_hit = bool(st_entry and st_entry.get("tp1_hit"))
                     realized_pnl = float(pos_obj.get("realizedProfitInMarginAsset") or pos_obj.get("realizedProfit") or 0.0)
+                    pos_e_sc = float(pos_obj.get("entryPrice") or pos_obj.get("avgPrice") or 0.0)
+                    pos_q_sc = abs(float(pos_obj.get("quantity") or pos_obj.get("positionAmount") or 0.0))
 
-                    # Only allow scale-in if profit was already secured
-                    if tp1_hit or realized_pnl > 15.0:
+                    # Only allow scale-in if genuine profit above BE band was already secured
+                    if tp1_hit or classify_realized_pnl_outcome(realized_pnl, pos_e_sc, pos_q_sc, self.usd_inr_rate) == "WIN":
                         logger.info(
                             f"🚀 TREND SCALE-IN PERMITTED: {clean_sym} [{sig_dir}] has secured profit "
                             f"(Realized PnL: ₹{realized_pnl:,.2f}). Allowing scale-in entry order to ride the trend!"
@@ -1605,32 +1625,37 @@ class SharkExchangeExecutor:
 
         clean_sym = clean_contract_symbol(symbol)
         try:
-            # Resolve actual SL: prefer explicit param → exchange live SL order → state → safe fallback (NOT entry!)
+            from indicators import get_min_sl_percent, get_sl_cap_percent, clamp_sl_to_asset_bounds
+            min_sl_pct_asset = get_min_sl_percent(clean_sym)
+            max_sl_pct_asset = get_sl_cap_percent(clean_sym)
+
+            # Resolve actual SL: prefer explicit param → exchange live SL order → state → asset-capped fallback (NOT entry!)
             actual_sl = initial_sl
-            if not actual_sl or actual_sl == entry:
-                open_ords = await self.get_open_orders(session, symbol=clean_sym)
-                sl_ords = [
-                    o for o in open_ords
-                    if (
-                        o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                        or o.get("subType") == "STOP_LOSS"
-                        or (o.get("placeType") == "POSITION" and (o.get("stopLossPrice") or o.get("stopPrice")))
-                    ) and str(o.get("type") or "").upper() != "LIMIT"
-                ]
-                if sl_ords:
-                    actual_sl = float(sl_ords[0].get("stopLossPrice") or sl_ords[0].get("stopPrice") or sl_ords[0].get("price") or 0)
+            open_ords = await self.get_open_orders(session, symbol=clean_sym)
+            sl_ords = [
+                o for o in open_ords
+                if (
+                    o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+                    or o.get("subType") == "STOP_LOSS"
+                    or (o.get("placeType") == "POSITION" and (o.get("stopLossPrice") or o.get("stopPrice")))
+                ) and str(o.get("type") or "").upper() != "LIMIT"
+            ]
+            orig_exch_sl = float(sl_ords[0].get("stopLossPrice") or sl_ords[0].get("stopPrice") or sl_ords[0].get("price") or 0) if sl_ords else 0.0
+            if (not actual_sl or actual_sl == entry) and orig_exch_sl > 0:
+                actual_sl = orig_exch_sl
             if not actual_sl or actual_sl == entry:
                 from state import get_latest_symbol_state
                 state_entry = get_latest_symbol_state(clean_sym)
                 if state_entry:
                     actual_sl = float(state_entry.get("cur_sl") or state_entry.get("initial_sl") or state_entry.get("sl") or 0)
-            # Last resort: 2% buffer (never breakeven)
+            # Last resort: asset-capped fallback buffer (never breakeven, never exceeds cap)
             if not actual_sl or actual_sl == entry:
+                fb_pct = min(max(0.015, min_sl_pct_asset), max_sl_pct_asset)
                 if direction.upper() in ("BUY", "LONG"):
-                    actual_sl = entry * 0.98
+                    actual_sl = entry * (1.0 - fb_pct)
                 else:
-                    actual_sl = entry * 1.02
-                logger.warning(f"place_tp_limits: Could not find initial_sl for {clean_sym}, using 2% fallback: {actual_sl}")
+                    actual_sl = entry * (1.0 + fb_pct)
+                logger.warning(f"place_tp_limits: Could not find initial_sl for {clean_sym}, using {fb_pct*100:.2f}% asset fallback: {actual_sl}")
 
             pos = await self.get_open_position(session, clean_sym)
             if pos:
@@ -1648,18 +1673,29 @@ class SharkExchangeExecutor:
                 else:
                     pos_direction = direction
 
-                # Enforce Liquidation Shield on actual_sl before placing brackets
-                live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
-                actual_sl = enforce_sl_above_liquidation(clean_sym, fill_price, actual_sl, pos_direction, self.leverage, live_liq)
-
-                # User Directive: Dynamic target policy (2.2R for Breakdown continuation, 1.5R for standard)
                 from state import get_latest_symbol_state
                 st_entry_check = get_latest_symbol_state(clean_sym)
+                is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
+                is_already_be = self._is_sl_at_breakeven(pos_direction, actual_sl, fill_price) or bool(st_entry_check and st_entry_check.get("be_hit"))
+
+                if not is_cont_trailed and not is_already_be and fill_price > 0:
+                    actual_sl = clamp_sl_to_asset_bounds(clean_sym, fill_price, actual_sl, pos_direction)
+                    if orig_exch_sl > 0:
+                        orig_dist = abs(fill_price - orig_exch_sl)
+                        out_of_bounds = orig_dist < (fill_price * min_sl_pct_asset * 0.99) or orig_dist > (fill_price * max_sl_pct_asset * 1.01)
+                        if out_of_bounds and actual_qty > 0:
+                            logger.info(f"place_tp_limits: Adjusting slipped exchange SL on {clean_sym} from {orig_exch_sl} -> {actual_sl} (fill@{fill_price})")
+                            await self.modify_stop_loss(session, clean_sym, pos_direction, actual_sl, actual_qty)
+
+                # Enforce Liquidation Shield on actual_sl before placing brackets
+                live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
+                actual_sl = enforce_sl_above_liquidation(clean_sym, fill_price, actual_sl, pos_direction, self.leverage, live_liq, is_trailed=is_already_be)
+
+                # User Directive: Dynamic target policy (2.2R for Breakdown continuation, 1.5R for standard)
                 target_r = 1.5
                 if st_entry_check:
                     target_r = _resolve_target_r(st_entry_check)
 
-                is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
                 trailed_tp_candidate = float((st_entry_check.get("tp1") if st_entry_check else 0) or tp1 or 0)
 
                 # Validate & recalculate TPs if state TPs clash with live position direction (e.g. stale signal in state)
@@ -1741,8 +1777,8 @@ class SharkExchangeExecutor:
         if status_sl == 400 and isinstance(res_sl, dict) and res_sl.get("error") in ("3023", "3025"):
             logger.info(f"Fill Protection: SL already exists for {clean_sym} (Skipped redundant placement).")
         elif status_sl not in (200, 201):
-            logger.warning(f"Fill Protection SL initial attempt failed for {clean_sym} (Status {status_sl}): {res_sl}. Retrying with safe emergency SL...")
-            safe_retry_sl = clean_sl * 1.005 if direction.upper() in ("BUY", "LONG") else clean_sl * 0.995
+            logger.warning(f"Fill Protection SL initial attempt failed for {clean_sym} (Status {status_sl}): {res_sl}. Retrying SL away from market...")
+            safe_retry_sl = clean_sl * 0.997 if direction.upper() in ("BUY", "LONG") else clean_sl * 1.003
             sl_payload["stopLossPrice"] = round_price(clean_sym, safe_retry_sl)
             st_retry, res_retry = await self.shark_post(session, "/v1/order/place-order", sl_payload)
             if st_retry in (200, 201):
@@ -2551,12 +2587,13 @@ class SharkExchangeExecutor:
 
                             pnl_note = ""
                             is_sl_outcome = False
-                            if pnl_inr < -15.0:
+                            pnl_cls = classify_realized_pnl_outcome(pnl_inr, entry_p, qty, self.usd_inr_rate)
+                            if pnl_cls == "SL":
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
                                 is_sl_outcome = True
-                            elif abs(pnl_inr) <= 15.0:
+                            elif pnl_cls == "BE":
                                 status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
-                            elif tp1_was_hit or tp2_was_hit or pnl_inr > 15.0:
+                            elif tp1_was_hit or tp2_was_hit or pnl_cls == "WIN":
                                 status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
                                 if is_trailed_tp:
                                     pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
@@ -2564,12 +2601,19 @@ class SharkExchangeExecutor:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
                                 is_sl_outcome = True
 
-                            # DAILY RISK CIRCUIT BREAKER: 5 consecutive SLs -> 60-min pause
+                            # DAILY 5-SL CIRCUIT BREAKER: 5 SLs in an IST day -> pause until next midnight IST
                             from state import record_trade_result
-                            cb_triggered, cb_state = record_trade_result(is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr, pause_minutes=60, max_consecutive_sl=5)
+                            cb_triggered, cb_state = record_trade_result(
+                                is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
+                                pause_minutes=60, max_consecutive_sl=5, max_daily_sl=5,
+                            )
                             if cb_triggered:
                                 from telegram_bot import send_circuit_breaker_alert
-                                await send_circuit_breaker_alert(cb_state["paused_until"], cb_state["consecutive_sl_count"], c_sym)
+                                await send_circuit_breaker_alert(
+                                    cb_state["paused_until"],
+                                    cb_state.get("total_sl_today", cb_state["consecutive_sl_count"]),
+                                    c_sym,
+                                )
 
                             sign = "+" if pnl_inr >= 0 else ""
                             alert_msg = (
@@ -2767,6 +2811,7 @@ class SharkExchangeExecutor:
                 initial_sl_val = live_sl_order_p or orig_sl_stored
                 risk_step = abs(entry_price - initial_sl_val) if (initial_sl_val > 0 and initial_sl_val != entry_price) else (entry_price * 0.015)
                 orig_risk_step = abs(entry_price - orig_sl_stored) if (orig_sl_stored > 0 and orig_sl_stored != entry_price) else risk_step
+                be_risk_step = min(risk_step, orig_risk_step) if (risk_step > 0 and orig_risk_step > 0) else (risk_step or orig_risk_step)
 
                 # Anti-Shock Breakeven Shield: protect opposing open altcoin winners >= +0.7R when BTC shocks
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
@@ -2795,39 +2840,53 @@ class SharkExchangeExecutor:
                     except Exception as e_sbe:
                         logger.debug(f"Anti-shock BE check error for {sym}: {e_sbe}")
 
-                # Global Auto-Breakeven (+1.15R -> Fee-Buffered CTC) across all trades
+                # Global Auto-Breakeven (+0.90R for 1.5R, +1.15R/+1.20R for 2.2R Squeeze -> +0.12% Fee-Buffered CTC)
                 # Preserves +1.2R for BTC/ETH 1H Squeeze and 0.0 (disabled) for ETH 15M Tight Squeeze.
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
                     try:
                         from config import is_btc_or_eth_symbol
+                        from market_cache import is_commodity_symbol
                         uk_be = str((state_entry or {}).get("unique_key") or "")
                         is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
+                        target_r_be = _resolve_target_r(state_entry)
                         auto_be_r = float((state_entry or {}).get("auto_be_r") or 0.0)
                         if auto_be_r <= 0.0 and not is_eth_tight_sq:
                             if is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be):
                                 auto_be_r = 1.2
-                            else:
+                            elif target_r_be >= 2.0:
                                 auto_be_r = 1.15
+                            else:
+                                auto_be_r = 0.90
+                        if auto_be_r > 0 and be_risk_step > 0 and not is_commodity_symbol(sym):
+                            prog_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                            if prog_r >= (auto_be_r * 0.70):
+                                try:
+                                    from web_dashboard import fetch_live_market_price
+                                    live_px_be = float(await fetch_live_market_price(session, sym) or 0.0)
+                                    if live_px_be > 0:
+                                        mark_p = live_px_be
+                                except Exception:
+                                    pass
                         reached_auto_be = auto_be_r > 0 and (
-                            (direction == "BUY" and mark_p >= entry_price + auto_be_r * orig_risk_step)
-                            or (direction == "SELL" and mark_p <= entry_price - auto_be_r * orig_risk_step)
+                            (direction == "BUY" and mark_p >= entry_price + auto_be_r * be_risk_step)
+                            or (direction == "SELL" and mark_p <= entry_price - auto_be_r * be_risk_step)
                         )
                         if reached_auto_be:
                             alert_tmpl = (
                                 f"🛡️ <b>AUTO-BREAKEVEN ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                 f"<b>Asset:</b> {sym} [{direction}]\n"
                                 f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
-                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> (Fee-Buffered BE)"
+                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered BE)"
                             )
                             moved_be, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
                                 session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
-                                state_entry, "_auto_be", 0.0008, {"be_hit": True, "be_hit_time_shield": True}, sl_orders,
+                                state_entry, "_auto_be", 0.0012, {"be_hit": True, "be_hit_time_shield": True}, sl_orders,
                                 alert_msg=alert_tmpl,
                             )
                             if moved_be:
                                 logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
                     except Exception as e_abe:
-                        logger.debug(f"Auto-BE check error for {sym}: {e_abe}")
+                        logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry:
@@ -3070,9 +3129,16 @@ class SharkExchangeExecutor:
                             # Check per-account live BE/profit SL directly so shared state_entry never skips Account 2 healing!
                             st_sig_ah = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
                             st_dir_ah = (not st_sig_ah) or ((st_sig_ah in ("BUY", "LONG")) == (direction == "BUY"))
-                            st_pend_ah = (not state_entry) or (str(state_entry.get("outcome") or "PENDING").upper() == "PENDING")
+                            cur_st_sl = float((state_entry or {}).get("cur_sl") or 0.0)
+                            init_st_sl = float((state_entry or {}).get("initial_sl") or 0.0)
+                            is_trailed_state_sl = bool(
+                                st_dir_ah and cur_st_sl > 0 and init_st_sl > 0 and (
+                                    (direction == "BUY" and cur_st_sl > init_st_sl * 1.001)
+                                    or (direction == "SELL" and cur_st_sl < init_st_sl * 0.999)
+                                )
+                            )
                             is_cont_protected = bool(self._tp_sl_heal_lock.get(sym + "_continuation_trail")) or bool(
-                                state_entry and st_dir_ah and st_pend_ah and state_entry.get("continuation_trailed")
+                                state_entry and st_dir_ah and (state_entry.get("continuation_trailed") or is_trailed_state_sl)
                             )
                             is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0)) or is_cont_protected
                             is_at_or_in_profit_sl = self._is_sl_at_breakeven(direction, sl_p_raw, entry_price) or self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
