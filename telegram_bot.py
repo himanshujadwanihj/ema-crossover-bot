@@ -2738,7 +2738,7 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
 
 async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "") -> None:
     """
-    Sends high-priority Telegram alert when 10 consecutive SLs occur in a day,
+    Sends high-priority Telegram alert when max consecutive SLs (default 5) occur,
     pausing trading for 60 minutes.
     """
     try:
@@ -2753,9 +2753,9 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
     sym_txt = f"🪙 Trigger Coin: <b>{trigger_symbol}</b>\n" if trigger_symbol else ""
     msg = (
         f"🚨 <b>RISK CIRCUIT BREAKER TRIGGERED</b> 🚨\n\n"
-        f"⚠️ <b>10 Consecutive Stop Losses Hit in a Day!</b>\n"
+        f"⚠️ <b>{int(streak_count)} Consecutive Stop Losses Hit in a Day!</b>\n"
         f"{sym_txt}"
-        f"🛑 Consecutive Loss Streak: <b>{streak_count} Trades</b>\n\n"
+        f"🛑 Consecutive Loss Streak: <b>{int(streak_count)} Trades</b>\n\n"
         f"⏸️ <b>TRADING IS PAUSED FOR 60 MINUTES</b>\n"
         f"⏰ Trading Resumes At: <code>{resume_str}</code>\n\n"
         f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are frozen for 60 minutes. Active positions remain protected by exchange TP/SL brackets.</i>"

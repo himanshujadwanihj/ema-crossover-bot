@@ -331,6 +331,45 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
         self.assertIn("candle_touched = (not shark_order_placed) and (", msrc)
         self.assertIn("if (not shark_order_placed) and candle_dt > expire_cutoff:", msrc)
 
+    async def test_circuit_breaker_alert_text_interleaved_dedup_and_cooldown_reset(self):
+        import state as st
+        import telegram_bot as tb
+
+        mem_state = {}
+        with patch("state._load", side_effect=lambda: mem_state), \
+             patch("state._save", side_effect=lambda d: mem_state.update(d)):
+            # Interleaved 2-account closes of BTC and ETH must count as 2 SLs, NOT 4!
+            st.record_trade_result(True, "BTC/USDT")
+            st.record_trade_result(True, "ETH/USDT")
+            st.record_trade_result(True, "BTC/USDT")  # duplicate from Account 2
+            st.record_trade_result(True, "ETH/USDT")  # duplicate from Account 2
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+
+            # Complete 5th SL -> triggers once
+            st.record_trade_result(True, "SOL/USDT")
+            st.record_trade_result(True, "XRP/USDT")
+            trig5, cb5 = st.record_trade_result(True, "DOGE/USDT", max_consecutive_sl=5)
+            self.assertTrue(trig5)
+            self.assertEqual(cb5["consecutive_sl_count"], 5)
+
+            # 6th SL while already paused must NOT re-trigger duplicate alert or raise streak
+            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", max_consecutive_sl=5)
+            self.assertFalse(trig6)
+            self.assertEqual(cb6["consecutive_sl_count"], 5)
+
+            # Verify alert formatting uses exact streak_count (5, NEVER hardcoded 10!)
+            with patch("telegram_bot.send_text_alert", new_callable=AsyncMock) as m_send:
+                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "DOGEUSDT")
+                sent_msg = m_send.call_args[0][0]
+                self.assertIn("5 Consecutive Stop Losses Hit in a Day!", sent_msg)
+                self.assertNotIn("10 Consecutive", sent_msg)
+
+            # Expire cooldown -> must reset consecutive_sl_count back to 0 cleanly
+            mem_state["_CIRCUIT_BREAKER_STATE"]["paused_until"] = 1.0
+            paused_now, _, _ = st.is_trading_paused()
+            self.assertFalse(paused_now)
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
+
 
 class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
     async def test_main_eligibility_30m_rsi_and_gold_alias_dedup(self):

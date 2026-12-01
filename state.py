@@ -662,7 +662,7 @@ def get_all_active_radars() -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DAILY RISK CIRCUIT BREAKER: 10 CONSECUTIVE STOP-LOSSES -> 60-MIN PAUSE
+# DAILY RISK CIRCUIT BREAKER: 5 CONSECUTIVE STOP-LOSSES -> 60-MIN PAUSE
 # ─────────────────────────────────────────────────────────────────────────────
 
 def get_today_ist_str() -> str:
@@ -678,11 +678,13 @@ def get_today_ist_str() -> str:
 def get_circuit_breaker_status() -> dict:
     """
     Retrieves the current circuit breaker status.
-    Automatically resets counters when a new calendar day begins.
+    Automatically resets counters when a new calendar day begins or when a 60m cooldown finishes.
     """
     state = _load()
     cb = state.get("_CIRCUIT_BREAKER_STATE")
     today_str = get_today_ist_str()
+    now_ts = time.time()
+    dirty = False
     if not isinstance(cb, dict) or cb.get("date") != today_str:
         cb = {
             "date": today_str,
@@ -692,8 +694,18 @@ def get_circuit_breaker_status() -> dict:
             "paused_until": 0.0,
             "pause_reason": "",
             "last_trigger_symbol": "",
+            "recent_events": {},
             "trigger_history": cb.get("trigger_history", []) if isinstance(cb, dict) else []
         }
+        dirty = True
+    else:
+        paused_until = float(cb.get("paused_until") or 0.0)
+        if paused_until > 0.0 and now_ts >= paused_until:
+            cb["paused_until"] = 0.0
+            cb["pause_reason"] = ""
+            cb["consecutive_sl_count"] = 0
+            dirty = True
+    if dirty:
         state["_CIRCUIT_BREAKER_STATE"] = cb
         _save(state)
     return cb
@@ -717,47 +729,59 @@ def is_trading_paused() -> tuple:
 def record_trade_result(is_sl: bool, symbol: str = "", pnl: float = 0.0, pause_minutes: int = 60, max_consecutive_sl: int = 5) -> tuple:
     """
     Records a trade outcome (SL or TP/WIN) for the daily circuit breaker.
-    - Deduplicates simultaneous multi-account closes of the same symbol within 180s
-      so copy-trading accounts don't double-count 1 SL/TP twice.
-    - If SL: increments consecutive_sl_count. If >= max_consecutive_sl (5), pauses trading for pause_minutes (60 min).
+    - Deduplicates simultaneous/interleaved multi-account closes of the same symbol within 180s
+      so copy-trading accounts never double-count 1 SL/TP twice.
+    - If SL: increments consecutive_sl_count. If >= max_consecutive_sl (5) and not already paused,
+      pauses trading for pause_minutes (60 min).
     - If WIN/TP/BE: resets consecutive_sl_count to 0.
     Returns (circuit_breaker_triggered: bool, cb_state: dict).
     """
-    state = _load()
     cb = get_circuit_breaker_status()
+    state = _load()
     now_ts = time.time()
     triggered = False
 
     sym_norm = clean_contract_symbol(symbol) if symbol else ""
     last_event_key = f"{sym_norm}|{'SL' if is_sl else 'TP'}"
-    if sym_norm and cb.get("last_recorded_event") == last_event_key and (now_ts - float(cb.get("last_recorded_ts") or 0.0) < 180.0):
+    recent_events = cb.get("recent_events")
+    if not isinstance(recent_events, dict):
+        recent_events = {}
+    # Prune expired dedup keys (>180s)
+    recent_events = {k: float(v) for k, v in recent_events.items() if (now_ts - float(v or 0.0)) < 180.0}
+
+    if sym_norm and last_event_key in recent_events:
         logger.debug(f"Circuit breaker dedup: {last_event_key} already recorded within 180s across multi-account close.")
         return False, cb
 
+    if sym_norm:
+        recent_events[last_event_key] = now_ts
+    cb["recent_events"] = recent_events
     cb["last_recorded_event"] = last_event_key
     cb["last_recorded_ts"] = now_ts
 
+    already_paused = now_ts < float(cb.get("paused_until") or 0.0)
     if is_sl:
-        cb["consecutive_sl_count"] = int(cb.get("consecutive_sl_count", 0)) + 1
         cb["total_sl_today"] = int(cb.get("total_sl_today", 0)) + 1
-        cb["last_trigger_symbol"] = symbol
+        if not already_paused:
+            cb["consecutive_sl_count"] = int(cb.get("consecutive_sl_count", 0)) + 1
+            cb["last_trigger_symbol"] = symbol
 
-        # Check threshold (5 consecutive SLs)
-        if cb["consecutive_sl_count"] >= max_consecutive_sl:
-            cb["paused_until"] = now_ts + (pause_minutes * 60)
-            cb["pause_reason"] = f"Circuit Breaker: {cb['consecutive_sl_count']} Consecutive SLs Hit in a Day"
-            cb.setdefault("trigger_history", []).append({
-                "time_iso": datetime.now(timezone.utc).isoformat(),
-                "consecutive_sl_count": cb["consecutive_sl_count"],
-                "trigger_symbol": symbol,
-                "paused_until_ts": cb["paused_until"],
-                "pause_minutes": pause_minutes
-            })
-            triggered = True
-            logger.warning(
-                f"🚨 CIRCUIT BREAKER TRIGGERED: {cb['consecutive_sl_count']} consecutive SLs hit today. "
-                f"Trading PAUSED for {pause_minutes} minutes until {datetime.fromtimestamp(cb['paused_until']).strftime('%H:%M:%S')}!"
-            )
+            # Check threshold (5 consecutive SLs)
+            if cb["consecutive_sl_count"] >= max_consecutive_sl:
+                cb["paused_until"] = now_ts + (pause_minutes * 60)
+                cb["pause_reason"] = f"Circuit Breaker: {cb['consecutive_sl_count']} Consecutive SLs Hit in a Day"
+                cb.setdefault("trigger_history", []).append({
+                    "time_iso": datetime.now(timezone.utc).isoformat(),
+                    "consecutive_sl_count": cb["consecutive_sl_count"],
+                    "trigger_symbol": symbol,
+                    "paused_until_ts": cb["paused_until"],
+                    "pause_minutes": pause_minutes
+                })
+                triggered = True
+                logger.warning(
+                    f"🚨 CIRCUIT BREAKER TRIGGERED: {cb['consecutive_sl_count']} consecutive SLs hit today. "
+                    f"Trading PAUSED for {pause_minutes} minutes until {datetime.fromtimestamp(cb['paused_until']).strftime('%H:%M:%S')}!"
+                )
     else:
         # Win or Breakeven resets consecutive streak!
         cb["consecutive_sl_count"] = 0
