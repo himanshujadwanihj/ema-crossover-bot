@@ -914,6 +914,34 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await pt.check_symbol_pullbacks("XAU/USDT", tfs_gold)
         self.assertNotIn(("XAU/USDT", None), recorded_cds)
 
+        # 5. Clean Simplifications: BTC 2H +-1.8% threshold, 50% maturity (30m/120m), neutral session=7, unified squeeze RSI
+        import signal_analyser as sa
+        mc._BTC_PULSE = {
+            "btc_15m_dumping": False, "btc_15m_pumping": False,
+            "btc_1h_bullish": True, "btc_1h_bearish": False,
+            "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": False,
+            "btc_1h_rsi": 52.0, "btc_1h_live_rsi": 52.0,
+            "btc_2h_ret": -1.05, "btc_4h_ret": 0.2,
+        }
+        ok_dip, _ = mc.is_btc_safe_for_altcoins("BUY", "BNB/USDT")
+        self.assertTrue(ok_dip)  # Normal -1.05% dip must NOT lock out altcoin BUY
+        mc._BTC_PULSE["btc_2h_ret"] = -1.90
+        ok_crash, _ = mc.is_btc_safe_for_altcoins("BUY", "BNB/USDT")
+        self.assertFalse(ok_crash)
+
+        self.assertEqual(sa._session_score(False)[0], 7)
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "1H", setup_kind="squeeze"), (38.0, 80.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "1H", setup_kind="squeeze"), (20.0, 62.0))
+        sq_cand = {
+            "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 3, "rsi": 40.0,
+            "tf_label": "1H", "is_dedicated_squeeze": True,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_sq, _ = await check_elig(dict(sq_cand))
+            self.assertTrue(ok_sq)
+
 
 if __name__ == "__main__":
     unittest.main()

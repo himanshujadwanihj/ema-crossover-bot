@@ -603,14 +603,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 sq_signal = None
 
                         if sq_signal:
+                            from market_cache import get_healthy_rsi_bounds
+                            sq_r_min, sq_r_max = get_healthy_rsi_bounds(sq_signal, "1H", setup_kind="squeeze")
                             req_body = 0.35 if has_radar else 0.45
                             fail_reason = None
                             if body_ratio < req_body:
                                 fail_reason = f"Candle body ratio {body_ratio:.1%} < {req_body:.0%} (Weak expansion / long wick trap)."
-                            elif sq_signal == 'BUY' and (sq_rsi > (85.0 if has_radar else 78.0) or sq_rsi < (35.0 if has_radar else 42.0)):
-                                fail_reason = f"RSI {sq_rsi:.1f} outside healthy momentum (has_radar={has_radar})."
-                            elif sq_signal == 'SELL' and (sq_rsi < (15.0 if has_radar else 22.0) or sq_rsi > (65.0 if has_radar else 58.0)):
-                                fail_reason = f"RSI {sq_rsi:.1f} outside healthy momentum (has_radar={has_radar})."
+                            elif not (sq_r_min <= sq_rsi <= sq_r_max):
+                                fail_reason = f"RSI {sq_rsi:.1f} outside unified squeeze bounds [{sq_r_min:g}, {sq_r_max:g}]."
                             elif sq_signal == 'BUY' and upper_wick_ratio > (0.45 if has_radar else 0.38):
                                 fail_reason = f"Upper rejection wick {upper_wick_ratio:.1%} > {'45%' if has_radar else '38%'} (Shooting star / whale trap)."
                             elif sq_signal == 'SELL' and lower_wick_ratio > (0.45 if has_radar else 0.38):
@@ -1974,12 +1974,11 @@ async def main_loop():
                                 if c.get("is_dedicated_squeeze"):
                                     if rsi is not None:
                                         try:
+                                            from market_cache import get_healthy_rsi_bounds
                                             f_rsi = float(rsi)
-                                            # Squeeze breakout candles surge with high momentum: bounds [42.0 - 78.0] for BUY, [22.0 - 58.0] for SELL
-                                            if sig == "BUY" and not (42.0 <= f_rsi <= 78.0):
-                                                return False, f"Squeeze BUY RSI {f_rsi:.1f} is outside healthy zone [42.0 - 78.0] (Exhaustion > 78.0)."
-                                            elif sig == "SELL" and not (22.0 <= f_rsi <= 58.0):
-                                                return False, f"Squeeze SELL RSI {f_rsi:.1f} is outside healthy zone [22.0 - 58.0] (Exhaustion < 22.0)."
+                                            sq_min, sq_max = get_healthy_rsi_bounds(sig, c.get("tf_label", "1H"), setup_kind="squeeze")
+                                            if not (sq_min <= f_rsi <= sq_max):
+                                                return False, f"Squeeze {sig} RSI {f_rsi:.1f} is outside unified zone [{sq_min:g} - {sq_max:g}]."
                                         except (ValueError, TypeError):
                                             pass
                                     return True, "Eligible (1H Squeeze Breakout with Verified Coiling + CVD)"

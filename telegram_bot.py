@@ -400,10 +400,10 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 elif signal == "SELL" and f_rsi < 28.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} < 28.0 (Runaway chase exhausted)."
             elif is_squeeze_type or kwargs.get("is_dedicated_squeeze", False):
-                if signal == "BUY" and not (42.0 <= f_rsi <= 78.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside squeeze breakout bounds [42, 78]."
-                elif signal == "SELL" and not (22.0 <= f_rsi <= 58.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside squeeze breakdown bounds [22, 58]."
+                from market_cache import get_healthy_rsi_bounds
+                sq_min, sq_max = get_healthy_rsi_bounds(signal, tf_label, setup_kind="squeeze")
+                if not (sq_min <= f_rsi <= sq_max):
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside unified squeeze bounds [{sq_min:g}, {sq_max:g}]."
             else:
                 from market_cache import get_healthy_rsi_bounds
                 r_min, r_max = get_healthy_rsi_bounds(signal, tf_label)

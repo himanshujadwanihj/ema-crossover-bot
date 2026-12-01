@@ -207,7 +207,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         c_ts = c_ts.tz_convert("UTC")
                     elapsed_mins = max(0.0, (pd.Timestamp.now(tz="UTC") - c_ts).total_seconds() / 60.0)
                     tf_total_mins = 60.0 if tf_upper == "1H" else 240.0
-                    min_late_mins = 40.0 if tf_upper == "1H" else 200.0
+                    min_late_mins = 0.50 * tf_total_mins  # Uniform 50% candle maturity (30m for 1H, 120m for 4H)
                     if not is_stock_symbol(symbol) and elapsed_mins < min_late_mins:
                         logger.info(f"FILTERED RETEST: {symbol} [{tf}] skipped early forming candle ({elapsed_mins:.1f}m < {min_late_mins:.0f}m needed).")
                         continue

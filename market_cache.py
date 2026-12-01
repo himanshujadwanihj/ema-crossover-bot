@@ -300,8 +300,8 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
             return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
         if pulse.get("btc_1h_reclaimed_bear", False):
             return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
-        if btc_2h_ret <= -0.8:
-            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -0.8% — Altcoin Longs blocked"
+        if btc_2h_ret <= -1.8:
+            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -1.8% — Altcoin Longs blocked"
         if (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0):
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI exhausted overbought ({disp_rsi:.1f}) — Altcoin Longs blocked"
@@ -312,8 +312,8 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
             return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
         if pulse.get("btc_1h_reclaimed_bull", False):
             return False, "BTC closed 2 consecutive 1H bars above 26 EMA — Altcoin Shorts blocked"
-        if btc_2h_ret >= 0.8:
-            return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +0.8% — Altcoin Shorts blocked"
+        if btc_2h_ret >= 1.8:
+            return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +1.8% — Altcoin Shorts blocked"
         if (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0):
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI extreme oversold ({disp_rsi:.1f}) — Altcoin Shorts blocked (Short Squeeze risk)"
@@ -346,11 +346,13 @@ def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str 
     return bool(cand and cand.get("is_1h_4h_bull_long"))
 
 
-def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H") -> tuple[float, float]:
+def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = "standard") -> tuple[float, float]:
     """Returns canonical (min_rsi, max_rsi) bounds shared across detector, queue, and auto-trade gates."""
+    is_buy = str(signal or "").upper() in ("BUY", "LONG")
+    if str(setup_kind or "standard").lower() == "squeeze":
+        return (38.0, 80.0) if is_buy else (20.0, 62.0)
     tf_u = str(tf_label or "1H").upper().replace("MIN", "M")
     is_scalp_tf = tf_u in ("5M", "15M")
-    is_buy = str(signal or "").upper() in ("BUY", "LONG")
     if is_buy:
         return (40.0, 65.0) if is_scalp_tf else (42.0, 62.0)
     return (35.0, 60.0) if is_scalp_tf else (38.0, 58.0)
