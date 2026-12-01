@@ -770,6 +770,125 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
              patch("user_prefs.get_user_prefs", return_value={"enabled": True, "min_stars": 4, "coin_groups": ["core_10"], "signal_types": ["crossover"]}):
             self.assertFalse(up.is_alert_allowed_for_user("123", alert_sample))
 
+    async def test_gold_rsi_sync_continuation_entry_sl_and_dedup(self):
+        import market_cache as mc
+        import telegram_bot as tb
+        from executor import enforce_sl_above_liquidation, evaluate_continuation_entry_sl_target
+
+        # 1. Canonical Gold 5M/15M RSI bounds synced end-to-end
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "5M"), (40.0, 65.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "15M"), (35.0, 60.0))
+        self.assertEqual(mc.get_healthy_rsi_bounds("BUY", "1H"), (42.0, 62.0))
+
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
+        tb.BATCH_CROSSOVERS.clear()
+        tb._RECENT_ALERT_TIMESTAMPS.clear()
+        try:
+            states_bull = {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"}
+            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+                 patch("fetcher.get_market_session_info", return_value="London"):
+                # Gold 15M BUY at RSI 64.0 allowed by synced bounds [40, 65]
+                q_gold_15m = await tb.queue_alert(
+                    "XAU/USDT", "15M", "BUY", 3650.0, 3630.0, 3680.0,
+                    states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
+                )
+                self.assertTrue(q_gold_15m)
+                # Crypto 1H BUY at RSI 64.0 rejected when score <= 77
+                with patch("telegram_bot._compute_signal_ai_analysis", return_value={"score": 70, "verdict": "MODERATE", "components": {}}):
+                    q_1h_hi = await tb.queue_alert(
+                        "SOL/USDT", "1H", "BUY", 100.0, 98.0, 103.0,
+                        states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
+                    )
+                    self.assertFalse(q_1h_hi)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
+
+        check_elig = _extract_eligibility_fn()
+        gold_15m_cand = {
+            "symbol": "XAU/USDT", "signal": "BUY", "aligned_count": 3, "rsi": 64.0,
+            "adx": 25.0, "tf_label": "15M", "cross_type": "9/26 EMA Cross",
+            "tf_states": {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+            "analysis": {"score": 72, "verdict": "MODERATE", "components": {}},
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_gold, _ = await check_elig(dict(gold_15m_cand))
+            self.assertTrue(ok_gold)
+
+        # 2. User continuation SL rule (10x Futures realistic geometry + abstract 2/1/1.5 math):
+        # Cost=2.00, SL=1.96 (-2%), New Entry=1.98 (-1% below cost)
+        imm_wait, def_wait = evaluate_continuation_entry_sl_target("BUY", 1.96, 1.96, 1.98, 2.00, 1.983, cushion_pct=0.005)
+        self.assertIsNone(imm_wait)
+        self.assertAlmostEqual(def_wait, 1.98, places=6)
+
+        imm_now, def_now = evaluate_continuation_entry_sl_target("BUY", 1.96, 1.96, 1.98, 2.00, 1.995, cushion_pct=0.005)
+        self.assertAlmostEqual(imm_now, 1.98, places=6)
+        self.assertIsNone(def_now)
+
+        # Monotonic guard: once SL is already at Cost BE 2.0016, never drop back to 1.98
+        imm_be, def_be = evaluate_continuation_entry_sl_target("BUY", 2.0016, 1.96, 1.98, 2.00, 2.05, cushion_pct=0.005)
+        self.assertIsNone(imm_be)
+        self.assertIsNone(def_be)
+
+        # Partial-loss tighten preserves 1.98 (< Cost 2.00) above 10x liquidation (1.82) when is_trailed=False
+        with patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            clamped_198 = enforce_sl_above_liquidation("XRPUSDT", 2.00, 1.98, "BUY", 10.0, exchange_liq_price=1.82, is_trailed=False)
+            self.assertAlmostEqual(clamped_198, 1.98, places=4)
+
+        # Deferred 0.50% cushion execution in live 15s monitor + Auto-Heal lock on continuation_trailed
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.enabled = True
+        ex.leverage = 10
+        ex.send_alert = AsyncMock()
+        ex.cancel_over_limit_pending_orders = AsyncMock()
+        ex.sweep_expired_entry_orders = AsyncMock()
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+        ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+        ex._tp_order_count_cache = {"XRPUSDT": 1}
+        ex._known_live_positions = {"XRPUSDT": {"symbol": "XRPUSDT"}}
+
+        st_cont = {
+            "symbol": "XRPUSDT", "side": "BUY", "direction": "BUY", "outcome": "PENDING",
+            "initial_sl": 1.96, "cur_sl": 1.96, "tp1": 2.06, "target_r": 1.5,
+            "continuation_trailed": True, "continuation_entry_sl": 1.98,
+        }
+        pos_wait = {"symbol": "XRPUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "2.00", "markPrice": "1.984", "liquidationPrice": "1.82"}
+        sl_ord = {"symbol": "XRPUSDT", "orderId": "sl1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "1.96", "stopLossPrice": "1.96", "qty": "10"}
+        tp_ord = {"symbol": "XRPUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "2.06", "qty": "10", "curMarketPrice": "1.984"}
+
+        # Below 0.50% cushion (1.984 < 1.98 * 1.005 = 1.9899): waits; Auto-Heal ignores tight floor when continuation_trailed=True
+        ex.get_open_positions = AsyncMock(return_value=[pos_wait])
+        ex.get_open_orders = AsyncMock(return_value=[sl_ord, tp_ord])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(st_cont)), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: st_cont.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+        ex.modify_stop_loss.assert_not_awaited()
+
+        # Clears 0.50% cushion (1.992 >= 1.9899): promotes SL from 1.96 -> 1.98 cleanly (and Auto-Heal won't push 1.98 back to 1.976!)
+        pos_go = dict(pos_wait, markPrice="1.992")
+        tp_ord_go = dict(tp_ord, curMarketPrice="1.992")
+        ex.get_open_positions = AsyncMock(return_value=[pos_go])
+        ex.get_open_orders = AsyncMock(side_effect=[[sl_ord, tp_ord_go], [dict(sl_ord, stopPrice="1.98", stopLossPrice="1.98")]])
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(st_cont)), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: st_cont.update(u) or True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_sl_cap_percent", return_value=0.025), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+        self.assertEqual(ex.modify_stop_loss.await_count, 1)
+        self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 1.98, places=4)
+        self.assertFalse(ex.modify_stop_loss.call_args.kwargs.get("is_trailed"))
+
 
 if __name__ == "__main__":
     unittest.main()

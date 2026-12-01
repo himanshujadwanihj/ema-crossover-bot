@@ -452,18 +452,14 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 macd_sig_val = float(row.get('macd_signal', 0)) if 'macd_signal' in row and not pd.isna(row.get('macd_signal')) else None
 
                 # Strict RSI Retest Filter (ensures healthy pullbacks, rejects falling knives)
+                pb_ai = None
                 if cur_rsi is not None:
-                    rsi_buy_min, rsi_buy_max = (40.0, 65.0) if tf_label in ["5M", "15M"] else (42.0, 62.0)
-                    rsi_sell_min, rsi_sell_max = (35.0, 60.0) if tf_label in ["5M", "15M"] else (38.0, 58.0)
-                    rsi_out = False
-                    if sig_type == "BUY" and not (rsi_buy_min <= cur_rsi <= rsi_buy_max):
-                        rsi_out = True
-                    elif sig_type == "SELL" and not (rsi_sell_min <= cur_rsi <= rsi_sell_max):
-                        rsi_out = True
+                    from market_cache import get_healthy_rsi_bounds, is_2star_1h_4h_bull_long
+                    r_min, r_max = get_healthy_rsi_bounds(sig_type, tf_label)
+                    rsi_out = not (r_min <= cur_rsi <= r_max)
 
                     if rsi_out:
                         # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
-                        from market_cache import is_2star_1h_4h_bull_long
                         target_trend = "bullish" if sig_type == "BUY" else "bearish"
                         al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
                         is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
@@ -539,7 +535,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
 
                 from market_cache import is_2star_1h_4h_bull_long
                 is_1h_4h_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
-                retest_cands.append({
+                cand_dict = {
                     "symbol": symbol,
                     "signal": sig_type,
                     "entry": retest_price,
@@ -566,7 +562,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "body_ratio": b_ratio,
                     "tf_label": tf_label,
                     "cross_type": f"{ema_name} {action_name}",
-                })
+                }
+                if isinstance(pb_ai, dict) and "score" in pb_ai:
+                    cand_dict["quality_score"] = int(pb_ai.get("score", 0))
+                    cand_dict["analysis"] = pb_ai
+                retest_cands.append(cand_dict)
         except Exception as e:
             logger.error(f"Error in pullback tracker for {symbol}: {e}")
     return retest_cands or False

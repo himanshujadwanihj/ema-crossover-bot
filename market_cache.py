@@ -346,6 +346,16 @@ def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str 
     return bool(cand and cand.get("is_1h_4h_bull_long"))
 
 
+def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H") -> tuple[float, float]:
+    """Returns canonical (min_rsi, max_rsi) bounds shared across detector, queue, and auto-trade gates."""
+    tf_u = str(tf_label or "1H").upper().replace("MIN", "M")
+    is_scalp_tf = tf_u in ("5M", "15M")
+    is_buy = str(signal or "").upper() in ("BUY", "LONG")
+    if is_buy:
+        return (40.0, 65.0) if is_scalp_tf else (42.0, 62.0)
+    return (35.0, 60.0) if is_scalp_tf else (38.0, 58.0)
+
+
 def normalize_timeframe_tokens(tokens: list) -> list:
     """Takes any user input list like ['1h', '1d', '4H'] and normalizes to unique valid TFs in order."""
     normalized = []

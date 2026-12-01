@@ -1036,8 +1036,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         # BUG #1 FIX: Collect ALL crossover candidates from ALL timeframes (not just the first one).
         # Previously `return cand` was inside the loop causing all 4H/1D signals to be silently dropped.
         all_crossover_candidates = []
+        sq_alert_dir = None
         if sq_candidate:
             all_crossover_candidates.append(sq_candidate)
+            sq_alert_dir = str(sq_candidate.get("signal") or "").upper()
         if rc_candidate:
             all_crossover_candidates.append(rc_candidate)
         if eth_15m_sq_cand:
@@ -1158,6 +1160,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                 target_trend = "bullish" if signal == "BUY" else "bearish"
                 is_30m_early = "30M Early Cross" in cross_type
+
+                if str(label).upper() == "1H" and sq_alert_dir and str(signal).upper() == sq_alert_dir:
+                    logger.info(f"DEDUP SAME-CYCLE: {symbol} 1H {signal} crossover skipped — 1H Squeeze/Trap already queued.")
+                    continue
 
                 if is_already_sent(symbol, unique_key, signal, candle_ts):
                     continue
@@ -1325,16 +1331,34 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
             process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx),
         )
 
-        # Build unified trades list: crossovers (all TFs) + retest candidates
-        trade_cands = []
+        # Build unified trades list: deduplicate by (contract_symbol, direction) keeping highest-priority setup
+        raw_cands = []
         if isinstance(crossover_cands, list):
-            trade_cands.extend(crossover_cands)
+            raw_cands.extend(crossover_cands)
         elif isinstance(crossover_cands, dict):
-            trade_cands.append(crossover_cands)  # Backward compat
+            raw_cands.append(crossover_cands)  # Backward compat
         if isinstance(retest_cand, list):
-            trade_cands.extend(retest_cand)
+            raw_cands.extend(retest_cand)
         elif isinstance(retest_cand, dict):
-            trade_cands.append(retest_cand)
+            raw_cands.append(retest_cand)
+
+        from config import clean_contract_symbol as _clean_sym
+        best_by_sym_dir = {}
+        for item in raw_cands:
+            if not isinstance(item, dict):
+                continue
+            dedup_k = (_clean_sym(symbol), str(item.get("signal") or "").upper())
+            rank = (
+                0 if item.get("is_30m_early") else 1,
+                float(item.get("target_r") or item.get("rr2") or 1.5),
+                1 if item.get("is_dedicated_squeeze") or item.get("is_runaway_chase") else 0,
+                int(item.get("aligned_count") or 0),
+                0 if item.get("is_retest") else 1,
+            )
+            prev_pair = best_by_sym_dir.get(dedup_k)
+            if prev_pair is None or rank > prev_pair[0]:
+                best_by_sym_dir[dedup_k] = (rank, item)
+        trade_cands = [pair[1] for pair in best_by_sym_dir.values()]
 
         return {
             "trades": trade_cands,   # List of all candidates for this symbol
@@ -1984,7 +2008,7 @@ async def main_loop():
                                 if stars < 3 and not is_2star_bull_long:
                                     return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
 
-                                # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST
+                                # STRICT USER DIRECTIVE: Compute Multi-Factor AI Quality Score FIRST (or reuse precomputed analysis)
                                 from signal_analyser import analyse_signal
                                 f_rsi_val = None
                                 if rsi is not None:
@@ -1993,38 +2017,41 @@ async def main_loop():
                                     except (ValueError, TypeError):
                                         pass
 
-                                analysis = analyse_signal(
-                                    symbol=sym,
-                                    signal=sig,
-                                    rsi=f_rsi_val,
-                                    adx=c.get("adx"),
-                                    volume=c.get("volume"),
-                                    volume_sma=c.get("volume_sma"),
-                                    macd_line=c.get("macd_line"),
-                                    macd_signal_val=c.get("macd_signal_val"),
-                                    body_ratio=c.get("body_ratio"),
-                                    aligned_count=stars,
-                                    tf_label=c.get("tf_label", "1H"),
-                                    cross_type=c.get("cross_type", ""),
-                                )
+                                pre_analysis = c.get("analysis")
+                                if isinstance(pre_analysis, dict) and "score" in pre_analysis:
+                                    analysis = pre_analysis
+                                else:
+                                    analysis = analyse_signal(
+                                        symbol=sym,
+                                        signal=sig,
+                                        rsi=f_rsi_val,
+                                        adx=c.get("adx"),
+                                        volume=c.get("volume"),
+                                        volume_sma=c.get("volume_sma"),
+                                        macd_line=c.get("macd_line"),
+                                        macd_signal_val=c.get("macd_signal_val"),
+                                        body_ratio=c.get("body_ratio"),
+                                        aligned_count=stars,
+                                        tf_label=c.get("tf_label", "1H"),
+                                        cross_type=c.get("cross_type", ""),
+                                    )
                                 quality_score = int(analysis.get("score", 0))
                                 verdict = analysis.get("verdict", "N/A")
                                 c["quality_score"] = quality_score
                                 c["analysis"] = analysis
 
-                                # Check RSI zone
+                                # Check RSI zone (canonical bounds shared with pullback_tracker & queue_alert)
                                 is_rsi_valid = True
                                 rsi_fail_reason = ""
                                 if f_rsi_val is None:
                                     is_rsi_valid = False
                                     rsi_fail_reason = "RSI indicator value not available"
                                 else:
-                                    if sig == "BUY" and not (42.0 <= f_rsi_val <= 62.0):
+                                    from market_cache import get_healthy_rsi_bounds
+                                    r_min, r_max = get_healthy_rsi_bounds(sig, c.get("tf_label", "1H"))
+                                    if not (r_min <= f_rsi_val <= r_max):
                                         is_rsi_valid = False
-                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy BUY zone [42.0 - 62.0]"
-                                    elif sig == "SELL" and not (38.0 <= f_rsi_val <= 58.0):
-                                        is_rsi_valid = False
-                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy SELL zone [38.0 - 58.0]"
+                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy {sig} zone [{r_min:.1f} - {r_max:.1f}]"
 
                                 is_retest = c.get("is_retest", False) or "retest" in str(c.get("cross_type", "")).lower()
 

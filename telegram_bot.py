@@ -383,7 +383,8 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 logger.info(f"BLOCKED {signal} crossover for {symbol} ({tf_label}) — {aligned_count}/4 stars (minimum 3 required for HTF).")
                 return False
 
-    # STRICT RSI MOMENTUM GATE (Bypassed for 3★/4★ setups with AI Score > 77):
+    # STRICT RSI MOMENTUM GATE (Bypassed for 3★/4★ or Option B 2★ Bull Long setups with AI Score > 77):
+    ai_check = None
     if rsi is not None:
         try:
             f_rsi = float(rsi)
@@ -404,10 +405,10 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 elif signal == "SELL" and not (22.0 <= f_rsi <= 58.0):
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} outside squeeze breakdown bounds [22, 58]."
             else:
-                if signal == "BUY" and not (42.0 <= f_rsi <= 62.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [42, 62]."
-                elif signal == "SELL" and not (38.0 <= f_rsi <= 58.0):
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [38, 58]."
+                from market_cache import get_healthy_rsi_bounds
+                r_min, r_max = get_healthy_rsi_bounds(signal, tf_label)
+                if not (r_min <= f_rsi <= r_max):
+                    rsi_blocked_reason = f"RSI {f_rsi:.1f} outside healthy momentum bounds [{r_min:g}, {r_max:g}]."
 
             if rsi_blocked_reason:
                 bypass_rsi_ai = False
@@ -481,6 +482,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "is_runaway_chase": is_runaway_chase,
         "is_eth_tight_squeeze": is_eth_tight_sq,
         "is_1h_4h_bull_long": is_valid_2star_long,
+        "analysis": ai_check if isinstance(ai_check, dict) else None,
     }
     
     if is_retest_sig:
@@ -736,16 +738,18 @@ def _build_single_coin_block(data, index=None):
         
     # -- AI SIGNAL ANALYSIS BLOCK --
     try:
-        analysis = _compute_signal_ai_analysis(
-            symbol=symbol,
-            signal=signal,
-            rsi=data.get("rsi"),
-            adx=data.get("adx"),
-            tf_data=data.get("tf_data"),
-            tf_label=tf_label,
-            aligned_count=aligned_count,
-            cross_type=cross_type,
-        )
+        analysis = data.get("analysis")
+        if not (isinstance(analysis, dict) and "score" in analysis):
+            analysis = _compute_signal_ai_analysis(
+                symbol=symbol,
+                signal=signal,
+                rsi=data.get("rsi"),
+                adx=data.get("adx"),
+                tf_data=data.get("tf_data"),
+                tf_label=tf_label,
+                aligned_count=aligned_count,
+                cross_type=cross_type,
+            )
         # Background only -- do NOT append to Telegram message
         logger.info(
             "[AI-ANALYSER] %s %s %s | Score=%s/100 | %s | "
