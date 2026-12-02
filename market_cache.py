@@ -24,7 +24,7 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
     latest_price = 0.0
     
     for tf in VALID_TFS:
-        df = tf_data.get(tf)
+        df = tf_data.get(tf) if tf_data.get(tf) is not None else tf_data.get(tf.upper())
         if df is None or len(df) < 15:
             tf_summary[tf] = {
                 "trend": "Neutral",

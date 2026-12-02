@@ -72,11 +72,18 @@ from config import OHLCV_LIMIT, MAX_PAIRS, TIMEFRAMES, clean_contract_symbol
 
 logger = logging.getLogger(__name__)
 
-# Initialize ccxt exchange instance for Binance Futures
-exchange = ccxt.binance({
-    "enableRateLimit": True,
-    "options": {"defaultType": "future"},
-})
+# Lazy ccxt exchange instance for Binance Futures (only created if get_top_volume_pairs is called)
+_binance_exchange = None
+
+
+def _get_binance_exchange():
+    global _binance_exchange
+    if _binance_exchange is None:
+        _binance_exchange = ccxt.binance({
+            "enableRateLimit": True,
+            "options": {"defaultType": "future"},
+        })
+    return _binance_exchange
 
 _cached_pairs = []
 _last_fetch_time = 0.0
@@ -143,8 +150,9 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
         logger.error(f"Failed to fetch Futures tickers directly: {e}. Trying ccxt fallback...")
 
     try:
-        markets = exchange.load_markets()
-        tickers = exchange.fetch_tickers()
+        ex = _get_binance_exchange()
+        markets = ex.load_markets()
+        tickers = ex.fetch_tickers()
 
         pairs = []
         stable_prefixes = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
@@ -632,7 +640,6 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
         }
         if binance_symbol in crypto_kline_aliases:
             target_symbols.append(crypto_kline_aliases[binance_symbol])
-        spot_url = f"https://api.binance.com/api/v3/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
 
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         async with semaphore:
@@ -670,25 +677,6 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                     except Exception:
                         continue
 
-                # Fallback to Spot API
-                async with session.get(spot_url, headers=headers, timeout=10) as response:
-                    if response.status == 200:
-                        raw = await response.json()
-                        if isinstance(raw, list) and len(raw) >= 5:
-                            data = [
-                                [
-                                    x[0], x[1], x[2], x[3], x[4], x[5],
-                                    float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
-                                ]
-                                for x in raw
-                            ]
-                            df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
-                            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                            df = df.set_index("timestamp")
-                            res_df = df.astype(float)
-                            _ohlcv_cache[cache_key] = (res_df, time.time())
-                            return res_df
-
                 # Check yfinance fallback for US stocks
                 yf_ticker = STOCK_YFINANCE_MAP.get(binance_symbol)
                 if yf_ticker:
@@ -712,10 +700,6 @@ async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str
     Fetch OHLCV for all configured timeframes asynchronously.
     Returns dict keyed by display label + "1H_raw" for SMC.
     """
-    ALLOWED_15M_COINS = {
-        "BTC/USDT", "ETH/USDT", "XAU/USDT", "XAG/USDT", "CL/USDT", "NATGAS/USDT", "BNB/USDT", "XRP/USDT", "SOL/USDT",
-        "NVDA/USDT", "TSLA/USDT", "MSTR/USDT", "AAPL/USDT", "AMZN/USDT", "GOOGL/USDT", "META/USDT", "MSFT/USDT", "COIN/USDT", "AMD/USDT", "QQQ/USDT", "SPY/USDT"
-    }
     results = {}
     intervals_to_fetch = {
         "30M": ("30m", OHLCV_LIMIT),

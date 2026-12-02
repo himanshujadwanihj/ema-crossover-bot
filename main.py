@@ -36,6 +36,19 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("main")
 
 
+def _to_utc_dt(ts):
+    dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts
+    if hasattr(dt, "tzinfo"):
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    return pd.to_datetime(dt, utc=True)
+
+
+def _ensure_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    if df is not None and "adx" in df.columns and "ema_26" in df.columns:
+        return df
+    return _compute_indicators(df)
+
+
 async def run_startup_reconciliation(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore):
     """
     1-Minute Startup Reconciliation & Offline Audit:
@@ -164,6 +177,9 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             if symbol in ("XAU/USD", "XAG/USD", "CL/USD", "NATGAS/USD", "BZ/USD"):
                 update_trade_outcome(key, "LEGACY_CFD_EXPIRED")
                 continue
+            # Filled live Shark trades are settled solely by Shark Exchange REST/order state, not Binance candle wicks
+            if data.get("shark_order_placed") and data.get("limit_filled"):
+                continue
             
             entry = data.get("entry")
             sl = data.get("sl")
@@ -176,7 +192,7 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 update_trade_outcome(key, "INVALID")
                 continue
                 
-            df = await fetch_ohlcv_async(session, symbol, "1h", 1000, semaphore)
+            df = await fetch_ohlcv_async(session, symbol, "1h", 150, semaphore)
             if df is None or df.empty:
                 continue
                 
@@ -256,32 +272,20 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                     update_trade_outcome(key, outcome)
                     continue
 
-            for idx, row in after_signal.iterrows():
-                candle_dt = idx.to_pydatetime() if hasattr(idx, 'to_pydatetime') else idx
-                if candle_dt.tzinfo is None:
-                    candle_dt = candle_dt.replace(tzinfo=timezone.utc)
+            for row in after_signal.itertuples(index=True):
+                candle_dt = _to_utc_dt(row.Index)
                 
-                # Rule 1: Limit Order Fill Check (Direct Shark API Check for live orders; candle fill ONLY for paper)
+                # Rule 1: Limit Order Fill Check (Candle fill ONLY for paper; live orders checked above via Shark API)
                 if not limit_filled:
-                    has_pos = False
-                    if shark_order_placed:
-                        from executor import executor
-                        pos = await executor.get_open_position(session, symbol)
-                        if _pos_has_qty(pos):
-                            has_pos = True
-                    
                     candle_touched = (not shark_order_placed) and (
-                        (direction == "BUY" and row['low'] <= entry and candle_dt <= limit_cutoff)
-                        or (direction == "SELL" and row['high'] >= entry and candle_dt <= limit_cutoff)
+                        (direction == "BUY" and row.low <= entry and candle_dt <= limit_cutoff)
+                        or (direction == "SELL" and row.high >= entry and candle_dt <= limit_cutoff)
                     )
-                    if has_pos or candle_touched:
+                    if candle_touched:
                         limit_filled = True
                         limit_filled_at_dt = candle_dt
                         limit_filled_at_str = candle_dt.isoformat()
                         update_trade_progress(key, limit_filled=True, limit_filled_at=limit_filled_at_str)
-                        if shark_order_placed:
-                            from executor import executor
-                            await executor.place_tp_limits(session, symbol, direction, entry, tp1, tp2, initial_sl=initial_sl)
                     elif candle_dt > limit_cutoff:
                         outcome = "CANCELLED_UNFILLED"
                         if shark_order_placed:
@@ -301,16 +305,13 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                         outcome = "BREAKEVEN"
                     else:
                         outcome = "EXPIRED_TIME"
-                    final_price = row['close']
+                    final_price = row.close
                     break
 
                 # For live Shark Exchange trades, do NOT simulate TP hits from Binance candle wicks.
                 # Outcomes & Telegram alerts are strictly driven by actual Shark Exchange order fills.
                 if shark_order_placed:
                     continue
-
-                # Rule 2.5-Hour Time Shield: DISABLED per user directive (allow trades full room to hit TP1)
-                time_shield_hit = False
 
                 # Rule 3: Multi-Stage Partial Profit & Trailing SL Check (+0.4R Profit-Lock Engine)
                 risk_dist = abs(entry - initial_sl) if (initial_sl and initial_sl != entry) else (entry * 0.015)
@@ -320,20 +321,18 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                     cur_sl = tp1
                 elif tp1_hit and tp1_hit_at_dt is not None and candle_dt >= tp1_hit_at_dt:
                     cur_sl = profit_lock_sl
-                elif time_shield_hit:
-                    cur_sl = entry
                 else:
                     cur_sl = data.get("cur_sl") or initial_sl
 
                 if direction == "BUY":
                     # 1. Stop-Loss / Trailed SL Hit FIRST
-                    if row['low'] <= cur_sl:
+                    if row.low <= cur_sl:
                         outcome = "TP2_EXIT" if tp2_hit else ("PROFIT_LOCK_WIN" if tp1_hit else "LOSS")
                         final_price = cur_sl
                         break
 
                     # 2. Check TP1 Hit (Unified 100% Full Exit at TP1)
-                    if not tp1_hit and row['high'] >= tp1:
+                    if not tp1_hit and row.high >= tp1:
                         tp1_hit = True
                         tp2_hit = True
                         tp1_hit_at_dt = candle_dt
@@ -345,13 +344,13 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
 
                 elif direction == "SELL":
                     # 1. Stop-Loss / Trailed SL Hit FIRST
-                    if row['high'] >= cur_sl:
+                    if row.high >= cur_sl:
                         outcome = "TP2_EXIT" if tp2_hit else ("PROFIT_LOCK_WIN" if tp1_hit else "LOSS")
                         final_price = cur_sl
                         break
 
                     # 2. Check TP1 Hit (Unified 100% Full Exit at TP1)
-                    if not tp1_hit and row['low'] <= tp1:
+                    if not tp1_hit and row.low <= tp1:
                         tp1_hit = True
                         tp2_hit = True
                         tp1_hit_at_dt = candle_dt
@@ -386,7 +385,7 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
         except Exception as e:
             logger.error(f"Error resolving {key}: {e}")
 
-async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_ctx=None):
+async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_ctx=None, tf_states=None):
     try:
         from state import is_already_sent, mark_sent
         from pullback_tracker import SPECIAL_LIST
@@ -406,10 +405,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             logger.info(f"WEEKEND ANALYSIS PAUSED: {symbol} skipped — commodities and US stocks closed on Saturday/Sunday.")
             return 0
 
-        from telegram_bot import TF_ORDER
-        tf_states = {}
-        for l in TF_ORDER:
-            tf_states[l] = get_trend_state(tf_data.get(l))
+        if tf_states is None:
+            from telegram_bot import TF_ORDER
+            tf_states = {l: get_trend_state(tf_data.get(l)) for l in TF_ORDER}
             
         signals_sent = 0
         sq_candidate = None
@@ -419,19 +417,13 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             from indicators import get_macro_structure
             macro_struct = get_macro_structure(tf_data["1D"])
             
-        from config import ALLOWED_15M_COINS
-            
         # -- 0. DEDICATED SQUEEZE BREAKOUT ENGINE (Completely decoupled from EMA Crossovers) --
         # Paused for crypto during active BTC Volatility Shock to avoid multi-coin whipsaw SLs.
         df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
         if (not in_crypto_shock) and df_1h is not None and len(df_1h) >= 25:
             try:
                 # 1. STRICT CANDLE FRESHNESS GATE: Must be freshly completed 1H candle (within 1 hour)
-                candle_dt = df_1h.index[-2]
-                if hasattr(candle_dt, "tzinfo") and candle_dt.tzinfo is None:
-                    candle_dt = candle_dt.replace(tzinfo=timezone.utc)
-                elif not hasattr(candle_dt, "tzinfo"):
-                    candle_dt = pd.to_datetime(candle_dt, utc=True)
+                candle_dt = _to_utc_dt(df_1h.index[-2])
                 
                 seconds_since_close = (datetime.now(timezone.utc) - candle_dt).total_seconds()
                 if 0 <= seconds_since_close <= 3660:
@@ -464,8 +456,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     vol_20_sma = df_1h['volume'].iloc[-22:-2].mean() if len(df_1h) >= 22 else df_1h['volume'].mean()
                     breakout_vol = float(df_1h['volume'].iloc[-2])
                     
-                    from indicators import _compute_indicators
-                    df_1h_ind = _compute_indicators(df_1h)
+                    df_1h_ind = _ensure_indicators(df_1h)
                     sq_rsi = float(df_1h_ind['rsi'].iloc[-2]) if 'rsi' in df_1h_ind and not pd.isna(df_1h_ind['rsi'].iloc[-2]) else 50.0
                     atr_1h = float(df_1h_ind['atr'].iloc[-1]) if 'atr' in df_1h_ind and not pd.isna(df_1h_ind['atr'].iloc[-1]) else (candle_close * 0.005)
                     ema_26_1h = float(df_1h_ind['ema_26'].iloc[-1]) if 'ema_26' in df_1h_ind and not pd.isna(df_1h_ind['ema_26'].iloc[-1]) else None
@@ -785,17 +776,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         if df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
             try:
                 from state import is_coin_on_cooldown, set_coin_cooldown
-                c15_dt = df_15m_rc.index[-2]
-                if hasattr(c15_dt, "tzinfo") and c15_dt.tzinfo is None:
-                    c15_dt = c15_dt.replace(tzinfo=timezone.utc)
-                elif not hasattr(c15_dt, "tzinfo"):
-                    c15_dt = pd.to_datetime(c15_dt, utc=True)
+                c15_dt = _to_utc_dt(df_15m_rc.index[-2])
 
                 secs_15 = (datetime.now(timezone.utc) - c15_dt).total_seconds()
                 if 0 <= secs_15 <= 1020 and not is_coin_on_cooldown(symbol, "15M_RUNAWAY", max_hours=2.0):
-                    from indicators import _compute_indicators
-                    df_15m_ind = _compute_indicators(df_15m_rc)
-                    df_1h_ind_rc = _compute_indicators(df_1h)
+                    df_15m_ind = _ensure_indicators(df_15m_rc)
+                    df_1h_ind_rc = _ensure_indicators(df_1h)
 
                     d15_hi = float(df_15m_rc['high'].iloc[-34:-2].max())
                     d15_lo = float(df_15m_rc['low'].iloc[-34:-2].min())
@@ -908,17 +894,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         if is_eth_symbol(symbol) and (not in_crypto_shock) and (not sq_candidate) and df_15m_rc is not None and len(df_15m_rc) >= 54:
             try:
                 from state import is_coin_on_cooldown, set_coin_cooldown
-                c15_dt_sq = df_15m_rc.index[-2]
-                if hasattr(c15_dt_sq, "tzinfo") and c15_dt_sq.tzinfo is None:
-                    c15_dt_sq = c15_dt_sq.replace(tzinfo=timezone.utc)
-                elif not hasattr(c15_dt_sq, "tzinfo"):
-                    c15_dt_sq = pd.to_datetime(c15_dt_sq, utc=True)
+                c15_dt_sq = _to_utc_dt(df_15m_rc.index[-2])
 
                 secs_15_sq = (datetime.now(timezone.utc) - c15_dt_sq).total_seconds()
                 if 0 <= secs_15_sq <= 1020 and not is_coin_on_cooldown(symbol, "15M_TIGHT_SQUEEZE", max_hours=1.5):
-                    from indicators import _compute_indicators
                     from fetcher import fetch_futures_microstructure_async
-                    df_15m_sq_ind = _compute_indicators(df_15m_rc)
+                    df_15m_sq_ind = _ensure_indicators(df_15m_rc)
                     box_48 = df_15m_rc.iloc[-50:-2]
                     box_hi = float(box_48['high'].max())
                     box_lo = float(box_48['low'].min())
@@ -1113,8 +1094,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     vol_20_sma = df["volume"].iloc[-22:-2].mean() if len(df) >= 22 else df["volume"].mean()
                     is_vol_surge = cross_candle["volume"] > (1.20 * vol_20_sma) if vol_20_sma > 0 else True
 
-                    from indicators import _compute_indicators
-                    df_ind = _compute_indicators(df)
+                    df_ind = _ensure_indicators(df)
                     adx_val = df_ind.iloc[-2].get("adx", 0.0)
                     is_adx_valid = (not pd.isna(adx_val)) and (adx_val >= 20.0)
 
@@ -1139,10 +1119,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 # CRITICAL REBOOT FIX & STRICT FRESHNESS GUARANTEE:
                 # Crossover must have occurred on the candle that JUST closed.
                 # If the candle closed more than 180 seconds (3 1-min candles) ago, discard it!
-                candle_time_utc = df.index[-2]
+                candle_time_utc = _to_utc_dt(df.index[-2])
                 now_utc = datetime.now(timezone.utc)
-                if candle_time_utc.tzinfo is None:
-                    candle_time_utc = candle_time_utc.replace(tzinfo=timezone.utc)
                     
                 tf_duration_seconds = {
                     "5M": 300,
@@ -1282,9 +1260,17 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         if not tf_data:
             return None
 
+        # Pre-compute indicators once per fetched timeframe so downstream engines reuse the enriched DataFrames
+        for k_tf, df_raw in list(tf_data.items()):
+            if k_tf != "1H_raw" and isinstance(df_raw, pd.DataFrame) and len(df_raw) >= 5:
+                tf_data[k_tf] = _compute_indicators(df_raw)
+        if "1H" in tf_data:
+            tf_data["1H_raw"] = tf_data["1H"]
+
         from indicators import get_trend_state
         from telegram_bot import TF_ORDER
         from market_cache import is_commodity_symbol, is_stock_symbol
+        from config import is_weekend_analysis_blocked
         in_crypto_shock = bool(
             shock_ctx and shock_ctx.get("active")
             and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol)
@@ -1292,23 +1278,22 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         tf_states = {l: get_trend_state(tf_data.get(l)) for l in TF_ORDER}
         clean_sym = symbol.upper()
         is_super = any(m in clean_sym for m in ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "XAU", "GOLD"])
+        weekend_blocked = is_weekend_analysis_blocked(symbol)
 
         # Run coiling radar, pullback scan, and crossover scan concurrently so radar API latency never delays trade signals
         async def _eval_radar():
-            if in_crypto_shock:
+            if in_crypto_shock or weekend_blocked:
                 return None
             try:
-                from config import is_weekend_analysis_blocked
-                if not is_weekend_analysis_blocked(symbol):
-                    df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-                    if df_1h is not None and len(df_1h) >= 25:
-                        from fetcher import fetch_futures_microstructure_async
-                        micro_radar = await fetch_futures_microstructure_async(session, symbol, signal=None, df=df_1h)
-                        from indicators import evaluate_watchlist_coiling_candidate
-                        eval_res = evaluate_watchlist_coiling_candidate(symbol, df_1h, micro_radar, tf_states, tf_label="1H", tf_data=tf_data)
-                        if eval_res.get("eligible"):
-                            logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({eval_res['direction']}) | Score: {eval_res.get('coiling_score')} | Comp: {eval_res.get('compression_pct')}%")
-                            return eval_res
+                df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+                if df_1h is not None and len(df_1h) >= 25:
+                    from fetcher import fetch_futures_microstructure_async
+                    micro_radar = await fetch_futures_microstructure_async(session, symbol, signal=None, df=df_1h)
+                    from indicators import evaluate_watchlist_coiling_candidate
+                    eval_res = evaluate_watchlist_coiling_candidate(symbol, df_1h, micro_radar, tf_states, tf_label="1H", tf_data=tf_data)
+                    if eval_res.get("eligible"):
+                        logger.info(f"🎯 Verified 1H Watchlist Coiling Candidate: {symbol} ({eval_res['direction']}) | Score: {eval_res.get('coiling_score')} | Comp: {eval_res.get('compression_pct')}%")
+                        return eval_res
             except Exception as e_rad:
                 logger.debug(f"Watchlist coiling evaluation error for {symbol}: {e_rad}")
             return None
@@ -1331,8 +1316,7 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
 
         from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS, check_symbol_pullbacks
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
-        from config import is_weekend_analysis_blocked
-        is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and not is_weekend_analysis_blocked(symbol)
+        is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and (not weekend_blocked)
 
         async def _eval_pullbacks():
             if not is_retest_eligible:
@@ -1342,7 +1326,7 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         radar_cand, retest_cand, crossover_cands = await asyncio.gather(
             _eval_radar(),
             _eval_pullbacks(),
-            process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx),
+            process_symbol_async(session, symbol, semaphore, tf_data=tf_data, shock_ctx=shock_ctx, tf_states=tf_states),
         )
 
         # Build unified trades list: deduplicate by (contract_symbol, direction) keeping highest-priority setup
@@ -1780,6 +1764,7 @@ async def main_loop():
 
             # 1-Minute Startup Reconciliation & Offline Audit on Resume
             await run_startup_reconciliation(session, semaphore)
+            last_resolve_pending_t = 0.0
 
             while True:
                 if os.path.exists("STOP_BOT.flag"):
@@ -1792,8 +1777,11 @@ async def main_loop():
                     from config import is_night_maintenance_window
                     is_night_pause = is_night_maintenance_window(datetime.now(timezone.utc))
                     
-                    # Always resolve pending active trades (TP / SL / Breakeven Shield)
-                    await resolve_pending_trades_async(session, semaphore)
+                    # Resolve pending trades at most once per 60s (1H evaluation; live TPs monitored every 5s in tp_monitor_worker)
+                    now_resolve_t = time.time()
+                    if now_resolve_t - last_resolve_pending_t >= 60.0:
+                        await resolve_pending_trades_async(session, semaphore)
+                        last_resolve_pending_t = now_resolve_t
                     
                     if is_night_pause:
                         if _night_notified_date != today_str:

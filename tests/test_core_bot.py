@@ -1471,6 +1471,78 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             px_ng = await wd.fetch_live_market_price(fake_session, "NATGASUSDT")
             self.assertAlmostEqual(px_ng, 3.527, places=3)
 
+    async def test_streamlined_helpers_and_idle_parity_skip(self):
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        from executor import (
+            SharkExchangeExecutor,
+            MultiAccountExecutor,
+            _extract_sl_orders,
+            _extract_tp_orders,
+            _order_sl_price,
+        )
+        from indicators import _compute_indicators
+        from main import _ensure_indicators, _to_utc_dt
+
+        sample_orders = [
+            {"type": "LIMIT", "placeType": "ORDER_FORM", "stopLossPrice": "100.5", "side": "SELL"},
+            {"type": "STOP_LIMIT", "subType": "STOP_LOSS", "stopLossPrice": "95.2", "side": "SELL"},
+            {"type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "110.0", "side": "SELL"},
+        ]
+        sl_only = _extract_sl_orders(sample_orders)
+        tp_only = _extract_tp_orders(sample_orders, exit_side="SELL")
+        self.assertEqual(len(sl_only), 1)
+        self.assertAlmostEqual(_order_sl_price(sl_only[0]), 95.2)
+        self.assertEqual(len(tp_only), 1)
+        self.assertEqual(tp_only[0]["price"], "110.0")
+
+        acc1 = MagicMock(spec=SharkExchangeExecutor)
+        acc1.is_configured.return_value = True
+        acc1._was_idle = True
+        acc1._last_sync_at = 0.0
+        acc1._last_order_placed_at = 0.0
+        acc1.sync_and_manage_live_orders = AsyncMock()
+        acc2 = MagicMock(spec=SharkExchangeExecutor)
+        acc2.is_configured.return_value = True
+        acc2._was_idle = True
+        acc2._last_sync_at = 0.0
+        acc2._last_order_placed_at = 0.0
+        acc2.sync_and_manage_live_orders = AsyncMock()
+
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [acc1, acc2]
+        multi._max_concurrency = 4
+        multi._run_bounded = lambda fn, max_retries=1: fn()
+        multi.sync_accounts_fill_parity = AsyncMock()
+
+        await multi.sync_and_manage_live_orders(MagicMock())
+        multi.sync_accounts_fill_parity.assert_not_awaited()
+
+        acc2._was_idle = False
+        await multi.sync_and_manage_live_orders(MagicMock())
+        multi.sync_accounts_fill_parity.assert_awaited_once()
+
+        idx = pd.date_range("2026-12-01", periods=60, freq="15min", tz="UTC")
+        closes = np.linspace(100.0, 112.0, 60)
+        df_ind = _compute_indicators(pd.DataFrame({
+            "open": closes - 0.2,
+            "high": closes + 0.4,
+            "low": closes - 0.4,
+            "close": closes,
+            "volume": np.linspace(1000.0, 1500.0, 60),
+        }, index=idx))
+        for col in ("ema_9", "ema_26", "ema_34", "ema_89", "ema_200", "sma_200", "rsi", "atr", "adx"):
+            self.assertIn(col, df_ind.columns)
+        for dropped in ("ema_21", "sma_50", "tr0", "+dm", "dx"):
+            self.assertNotIn(dropped, df_ind.columns)
+        self.assertIs(_ensure_indicators(df_ind), df_ind)
+        self.assertIsNotNone(_to_utc_dt(idx[-1]).tzinfo)
+
+        mc.MARKET_CACHE.clear()
+        mc.update_symbol_cache("BTC/USDT", {"15M": df_ind})
+        self.assertIn("15m", mc.MARKET_CACHE["BTC/USDT"]["timeframes"])
+
 
 if __name__ == "__main__":
     unittest.main()
