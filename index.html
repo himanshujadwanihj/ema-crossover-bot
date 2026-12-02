@@ -79,7 +79,7 @@
             AlphaSniper <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500">Execution Engine</span>
           </h1>
           <p class="text-slate-400 text-xs md:text-sm max-w-2xl">
-            Automated proprietary quantitative trading system for Crypto & Commodities. Combines multi-timeframe structural trend confluence, algorithmic liquidity pullbacks, Multi-Factor Quality Validation (60–70/100 + &gt;77 Override), and a disciplined 100% Target execution strategy with institutional risk controls.
+            Automated proprietary quantitative trading system for Crypto & Commodities. Combines multi-timeframe structural trend confluence (3★/4★ + Strict 2★ Bull Longs), algorithmic liquidity pullbacks, Multi-Factor Quality Validation (60–72/100 + &gt;77 Override), Binance Futures Gold (XAUUSDT), and a disciplined 100% Target execution strategy with institutional risk controls.
           </p>
         </div>
 
@@ -164,13 +164,13 @@
           <span class="text-lg">🛡️</span>
           <div>
             <strong class="text-emerald-400">Institutional Execution & Risk Shields:</strong>
-            All trades execute at 10x leverage with strict 4.0% free-margin sizing (Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss, positions move to fee-buffered Breakeven at +1.15R (+1.2R BTC/ETH 1H Squeeze), and targets book 100% full profit at 1.5R / 2.2R.
+            All trades execute at 10x leverage with strict 4.0% free-margin sizing (Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss (45m on ETH 15M), crypto trades arm fee-buffered Breakeven (Entry &plusmn; 0.12% CTC) at +0.90R (1.5R trades) / +1.15R (2.2R Runaway &amp; Squeeze; +1.20R BTC/ETH 1H; Commodities &amp; ETH 15M exempt), and targets book 100% full profit at 1.5R / 2.2R.
             <div class="mt-1.5 flex flex-wrap gap-2 text-[11px]">
-              <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Score Gate (60–70/100 + &gt;77 Override)</span>
+              <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Gate (60–72/100 + &gt;77 Override) &amp; Strict 2★ (ADX&ge;24, Vol&ge;1x, MACD)</span>
               <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Same-Dir At-Risk (BE Exempt)</span>
               <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze &amp; ±1.8% BTC Gate</span>
-              <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +1.15R Auto-BE &amp; 100% Target</span>
-              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-SL Consecutive Circuit Breaker</span>
+              <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.90R / +1.15R Auto-BE &amp; 100% Target</span>
+              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-SL Daily Circuit Breaker (IST Midnight)</span>
             </div>
           </div>
         </div>
@@ -182,12 +182,12 @@
           <span class="text-2xl animate-pulse">⏸️</span>
           <div>
             <div class="text-sm font-bold text-amber-400">Risk Circuit Breaker Active: Trading Paused</div>
-            <div class="text-xs text-slate-300" id="cb-banner-desc">5 consecutive SLs hit today on broker. System paused for 60 minutes for capital preservation. Active positions remain protected by brackets.</div>
+            <div class="text-xs text-slate-300" id="cb-banner-desc">5 Stop Losses hit today on broker. New entries paused until 12:00 AM IST midnight for capital preservation. Active positions remain protected by brackets.</div>
           </div>
         </div>
         <div class="text-right">
-          <span class="text-xs text-slate-400">Cooldown Remaining:</span>
-          <div class="text-base font-mono font-bold text-amber-300" id="cb-banner-timer">60m 00s</div>
+          <span class="text-xs text-slate-400">Reset Countdown (IST Midnight):</span>
+          <div class="text-base font-mono font-bold text-amber-300" id="cb-banner-timer">00h 00m 00s</div>
         </div>
       </div>
 
@@ -610,7 +610,7 @@
                 <td class="py-3 px-3">1,734 Setups</td>
                 <td class="py-3 px-3 text-amber-400 font-bold">~15.0% - 20%</td>
                 <td class="py-3 px-3">+1.10R / -1.0R</td>
-                <td class="py-3 px-3 text-amber-400">Chop filtered by 3★/4★ rule + ADX > 15</td>
+                <td class="py-3 px-3 text-amber-400">Chop filtered by 3★/4★ + Strict 2★ rule + ADX &ge; 20</td>
               </tr>
             </tbody>
           </table>
@@ -640,16 +640,16 @@
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
           <!-- Item 1 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-sky-400 font-bold text-sm mb-1">1. AI Quality Gate (≥ 75/100 Score)</div>
+            <div class="text-sky-400 font-bold text-sm mb-1">1. AI Quality &amp; Strict 2★ Gate (60–72/100)</div>
             <div class="text-slate-400 leading-relaxed">
-              Every signal must pass an institutional 7-factor confirmation gate. Filters out choppy sideways noise and ensures capital is only committed to high-conviction structural momentum.
+              Every setup is scored across 7 quantitative factors (&ge;60 3★/4★ Retest, &ge;65 4★ Cross, &ge;70 3★ Cross, &ge;72 Strict 2★ 1H+4H Bull Long with ADX &ge; 24, Vol &ge; 1.0x &amp; MACD aligned; &gt;77 RSI override inside hard bounds).
             </div>
           </div>
           <!-- Item 2 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
             <div class="text-emerald-400 font-bold text-sm mb-1">2. Directional Basket Shield (Max 5)</div>
             <div class="text-slate-400 leading-relaxed">
-              Limits concurrent exposure to at most 5 same-direction positions. Protects portfolio from synchronized multi-altcoin drawdowns during sudden market-wide volatility spikes.
+              Limits concurrent exposure to at most 5 at-risk same-direction positions per account (2 during BTC shock / 15M Runaway; BE trades exempt).
             </div>
           </div>
           <!-- Item 3 -->
@@ -661,16 +661,16 @@
           </div>
           <!-- Item 4 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-purple-400 font-bold text-sm mb-1">4. Full Trade Breathing Room</div>
+            <div class="text-purple-400 font-bold text-sm mb-1">4. +0.90R / +1.15R Auto-BE Protection</div>
             <div class="text-slate-400 leading-relaxed">
-              Positions are granted natural volatility breathing space without premature breakeven scratches. The trade is given full room to reach its 100% Target.
+              Gives positions breathing room early, then locks live SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R setups) or +1.15R / +1.20R (2.2R Squeezes &amp; Runaways; Commodities &amp; ETH 15M exempt).
             </div>
           </div>
           <!-- Item 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
             <div class="text-rose-400 font-bold text-sm mb-1">5. 5-SL Daily Risk Circuit Breaker</div>
             <div class="text-slate-400 leading-relaxed">
-              Tied strictly to real broker executions. If 5 consecutive stop losses occur, fresh trades are frozen for 60 minutes for algorithmic capital preservation.
+              Tied strictly to real broker executions (multi-account deduplicated). If 5 stop losses occur in an IST day, new entries pause until 12:00 AM IST midnight.
             </div>
           </div>
           <!-- Item 6 -->
@@ -1175,7 +1175,7 @@
             </div>
             <div class="p-3 bg-slate-950/60 rounded border border-slate-800">
               <span class="text-emerald-400 font-bold block mb-1">✅ Capital Protection Guarantee:</span>
-              Because margin is capped at <strong>4.0% free margin per trade</strong> (with +1.15R auto-breakeven and a 5-SL consecutive circuit breaker), severe loss streaks remain tightly bounded. Zero liquidation risk.
+              Because margin is capped at <strong>4.0% free margin per trade</strong> (with +0.90R/+1.15R auto-breakeven and a 5-SL daily circuit breaker), severe loss streaks remain tightly bounded. Zero liquidation risk.
             </div>
           </div>
         </div>
@@ -1194,12 +1194,12 @@
             <span class="px-2 py-0.5 rounded text-xs font-semibold bg-sky-500/20 text-sky-400">Trend Pullback</span>
           </div>
           <p class="text-xs text-slate-300 mb-4 leading-relaxed">
-            Evaluates institutional market structure across 1-hour, 4-hour, and Daily timeframes. Enters strictly on algorithmic pullbacks to dynamic equilibrium zones rather than chasing tops or bottoms.
+            Evaluates institutional market structure across 1-hour, 4-hour, Daily, and Weekly timeframes (3★/4★ setups + Strict 2★ 1H+4H Bull Longs). Enters strictly on algorithmic pullbacks to dynamic equilibrium zones rather than chasing tops or bottoms.
           </p>
           <ul class="text-xs space-y-2 text-slate-300">
-            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Multi-Factor AI Quality Score Gate (≥ 75/100) required before authorization</li>
-            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Dynamic volume expansion & momentum confirmation (filters dead chop)</li>
-            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Stop-Loss strictly bounded beyond structural swing zones with tight ATR buffer (≤ 2.2% - 2.5%)</li>
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Multi-Factor AI Score Gate (60–70/100; Strict 2★ requires AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x, MACD aligned)</li>
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Universal ADX &ge; 20 trend filter + 50% candle maturity (1H &ge; 30m / 4H &ge; 120m)</li>
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Strict per-asset SL bounds (0.50%–0.90% Gold, 0.50%–1.20% BTC/XAG/CL/Gas, 0.70%–1.50% ETH, 1.00%–1.75% SOL/Alts)</li>
           </ul>
         </div>
 
@@ -1239,12 +1239,12 @@
           <div class="p-4 bg-slate-900/60 rounded-xl border border-amber-500/30 hover:border-amber-500/60 transition-all">
             <div class="flex items-center justify-between mb-2">
               <span class="font-bold text-amber-400 text-sm">🥇 Gold (XAUUSDT)</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">CFD / Forex</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">Binance Futures Perp</span>
             </div>
             <div class="text-slate-300 leading-relaxed">
-              London & NY Spot Gold feed benchmarked to TradingView OANDA CFD. Multi-timeframe trend scalps (5M, 15M, 1H).
+              Direct Binance Futures XAUUSDT Perpetual feed (Bybit Linear XAUUSDT fallback; OANDA Spot XAU/USD disabled). Trend scalps &amp; structure setups (5M, 15M, 1H) with &ge;1.0x ATR SL floor (0.50%–0.90%).
             </div>
-            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.005 | Decimals: 2</div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.005 | SL: 0.50%–0.90%</div>
           </div>
 
           <!-- Commodity 2: Natural Gas -->
@@ -1254,9 +1254,9 @@
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300">High Momentum</span>
             </div>
             <div class="text-slate-300 leading-relaxed">
-              NYMEX Henry Hub benchmark futures (NG=F) + CFD pricing. High-beta volatility breakouts and swing retests.
+              NYMEX Henry Hub benchmark futures (NG=F) + CFD pricing. High-beta volatility breakouts and swing retests (Weekdays Mon–Fri).
             </div>
-            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 1.0 | Decimals: 3</div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 1.0 | SL: 0.60%–1.20%</div>
           </div>
 
           <!-- Commodity 3: Crude Oil -->
@@ -1266,9 +1266,9 @@
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">WTI Benchmark</span>
             </div>
             <div class="text-slate-300 leading-relaxed">
-              WTI Light Sweet Crude (CL=F) and OANDA spot crude feed. Clean macro trending behavior on 1H/4H cycles.
+              WTI Light Sweet Crude (CL=F) and OANDA spot crude feed. Clean macro trending behavior on 1H/4H cycles (ADX &ge; 20).
             </div>
-            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | Decimals: 2</div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | SL: 0.60%–1.20%</div>
           </div>
 
           <!-- Commodity 4: Silver -->
@@ -1278,9 +1278,9 @@
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-500/20 text-slate-300">Precious Metal</span>
             </div>
             <div class="text-slate-300 leading-relaxed">
-              COMEX Silver benchmark futures (SI=F) + institutional CFD feed. Correlated precious metal momentum engine.
+              COMEX Silver benchmark futures (SI=F) + institutional CFD feed. Correlated precious metal momentum engine (ADX &ge; 20).
             </div>
-            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | Decimals: 3</div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | SL: 0.60%–1.20%</div>
           </div>
         </div>
       </div>
@@ -1297,41 +1297,41 @@
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
           <!-- Shield 1 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-sky-400 font-bold text-sm mb-1">🧠 Multi-Factor AI Quality Gate (≥ 75/100)</div>
+            <div class="text-sky-400 font-bold text-sm mb-1">🧠 Multi-Factor AI &amp; Strict 2★ Gate</div>
             <div class="text-slate-300 leading-relaxed">
-              Every signal is scored across 7 factors: Higher Timeframe Trend, Dynamic RSI, Volume Surge, ADX Momentum, MACD Confluence, Candle Body Strength, and Active Trading Session. Weak or unconfirmed signals are instantly filtered.
+              Scored across 7 factors (&ge;60 3★/4★ Retest, &ge;65 4★ Cross, &ge;70 3★ Cross, &gt;77 RSI override). Option B 2★ (1H+4H Bull Long) strictly enforces AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x SMA, &amp; MACD aligned.
             </div>
           </div>
 
           <!-- Shield 2 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-emerald-400 font-bold text-sm mb-1">📊 Directional Basket Shield (Max 5 Trades)</div>
+            <div class="text-emerald-400 font-bold text-sm mb-1">📊 Directional Basket Shield (Max 5)</div>
             <div class="text-slate-300 leading-relaxed">
-              Strict exposure limit: Maximum 5 concurrent LONGs and 5 concurrent SHORTs simultaneously. Eliminates synchronized multi-altcoin portfolio drawdowns when sudden market-wide volatility spikes occur.
+              Per-account limit: Max 5 at-risk LONGs / 5 SHORTs simultaneously (capped to 2 during BTC Shock &amp; 15M Runaway Chaser; BE positions exempt).
             </div>
           </div>
 
           <!-- Shield 3 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-amber-400 font-bold text-sm mb-1">⚡ Funding Rate Squeeze Shield</div>
+            <div class="text-amber-400 font-bold text-sm mb-1">⚡ Funding &amp; BTC Shock Shield</div>
             <div class="text-slate-300 leading-relaxed">
-              Real-time exchange microstructure surveillance: Blocks SHORTs when funding is heavily negative (&lt; -0.040%) and blocks LONGs when heavily positive (&gt; +0.050%), protecting against retail crowd squeeze traps.
+              Blocks SHORTs when funding &le; -0.040% and LONGs when funding &ge; +0.050%, plus BTC 15M/1H/2H &amp; RSI [32–72] correlation gates for altcoins (Commodities exempt).
             </div>
           </div>
 
           <!-- Shield 4 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-purple-400 font-bold text-sm mb-1">🎯 Full Volatility Breathing Room</div>
+            <div class="text-purple-400 font-bold text-sm mb-1">🛡️ +0.90R / +1.15R Fee-Buffered Auto-BE</div>
             <div class="text-slate-300 leading-relaxed">
-              Trades are granted full natural breathing room to absorb standard 1-hour market fluctuations. Eliminates premature breakeven scratches, allowing positions to capture the full 1.5R/2.2R target expansion.
+              Preserves breathing room early, then locks live SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R trades) or +1.15R / +1.20R (2.2R Squeezes &amp; Runaway Chaser; Commodities &amp; ETH 15M exempt).
             </div>
           </div>
 
           <!-- Shield 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-SL Consecutive Risk Circuit Breaker</div>
+            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-SL Daily Risk Circuit Breaker</div>
             <div class="text-slate-300 leading-relaxed">
-              Strictly bound to real broker executions: If 5 consecutive stop losses are recorded, fresh trade entries are automatically frozen for 60 minutes for capital preservation. Resets to 0 immediately upon any WIN or Breakeven.
+              Strictly bound to real broker executions (multi-account deduplicated within 180s): hitting 5 stop losses in an IST day pauses fresh entries until 12:00 AM IST midnight.
             </div>
           </div>
 
@@ -1694,11 +1694,11 @@
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
             <div class="font-bold text-amber-400 mb-1">Rule 3: Risk vs Ruin Immunity</div>
-            <div class="text-slate-400">Dynamic 4.0% free-margin sizing with liquidation-clamped SL and +1.15R auto-breakeven makes account liquidation mathematically impossible.</div>
+            <div class="text-slate-400">Dynamic 4.0% free-margin sizing with liquidation-clamped SL and +0.90R/+1.15R auto-breakeven (0.12% CTC) makes account liquidation mathematically impossible.</div>
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
-            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-SL Circuit Breaker</div>
-            <div class="text-slate-400">If 5 consecutive stops occur, the system pauses execution for 60 minutes for algorithmic capital preservation.</div>
+            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-SL Daily Breaker</div>
+            <div class="text-slate-400">If 5 stop losses occur in an IST day, new execution pauses until 12:00 AM IST midnight for algorithmic capital preservation.</div>
           </div>
         </div>
       </div>
@@ -1814,25 +1814,25 @@
           <div class="text-3xl mb-3">🛡️</div>
           <h4 class="text-base font-bold text-white mb-2">Multi-Tier Capital Defense</h4>
           <p class="text-xs text-slate-300 leading-relaxed">
-            Stop losses are bounded tightly (max 2.2% - 2.5%), well before exchange liquidation levels. With dynamic 4.0% free-margin sizing and 10x isolated leverage, your capital is mathematically immune to liquidation.
+            Stop losses are strictly bounded per asset (0.50%–0.90% Gold with &ge;1.0x ATR floor; 0.50%–1.20% BTC/XAG/CL/Gas; 0.70%–1.50% ETH; 1.00%–1.75% SOL/Alts), well before exchange liquidation levels. With 4.0% free-margin sizing and 10x isolated leverage, capital stays guarded against liquidation.
           </p>
         </div>
 
         <!-- Card 2 -->
         <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-sky-500">
           <div class="text-3xl mb-3">🧠</div>
-          <h4 class="text-base font-bold text-white mb-2">Multi-Factor AI Quality Gate (60–70/100)</h4>
+          <h4 class="text-base font-bold text-white mb-2">Multi-Factor AI &amp; Strict 2★ Gate (60–72/100)</h4>
           <p class="text-xs text-slate-300 leading-relaxed">
-            Eliminates retail noise and false breakout traps. Every setup is validated across 7 quantitative market dimensions (60–70/100 threshold, plus &gt;77 RSI-override fast-track) before order authorization.
+            Eliminates retail noise and weak bounces. Evaluated across 7 dimensions (&ge;60 3★/4★ Retest, &ge;65 4★ Cross, &ge;70 3★ Cross, &gt;77 RSI override), while Option B 2★ Bull Longs enforce AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x SMA, &amp; MACD alignment.
           </p>
         </div>
 
         <!-- Card 3 -->
         <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-purple-500">
-          <div class="text-3xl mb-3">🎯</div>
-          <h4 class="text-base font-bold text-white mb-2">Natural Volatility Breathing Space</h4>
+          <div class="text-3xl mb-3">🛡️</div>
+          <h4 class="text-base font-bold text-white mb-2">+0.90R / +1.15R Fee-Buffered Auto-BE</h4>
           <p class="text-xs text-slate-300 leading-relaxed">
-            Eliminates premature breakeven scratches by giving each trade room to absorb 1-hour retracements. Strict stop bounds protect downside while allowing trades to capture full 100% target moves.
+            Gives each setup volatility room early, then locks SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R setups) or +1.15R/+1.20R (2.2R Squeezes &amp; Runaway Chaser; Commodities &amp; ETH 15M exempt).
           </p>
         </div>
 
@@ -2015,14 +2015,17 @@
           cbBanner.classList.remove('hidden');
           const timerEl = document.getElementById('cb-banner-timer');
           if (timerEl) {
-            const remSecs = Math.max(0, cb.remaining_seconds || 0);
-            const m = Math.floor(remSecs / 60);
-            const s = Math.floor(remSecs % 60);
-            timerEl.innerText = `${m}m ${s < 10 ? '0' : ''}${s}s`;
+            const remSecs = Math.max(0, Math.floor(cb.remaining_seconds || 0));
+            const h = Math.floor(remSecs / 3600);
+            const m = Math.floor((remSecs % 3600) / 60);
+            const s = remSecs % 60;
+            timerEl.innerText = h > 0
+              ? `${h}h ${m < 10 ? '0' : ''}${m}m ${s < 10 ? '0' : ''}${s}s`
+              : `${m}m ${s < 10 ? '0' : ''}${s}s`;
           }
           const descEl = document.getElementById('cb-banner-desc');
           if (descEl && cb.reason) {
-            descEl.innerText = `${cb.reason}. System paused for 60 minutes for capital preservation. Active positions remain protected by brackets.`;
+            descEl.innerText = `${cb.reason}. New entries paused until 12:00 AM IST midnight for capital preservation. Active positions remain protected by brackets.`;
           }
         } else {
           cbBanner.classList.add('hidden');

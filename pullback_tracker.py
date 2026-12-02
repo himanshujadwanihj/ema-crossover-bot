@@ -155,7 +155,7 @@ def get_full_watchlist():
 async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bool:
     if not tf_data: return False
 
-    # DAILY RISK CIRCUIT BREAKER: 5 consecutive SLs -> 60-min pause
+    # DAILY RISK CIRCUIT BREAKER: 5 daily SLs -> Pause until next 12:00 AM IST
     from state import is_trading_paused
     is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
     if is_cb_paused:
@@ -517,6 +517,12 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     is_special_list=is_special,
                     rsi=cur_rsi,
                     adx=adx_val,
+                    volume=p_vol,
+                    volume_sma=p_vol_sma,
+                    macd_line=macd_line_val,
+                    macd_signal_val=macd_sig_val,
+                    body_ratio=b_ratio,
+                    analysis=pb_ai,
                 )
                 if not is_ret_queued:
                     continue
