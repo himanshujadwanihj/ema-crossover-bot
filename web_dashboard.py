@@ -223,10 +223,12 @@ async def fetch_live_market_price(session, symbol: str) -> float:
     scale_factor = 1.0
     bybit_symbol = clean
     binance_symbol = clean
+    binance_is_futures = False
 
     if "XAU" in clean:
         bybit_symbol = "XAUUSDT"
-        binance_symbol = "XAUTUSDT"
+        binance_is_futures = (clean == "XAUUSDT")
+        binance_symbol = "XAUUSDT" if binance_is_futures else "XAUTUSDT"
     elif clean == "RAYSOLUSDT":
         bybit_symbol = "RAYUSDT"
         binance_symbol = "RAYUSDT"
@@ -284,15 +286,18 @@ async def fetch_live_market_price(session, symbol: str) -> float:
     except Exception:
         pass
 
-    # 2. Binance Vision API (with User-Agent)
+    # 2. Binance Futures (for XAUUSDT perp) or Binance Vision Spot
     try:
-        url = f"https://data-api.binance.vision/api/v3/ticker/price?symbol={binance_symbol}"
+        if binance_is_futures:
+            url = f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={binance_symbol}"
+        else:
+            url = f"https://data-api.binance.vision/api/v3/ticker/price?symbol={binance_symbol}"
         async with session.get(url, headers=headers, timeout=timeout) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 px = float(data.get("price") or 0)
                 if px > 0:
-                    val = px * scale_factor
+                    val = px if binance_is_futures else (px * scale_factor)
                     _live_px_cache[clean] = (now_mono, val)
                     return val
     except Exception:
