@@ -1091,7 +1091,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     "BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT",
                     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "SUI/USDT",
                     "NEAR/USDT", "DOT/USDT", "LTC/USDT", "UNI/USDT", "AAVE/USDT",
-                    "BCH/USDT", "XAU/USD", "XAUUSDT", "XAUT/USDT"
+                    "BCH/USDT", "XAU/USDT", "XAUUSDT", "XAUT/USDT"
                 }
                 MAJOR_PREFIXES = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI", "NEAR", "DOT", "LTC", "UNI", "AAVE", "BCH", "XAU", "XAUT"]
                 is_super = (symbol in SUPER_MAJORS or any(m in symbol for m in MAJOR_PREFIXES))
@@ -1207,7 +1207,15 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 
                 # Queue alert for Telegram (Bug #3 fix: only mark sent & append candidate if queue_alert accepted it)
                 from telegram_bot import queue_alert
-                is_queued = await queue_alert(symbol, label, signal, entry, sl, tp, tf_states, cross_type, last_1h_cross_time, candle_time=open_time_iso, macro_struct=macro_struct, rr=rr, tp_label=tp_label, tf_data=tf_data, tp1=tp1, tp2=tp2, rr1=rr1, rr2=rr2, lbl1=lbl1, lbl2=lbl2, is_special_list=is_special, rsi=rsi, adx=cross.get("adx"))
+                is_queued = await queue_alert(
+                    symbol, label, signal, entry, sl, tp, tf_states, cross_type,
+                    last_1h_cross_time, candle_time=open_time_iso, macro_struct=macro_struct,
+                    rr=rr, tp_label=tp_label, tf_data=tf_data, tp1=tp1, tp2=tp2, rr1=rr1, rr2=rr2,
+                    lbl1=lbl1, lbl2=lbl2, is_special_list=is_special, rsi=rsi, adx=cross.get("adx"),
+                    volume=cross.get("volume"), volume_sma=cross.get("volume_sma"),
+                    macd_line=cross.get("macd_line"), macd_signal_val=cross.get("macd_signal"),
+                    body_ratio=cross.get("body_ratio"),
+                )
                 if not is_queued:
                     record_quiet_scan_event("RSI / Quality Filter (ADX / Body / RSI)", f"{symbol} {label} {signal}")
                     # Mark candle sent so it doesn't endlessly re-process the exact same completed candle every 5 seconds
@@ -1814,11 +1822,11 @@ async def main_loop():
                             else:
                                 logger.warning(f"🛑 BTC WHIPSAW SHOCK ({shock_rem:.1f}m rem). Altcoins paused; commodities/stocks scanning normally...")
 
-                        # DAILY RISK CIRCUIT BREAKER: 5 consecutive SLs -> 60-min pause
+                        # DAILY RISK CIRCUIT BREAKER: 5 daily SLs -> Pause until next 12:00 AM IST
                         from state import is_trading_paused
                         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
                         if is_cb_paused:
-                            logger.warning(f"⏸️ CIRCUIT BREAKER ACTIVE: 5 consecutive SLs hit ({cb_rem_secs/60:.1f}m remaining). Skipping scan cycle...")
+                            logger.warning(f"⏸️ CIRCUIT BREAKER ACTIVE: {cb_reason} ({cb_rem_secs/60:.1f}m remaining). Skipping scan cycle...")
                             record_quiet_scan_event("Circuit Breaker Pause")
                             await maybe_dispatch_inactivity_notice(session)
                             await asyncio.sleep(20)

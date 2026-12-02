@@ -110,6 +110,21 @@
 
   <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6 space-y-6">
 
+    <!-- DAILY RISK CIRCUIT BREAKER STATUS BANNER -->
+    <div id="cb-banner" class="hidden glass-card rounded-xl p-4 border border-amber-500/40 bg-amber-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div class="flex items-center gap-3">
+        <span class="text-2xl animate-pulse">⏸️</span>
+        <div>
+          <div class="text-sm font-bold text-amber-400">Risk Circuit Breaker Active: Trading Paused</div>
+          <div class="text-xs text-slate-300" id="cb-banner-desc">5 Stop Losses hit today on broker. New entries paused until 12:00 AM IST midnight for capital preservation. Active positions remain protected by brackets.</div>
+        </div>
+      </div>
+      <div class="text-left sm:text-right shrink-0">
+        <span class="text-xs text-slate-400">Reset Countdown (IST Midnight):</span>
+        <div class="text-base font-mono font-bold text-amber-300" id="cb-banner-timer">00h 00m 00s</div>
+      </div>
+    </div>
+
     <!-- 4 CORE KPI METRIC CARDS -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
       
@@ -195,7 +210,7 @@
           </span>
         </div>
         <div class="text-xs text-slate-400">
-          10x Isolated Leverage • Trailing Bracket Protected
+          10x Isolated Leverage • +0.90R / +1.15R Auto-BE (0.12% CTC) &amp; Trailing Bracket Protected
         </div>
       </div>
 
@@ -230,7 +245,7 @@
         <div class="text-3xl mb-2">🏖️</div>
         <div class="font-bold text-white text-sm">No Active Positions Right Now</div>
         <p class="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-          Trading engine is scanning 1H market candles. As soon as a 3★ or 4★ verified setup triggers, order will execute automatically.
+          Trading engine is scanning 1H+ market candles &amp; Gold Futures (XAUUSDT). As soon as a 3★/4★ or Strict 2★ (1H+4H Bull Long) verified setup triggers, order will execute automatically.
         </p>
       </div>
     </div>
@@ -398,6 +413,30 @@
     }
 
     function renderDashboard(data) {
+      const cb = data.circuit_breaker || {};
+      const cbBanner = document.getElementById('cb-banner');
+      if (cbBanner) {
+        if (cb.is_paused) {
+          cbBanner.classList.remove('hidden');
+          const timerEl = document.getElementById('cb-banner-timer');
+          if (timerEl) {
+            const remSecs = Math.max(0, Math.floor(cb.remaining_seconds || 0));
+            const h = Math.floor(remSecs / 3600);
+            const m = Math.floor((remSecs % 3600) / 60);
+            const s = remSecs % 60;
+            timerEl.textContent = h > 0
+              ? `${h}h ${m < 10 ? '0' : ''}${m}m ${s < 10 ? '0' : ''}${s}s`
+              : `${m}m ${s < 10 ? '0' : ''}${s}s`;
+          }
+          const descEl = document.getElementById('cb-banner-desc');
+          if (descEl && cb.reason) {
+            descEl.textContent = `${cb.reason}. New entries paused until 12:00 AM IST midnight. Active positions remain protected by brackets.`;
+          }
+        } else {
+          cbBanner.classList.add('hidden');
+        }
+      }
+
       const acc = data.account || {};
       const wallet = data.wallet || {};
       const scorecard = data.scorecard || {};

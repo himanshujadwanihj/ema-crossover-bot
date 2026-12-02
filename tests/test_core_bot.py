@@ -808,18 +808,35 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             ok_low_ai, _ = await check_elig(dict(cand_2s_ok, is_retest=True, cross_type="EMA 9 Support Retest"))
             self.assertFalse(ok_low_ai)
 
-        # 3. queue_alert & user_prefs allow 2-star 1H+4H Bull Long cleanly while keeping 4-star-only user protected
+        # 3. queue_alert & user_prefs allow strict 2-star 1H+4H Bull Long cleanly while rejecting weak 2-star & protecting 4-star-only users
         old_cross = list(tb.BATCH_CROSSOVERS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
         tb.BATCH_CROSSOVERS.clear()
+        tb._RECENT_ALERT_TIMESTAMPS.clear()
         try:
             with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
                  patch("fetcher.get_market_session_info", return_value="London"):
                 q_ok = await tb.queue_alert(
                     "SOL/USDT", "1H", "BUY", 100.0, 98.5, 102.25,
                     states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                    volume=1600.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
                 )
                 self.assertTrue(q_ok)
                 self.assertTrue(tb.BATCH_CROSSOVERS[-1]["is_1h_4h_bull_long"])
+
+                q_weak_adx = await tb.queue_alert(
+                    "AVAX/USDT", "1H", "BUY", 20.0, 19.5, 20.75,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=21.0,
+                    volume=1600.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
+                )
+                self.assertFalse(q_weak_adx)
+
+                q_weak_vol = await tb.queue_alert(
+                    "LINK/USDT", "1H", "BUY", 15.0, 14.5, 15.75,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=26.0,
+                    volume=800.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
+                )
+                self.assertFalse(q_weak_vol)
 
                 q_no4h = await tb.queue_alert(
                     "ADA/USDT", "1H", "BUY", 1.0, 0.985, 1.0225,
@@ -834,6 +851,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(q_sell)
         finally:
             tb.BATCH_CROSSOVERS[:] = old_cross
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
 
         alert_sample = {
             "symbol": "SOL/USDT", "tf_label": "1H", "aligned_count": 2,
