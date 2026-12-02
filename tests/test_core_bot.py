@@ -1157,6 +1157,77 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         m_rec_act.assert_called_once()
         m_rst_q.assert_called_once()
 
+    async def test_xauusdt_routes_to_binance_futures_and_blocks_oanda_xauusd(self):
+        import fetcher
+        import web_dashboard as wd
+
+        self.assertIn("XAU/USDT", pt.COMMODITIES)
+        self.assertNotIn("XAU/USD", pt.COMMODITIES)
+
+        check_elig = _extract_eligibility_fn()
+        base_cand = {
+            "symbol": "XAU/USD", "signal": "SELL", "aligned_count": 3, "rsi": 42.0,
+            "adx": 26.0, "tf_label": "15M", "cross_type": "EMA 26 Resistance Retest",
+            "tf_states": {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"},
+            "analysis": {"score": 74, "verdict": "MODERATE", "components": {}},
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_usd, reason_usd = await check_elig(dict(base_cand))
+            ok_usdt, _ = await check_elig(dict(base_cand, symbol="XAU/USDT"))
+        self.assertFalse(ok_usd)
+        self.assertIn("OANDA XAU/USD disabled", reason_usd)
+        self.assertTrue(ok_usdt)
+
+        class _FakeResp:
+            def __init__(self, status, payload):
+                self.status = status
+                self._payload = payload
+            async def json(self):
+                return self._payload
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        called_urls = []
+        sample_fapi = [
+            [1796186700000 + i * 900000, "3607.5", "3611.2", "3606.2", "3609.0", "5230.0", 0, "0", 1, "2500.0"]
+            for i in range(6)
+        ]
+        fake_session = MagicMock()
+        def _mock_get(url, **kwargs):
+            called_urls.append(url)
+            if "fapi.binance.com/fapi/v1/klines" in url:
+                return _FakeResp(200, sample_fapi)
+            if "bybit.com" in url:
+                return _FakeResp(500, {})
+            if "fapi.binance.com/fapi/v1/ticker/price" in url:
+                return _FakeResp(200, {"symbol": "XAUUSDT", "price": "3616.16"})
+            return _FakeResp(400, {})
+        fake_session.get = MagicMock(side_effect=_mock_get)
+
+        fetcher._ohlcv_cache.clear()
+        with patch("fetcher._fetch_spot_gold_sync", side_effect=AssertionError("Must not call OANDA spot for XAU/USDT")):
+            df_xau = await fetcher.fetch_ohlcv_async(fake_session, "XAU/USDT", "15m", 10, asyncio.Semaphore(2))
+        self.assertIsNotNone(df_xau)
+        self.assertAlmostEqual(float(df_xau["close"].iloc[-1]), 3609.0, places=2)
+        self.assertTrue(any("fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT" in u for u in called_urls))
+
+        wd._live_px_cache.clear()
+        live_urls = []
+        def _mock_live_get(url, **kwargs):
+            live_urls.append(url)
+            if "bybit.com" in url:
+                return _FakeResp(403, {})
+            if "fapi.binance.com/fapi/v1/ticker/price?symbol=XAUUSDT" in url:
+                return _FakeResp(200, {"symbol": "XAUUSDT", "price": "3616.16"})
+            return _FakeResp(400, {})
+        fake_session.get = MagicMock(side_effect=_mock_live_get)
+        px = await wd.fetch_live_market_price(fake_session, "XAUUSDT")
+        self.assertAlmostEqual(px, 3616.16, places=2)
+        self.assertFalse(any("XAUTUSDT" in u for u in live_urls))
 
 
 if __name__ == "__main__":

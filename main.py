@@ -1875,9 +1875,9 @@ async def main_loop():
                             # Exclude all commodities and US stocks from active scan on weekends (BTC and ETH are active 24/7)
                             weekend_blocked_assets = set(COMMODITIES + US_EQUITIES + list(stock_symbols_set) + ["XAUT/USDT", "XAG/USDT", "NATGAS/USDT", "CL/USDT"])
                         else:
-                            # USER DIRECTIVE: Commodities Active (Gold XAU, Natural Gas NATGAS, Crude Oil CL, Silver XAG)
+                            # USER DIRECTIVE: Commodities Active — Gold strictly XAU/USDT (Binance Futures XAUUSDT; OANDA XAU/USD disabled)
                             COMMODITIES_LIST = [
-                                "XAU/USD", "XAU/USDT", "NATGAS/USDT", "CL/USDT", "XAG/USDT"
+                                "XAU/USDT", "NATGAS/USDT", "CL/USDT", "XAG/USDT"
                             ]
                             # US Equity Tokens (Binance Spot 24/7 feeds + yfinance fallback): Active all weekdays
                             US_STOCKS_LIST = [
@@ -1963,7 +1963,9 @@ async def main_loop():
 
                                 # MINOR #2 FIX: Check AUTO_TRADE_EXCLUDED_SYMBOLS from config (exact base asset match)
                                 from config import AUTO_TRADE_EXCLUDED_SYMBOLS
-                                sym_clean = sym_upper.replace("/", "").replace("_", "")
+                                sym_clean = sym_upper.replace("/", "").replace("_", "").replace("-", "").split(":")[0]
+                                if sym_clean == "XAUUSD":
+                                    return False, "OANDA XAU/USD disabled — Gold trading strictly uses Binance Futures XAU/USDT."
                                 sym_base = sym_clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
                                 for excl in AUTO_TRADE_EXCLUDED_SYMBOLS:
                                     excl_clean = excl.upper().replace("/", "").replace("_", "")

@@ -182,13 +182,111 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
 
 _ohlcv_cache = {}
 
-# ── ONLY GOLD USES SPOT PRICE (XAU/USD); ALL REST USE USDT TOKENS ─────────────
+# ── GOLD ROUTING: XAU/USDT -> BINANCE FUTURES XAUUSDT; XAU/USD -> OANDA SPOT ─
 SPOT_GOLD_MAP = {
-    "XAU/USD":   "XAU/USDT:USDT",  # Live Spot Gold (XAU/USD)
-    "XAU/USDT":  "XAU/USDT:USDT",
-    "XAUUSDT":   "XAU/USDT:USDT",
+    "XAU/USD":   "XAU/USD",
+    "XAUUSD":    "XAU/USD",
     "XAUT/USDT": "XAUT/USDT",  # Live Tether Gold Token
+    "XAUTUSDT":  "XAUT/USDT",
 }
+
+_BYBIT_INTERVAL_MAP = {
+    "5m": "5",
+    "15m": "15",
+    "30m": "30",
+    "1h": "60",
+    "4h": "240",
+    "1d": "D",
+    "1w": "W",
+}
+
+
+async def _fetch_xauusdt_futures_ohlcv_async(
+    session: aiohttp.ClientSession,
+    interval: str,
+    limit: int = 100,
+    headers: dict = None,
+):
+    """
+    Fetches live Gold Perpetual Futures (XAUUSDT) OHLCV strictly matching crypto perp pricing
+    (used by Shark Exchange XAUUSDT):
+      1. Binance USD-M Futures (fapi.binance.com) — primary
+      2. Bybit Linear Futures (api.bybit.com) — cloud-resilient perp fallback
+      3. Gate.io USDT Futures (api.gateio.ws) — secondary perp fallback
+    Never substitutes Spot OANDA CFD (~$5-$15 discount) for XAU/USDT trading candles.
+    """
+    hdrs = headers or {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    itv_lower = str(interval or "1h").lower()
+    lim = int(limit or 100)
+
+    # 1. Primary: Binance USD-M Futures XAUUSDT
+    fapi_url = f"https://fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT&interval={itv_lower}&limit={lim}"
+    try:
+        async with session.get(fapi_url, headers=hdrs, timeout=5) as resp:
+            if resp.status == 200:
+                raw = await resp.json()
+                if isinstance(raw, list) and len(raw) >= 5:
+                    rows = [
+                        [
+                            x[0], x[1], x[2], x[3], x[4], x[5],
+                            float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5),
+                        ]
+                        for x in raw
+                    ]
+                    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                    df.set_index("timestamp", inplace=True)
+                    return df.astype(float)
+    except Exception as e_fapi:
+        logger.debug(f"Binance FAPI XAUUSDT fetch failed ({itv_lower}): {e_fapi}")
+
+    # 2. Fallback: Bybit Linear Perpetual XAUUSDT (same USDT perp basis, zero US datacenter 451 blocks)
+    bybit_itv = _BYBIT_INTERVAL_MAP.get(itv_lower, "60")
+    bybit_url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol=XAUUSDT&interval={bybit_itv}&limit={lim}"
+    try:
+        async with session.get(bybit_url, headers=hdrs, timeout=5) as resp:
+            if resp.status == 200:
+                payload = await resp.json()
+                items = ((payload or {}).get("result") or {}).get("list") or []
+                if isinstance(items, list) and len(items) >= 5:
+                    rows = [
+                        [
+                            int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
+                            float(x[5]), float(x[5]) * 0.5,
+                        ]
+                        for x in items
+                    ]
+                    rows.sort(key=lambda r: r[0])
+                    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                    df.set_index("timestamp", inplace=True)
+                    return df.astype(float)
+    except Exception as e_bybit:
+        logger.debug(f"Bybit Linear XAUUSDT fetch failed ({itv_lower}): {e_bybit}")
+
+    # 3. Secondary Fallback: Gate.io USDT Perpetual XAU_USDT
+    gate_url = f"https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=XAU_USDT&interval={itv_lower}&limit={lim}"
+    try:
+        async with session.get(gate_url, headers=hdrs, timeout=5) as resp:
+            if resp.status == 200:
+                items = await resp.json()
+                if isinstance(items, list) and len(items) >= 5:
+                    rows = [
+                        [
+                            int(float(x["t"]) * 1000), float(x["o"]), float(x["h"]), float(x["l"]), float(x["c"]),
+                            float(x.get("v", 0.0)), float(x.get("v", 0.0)) * 0.5,
+                        ]
+                        for x in items
+                    ]
+                    rows.sort(key=lambda r: r[0])
+                    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                    df.set_index("timestamp", inplace=True)
+                    return df.astype(float)
+    except Exception as e_gate:
+        logger.debug(f"Gate.io Futures XAU_USDT fetch failed ({itv_lower}): {e_gate}")
+
+    return None
 
 _bybit_exchange = None
 
@@ -401,8 +499,21 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
         if now - cached_time < ttl:
             return cached_df
 
-    # 1. SPOT GOLD ROUTE ONLY (XAU/USD / XAU/USDT / XAUT/USDT)
-    if symbol in SPOT_GOLD_MAP or "XAU" in symbol.upper():
+    clean_gold_key = symbol.replace("/", "").replace("-", "").split(":")[0].upper()
+
+    # 1. PERPETUAL FUTURES GOLD ROUTE (XAU/USDT / XAUUSDT -> Binance Futures XAUUSDT primary)
+    if clean_gold_key == "XAUUSDT":
+        async with semaphore:
+            await asyncio.sleep(0.05)
+            xau_fut_df = await _fetch_xauusdt_futures_ohlcv_async(session, interval, limit)
+        if xau_fut_df is not None and len(xau_fut_df) >= 5:
+            _ohlcv_cache[cache_key] = (xau_fut_df, time.time())
+            return xau_fut_df
+        logger.warning(f"Futures XAUUSDT route returned no data for {symbol} {interval}")
+        return None
+
+    # 1A. LEGACY SPOT/TOKEN GOLD ROUTE ONLY (XAU/USD CFD / XAUT/USDT token)
+    if symbol in SPOT_GOLD_MAP or clean_gold_key in ("XAUUSD", "XAUTUSDT", "XAUTUSD"):
         loop = asyncio.get_running_loop()
         spot_df = await loop.run_in_executor(None, _fetch_spot_gold_sync, symbol, interval, limit)
         if spot_df is not None and len(spot_df) >= 5:
