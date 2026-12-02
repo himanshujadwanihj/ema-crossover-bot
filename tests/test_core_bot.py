@@ -755,7 +755,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "30M"))
         self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", states_1h_4h_bull, "4H"))
 
-        # 2. _check_auto_trade_eligibility accepts 2-star 1H+4H Bull Long (score >= 60), rejects 2-star SELL & non-4H BUY
+        # 2. _check_auto_trade_eligibility requires strict 2-star quality (AI >= 72, ADX >= 24, Vol >= 1.0x, MACD bullish),
+        # rejecting marginal SOL-like bounces (AI 63, low vol, low ADX, bearish MACD) as well as 2-star SELL & non-4H BUY
         check_elig = _extract_eligibility_fn()
         cand_2s_ok = {
             "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 2, "rsi": 53.0,
@@ -768,9 +769,27 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
              patch("config.is_weekend_trading_blocked", return_value=False), \
              patch("config.is_allowed_trading_asset", return_value=True), \
              patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}), \
-             patch("signal_analyser.analyse_signal", return_value={"score": 63, "verdict": "MODERATE", "components": {}}):
+             patch("signal_analyser.analyse_signal", return_value={"score": 74, "verdict": "MODERATE", "components": {}}):
             ok_bull, _ = await check_elig(dict(cand_2s_ok))
             self.assertTrue(ok_bull)
+
+            ok_bull_ret, _ = await check_elig(dict(cand_2s_ok, is_retest=True, cross_type="EMA 9 Support Retest"))
+            self.assertTrue(ok_bull_ret)
+
+            ok_low_adx, reason_adx = await check_elig(dict(cand_2s_ok, adx=22.0))
+            self.assertFalse(ok_low_adx)
+            self.assertIn("ADX", reason_adx)
+
+            ok_low_vol, reason_vol = await check_elig(dict(cand_2s_ok, volume=800.0, volume_sma=1000.0))
+            self.assertFalse(ok_low_vol)
+            self.assertIn("Volume", reason_vol)
+
+            ok_bad_macd, reason_macd = await check_elig(dict(cand_2s_ok, macd_line=0.1, macd_signal_val=0.3))
+            self.assertFalse(ok_bad_macd)
+            self.assertIn("MACD", reason_macd)
+
+            ok_gold_2s, _ = await check_elig(dict(cand_2s_ok, symbol="XAU/USDT", volume=None, volume_sma=None))
+            self.assertTrue(ok_gold_2s)
 
             ok_no4h, _ = await check_elig(dict(cand_2s_ok, tf_states=states_1h_1d_bull, is_1h_4h_bull_long=False))
             self.assertFalse(ok_no4h)
@@ -780,6 +799,14 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
 
             ok_30m2s, _ = await check_elig(dict(cand_2s_ok, tf_label="30M", is_1h_4h_bull_long=False))
             self.assertFalse(ok_30m2s)
+
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}), \
+             patch("signal_analyser.analyse_signal", return_value={"score": 63, "verdict": "WEAK", "components": {}}):
+            ok_low_ai, _ = await check_elig(dict(cand_2s_ok, is_retest=True, cross_type="EMA 9 Support Retest"))
+            self.assertFalse(ok_low_ai)
 
         # 3. queue_alert & user_prefs allow 2-star 1H+4H Bull Long cleanly while keeping 4-star-only user protected
         old_cross = list(tb.BATCH_CROSSOVERS)
