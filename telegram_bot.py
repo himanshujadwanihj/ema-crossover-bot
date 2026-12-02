@@ -165,7 +165,9 @@ def format_display_symbol(symbol: str) -> str:
         "XAU/USDT": "XAU/USDT",
         "XAU/USD": "XAU/USD",
         "XAUT/USDT": "XAUT/USDT",
-        "XAG/USDT": "XAG/USD",
+        "XAG/USDT": "XAG/USDT",
+        "CL/USDT": "CL/USDT",
+        "NATGAS/USDT": "NATGAS/USDT",
     }
     if symbol in cfd_labels:
         return cfd_labels[symbol]

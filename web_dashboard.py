@@ -229,6 +229,10 @@ async def fetch_live_market_price(session, symbol: str) -> float:
         bybit_symbol = "XAUUSDT"
         binance_is_futures = (clean == "XAUUSDT")
         binance_symbol = "XAUUSDT" if binance_is_futures else "XAUTUSDT"
+    elif clean in ("XAGUSDT", "CLUSDT", "NATGASUSDT", "BZUSDT"):
+        bybit_symbol = clean
+        binance_is_futures = True
+        binance_symbol = clean
     elif clean == "RAYSOLUSDT":
         bybit_symbol = "RAYUSDT"
         binance_symbol = "RAYUSDT"
@@ -272,21 +276,22 @@ async def fetch_live_market_price(session, symbol: str) -> float:
     timeout = aiohttp.ClientTimeout(total=2.5)
 
     # 1. Bybit Linear (Fastest, zero cloud datacenter IP blocks)
-    try:
-        url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={bybit_symbol}"
-        async with session.get(url, headers=headers, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                items = data.get("result", {}).get("list", [])
-                if items:
-                    px = float(items[0].get("lastPrice") or items[0].get("markPrice") or 0)
-                    if px > 0:
-                        _live_px_cache[clean] = (now_mono, px)
-                        return px
-    except Exception:
-        pass
+    if bybit_symbol != "NATGASUSDT":
+        try:
+            url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={bybit_symbol}"
+            async with session.get(url, headers=headers, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    items = data.get("result", {}).get("list", [])
+                    if items:
+                        px = float(items[0].get("lastPrice") or items[0].get("markPrice") or 0)
+                        if px > 0:
+                            _live_px_cache[clean] = (now_mono, px)
+                            return px
+        except Exception:
+            pass
 
-    # 2. Binance Futures (for XAUUSDT perp) or Binance Vision Spot
+    # 2. Binance Futures (for XAU/XAG/CL/NATGAS/BZ USDT perps) or Binance Vision Spot
     try:
         if binance_is_futures:
             url = f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={binance_symbol}"
@@ -300,6 +305,21 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                     val = px if binance_is_futures else (px * scale_factor)
                     _live_px_cache[clean] = (now_mono, val)
                     return val
+    except Exception:
+        pass
+
+    # 2B. Bitget USDT-Futures API (covers ALL USDT commodities incl. NATGASUSDT)
+    try:
+        url = f"https://api.bitget.com/api/v2/mix/market/ticker?symbol={clean}&productType=USDT-FUTURES"
+        async with session.get(url, headers=headers, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                items = (data or {}).get("data") or []
+                if isinstance(items, list) and len(items) > 0:
+                    px = float(items[0].get("lastPr") or items[0].get("markPrice") or 0)
+                    if px > 0:
+                        _live_px_cache[clean] = (now_mono, px)
+                        return px
     except Exception:
         pass
 

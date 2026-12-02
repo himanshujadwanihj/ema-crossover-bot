@@ -451,7 +451,7 @@ class SharkExchangeExecutor:
         if self.account_id is not None or telegram_chat_id is not None:
             self.telegram_chat_id = str(telegram_chat_id or "").strip()
         else:
-            self.telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "771305593")
+            self.telegram_chat_id = str(os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID) or "").strip()
 
         # Platform-defined uniform trading policy across all accounts:
         # 10x fixed leverage & 4.0% available wallet margin per trade
@@ -514,7 +514,7 @@ class SharkExchangeExecutor:
             return
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_continuation_trail", "_cont_entry_sl"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -3025,6 +3025,7 @@ class SharkExchangeExecutor:
 
                 # Global Auto-Breakeven (+0.90R for 1.5R, +1.15R/+1.20R for 2.2R Squeeze -> +0.12% Fee-Buffered CTC)
                 # Preserves +1.2R for BTC/ETH 1H Squeeze and 0.0 (disabled) for ETH 15M Tight Squeeze.
+                reached_auto_be = False
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
                     try:
                         from config import is_btc_or_eth_symbol
@@ -3070,6 +3071,43 @@ class SharkExchangeExecutor:
                                 logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
                     except Exception as e_abe:
                         logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
+
+                # Night Maintenance Profit-Lock Shield (12:30 AM - 05:30 AM IST):
+                # Protects already-open profitable positions reaching >= +0.50R overnight -> +0.12% Fee-Buffered CTC
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and not reached_auto_be:
+                    try:
+                        if is_night_maintenance_window() and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                            prog_night_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                            if prog_night_r >= 0.35:
+                                try:
+                                    from web_dashboard import fetch_live_market_price
+                                    live_px_nbe = float(await fetch_live_market_price(session, sym) or 0.0)
+                                    if live_px_nbe > 0:
+                                        mark_p = live_px_nbe
+                                except Exception:
+                                    pass
+                            reached_night_be = (
+                                (direction == "BUY" and mark_p >= entry_price + 0.50 * be_risk_step)
+                                or (direction == "SELL" and mark_p <= entry_price - 0.50 * be_risk_step)
+                            )
+                            if reached_night_be:
+                                alert_tmpl_night = (
+                                    f"🌙 <b>NIGHT PROFIT-LOCK ARMED (+0.50R OVERNIGHT BE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"<b>Asset:</b> {sym} [{direction}]\n"
+                                    f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
+                                    f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered CTC)"
+                                )
+                                moved_nbe, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                    session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                    state_entry, "_night_be", 0.0012,
+                                    {"be_hit": True, "be_hit_time_shield": True, "night_be_locked": True},
+                                    sl_orders,
+                                    alert_msg=alert_tmpl_night,
+                                )
+                                if moved_nbe:
+                                    logger.info(f"🌙 NIGHT BE SHIELD (+0.50R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
+                    except Exception as e_nbe:
+                        logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry:
@@ -4117,7 +4155,7 @@ class MultiAccountExecutor:
             if (
                 acc_obj._was_idle
                 and (now_m - acc_obj._last_sync_at) < idle_interval
-                and (now_m - acc_obj._last_order_placed_at) > 60.0
+                and (acc_obj._last_order_placed_at <= 0.0 or (now_m - acc_obj._last_order_placed_at) > 60.0)
             ):
                 return
             async with sem:
