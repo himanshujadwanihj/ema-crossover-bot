@@ -33,7 +33,7 @@ HIGH_CAP_MAJORS = {
 }
 
 COMMODITY_SYNTHETICS = {
-    "XAU/USDT", "XAG/USDT", "XAUT/USDT", "XAU/USD"
+    "XAU/USDT", "XAG/USDT", "CL/USDT", "NATGAS/USDT", "BZ/USDT", "XAUT/USDT"
 }
 
 AI_TECH_COINS = {
@@ -166,8 +166,8 @@ async def fetch_4h_volatility_movers(session: aiohttp.ClientSession, semaphore: 
     state = load_pinned_state()
     now = time.time()
     
-    locked_gainers = state.get("locked_gainers", [])
-    locked_losers = state.get("locked_losers", [])
+    locked_gainers = ["XAU/USDT" if s == "XAU/USD" else s for s in (state.get("locked_gainers", []) or [])]
+    locked_losers = ["XAU/USDT" if s == "XAU/USD" else s for s in (state.get("locked_losers", []) or [])]
     locked_time = float(state.get("locked_time", 0.0))
     
     FOUR_HOURS = 14400.0  # 4 Hours in seconds

@@ -28,9 +28,9 @@ TOP_25_ALTS = [
     "APT/USDT", "GRT/USDT", "ENA/USDT", "FIL/USDT", "HBAR/USDT"
 ]
 
-# Commodities (Gold strictly Binance Futures XAU/USDT, Silver, Crude Oil, Natural Gas)
+# Commodities (Strictly USDT Perpetual Futures: Gold, Natural Gas, Crude Oil, Silver)
 COMMODITIES = [
-    "XAU/USDT", "NATGAS/USDT", "NATGAS/USD", "CL/USDT", "CL/USD", "XAG/USDT", "XAG/USD"
+    "XAU/USDT", "NATGAS/USDT", "CL/USDT", "XAG/USDT"
 ]
 
 # US Equities (15 Assets)
@@ -168,7 +168,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
         return False
 
     # RETEST TIMEFRAME RULE:
-    # Gold (XAU/USD, XAUT/USDT): Scalping retests on 5M and 15M are fully active per user directive!
+    # Gold (XAU/USDT, XAUT/USDT): Scalping retests on 5M and 15M are fully active per user directive!
     # All other coins: Retests are strictly 1-Hour (1H) and Above (1H, 4H, 1D, 1W).
     is_gold_asset = any(k in symbol.upper() for k in ["XAU", "XAUT"])
     if is_gold_asset:
@@ -370,7 +370,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                             df_15m['high'].iloc[-3] < df_15m['high'].iloc[-4]
                         )
                         if is_consecutive_lower_highs and cur_15m_high < (local_swing_high * 0.998):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Micro Structure Failed (Consecutive Lower Highs on 15M, no CHoCH/local high break).")
+                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected — Micro Structure Failed (Consecutive Lower Highs on 15M, no CHoCH/local high break).")
                             continue
                     elif sig_type == "SELL":
                         recent_lows = df_15m['low'].iloc[-7:-1]
@@ -381,7 +381,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                             df_15m['low'].iloc[-3] > df_15m['low'].iloc[-4]
                         )
                         if is_consecutive_higher_lows and cur_15m_low > (local_swing_low * 1.002):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Micro Structure Failed (Consecutive Higher Lows on 15M, no CHoCH/local low break).")
+                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected — Micro Structure Failed (Consecutive Higher Lows on 15M, no CHoCH/local low break).")
                             continue
 
                 # E. SOLUTION 1 - RULE 2: BOUNCE VOLUME COMPARISON
@@ -393,11 +393,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 if prev_vol > 0 and cur_vol > 0:
                     if sig_type == "BUY" and prev_row['close'] < prev_row['open']:
                         if paced_cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected ? Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
+                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected — Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
                             continue
                     elif sig_type == "SELL" and prev_row['close'] > prev_row['open']:
                         if paced_cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected ? Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
+                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected — Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
                             continue
 
                 # F. SOLUTION 2: BTC REAL-TIME MICRO-GATE & RELATIVE STRENGTH

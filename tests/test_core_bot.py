@@ -1280,6 +1280,160 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(px, 3616.16, places=2)
         self.assertFalse(any("XAUTUSDT" in u for u in live_urls))
 
+    async def test_night_be_profit_lock_and_idle_sync_throttle(self):
+        import time
+        import indicators as ind
+        import web_dashboard as wd
+
+        def _make_exec_with_sl(mark_px, sl_px="98.0"):
+            ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+            ex.send_alert = AsyncMock()
+            ex.cancel_over_limit_pending_orders = AsyncMock()
+            ex.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            ex.modify_stop_loss = AsyncMock(return_value=True)
+            ex.get_open_positions = AsyncMock(return_value=[{
+                "symbol": "SOLUSDT", "positionSide": "LONG", "positionType": "LONG",
+                "quantity": "2.0", "entryPrice": "100.0", "markPrice": str(mark_px),
+            }])
+            ex.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "stopLossPrice": sl_px, "stopPrice": sl_px},
+                {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "103.0"},
+            ])
+            return ex
+
+        st_entry = {"signal": "BUY", "initial_sl": 98.0, "tp1": 103.0, "tp2": 103.0, "outcome": "PENDING"}
+
+        # 1. Night window at +0.40R (mark=100.80, risk=2.0) -> no Night BE yet
+        ex_low = _make_exec_with_sl(100.80)
+        with patch("executor.is_night_maintenance_window", return_value=True), \
+             patch("state.get_latest_symbol_state", return_value=dict(st_entry)), \
+             patch.object(ind, "get_btc_shock_context", return_value={"active": False}), \
+             patch.object(wd, "fetch_live_market_price", new_callable=AsyncMock, return_value=100.80):
+            await ex_low.sync_and_manage_live_orders(MagicMock())
+        ex_low.modify_stop_loss.assert_not_awaited()
+
+        # 2. Daytime window at +0.55R (mark=101.10) -> no Night BE (daytime auto-BE waits for +0.90R)
+        ex_day = _make_exec_with_sl(101.10)
+        with patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("state.get_latest_symbol_state", return_value=dict(st_entry)), \
+             patch.object(ind, "get_btc_shock_context", return_value={"active": False}), \
+             patch.object(wd, "fetch_live_market_price", new_callable=AsyncMock, return_value=101.10):
+            await ex_day.sync_and_manage_live_orders(MagicMock())
+        ex_day.modify_stop_loss.assert_not_awaited()
+
+        # 3. Night window at +0.55R (mark=101.10) -> Night Profit-Lock arms BE at Entry + 0.12% (100.12)
+        ex_night = _make_exec_with_sl(101.10)
+        with patch("executor.is_night_maintenance_window", return_value=True), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("state.get_latest_symbol_state", return_value=dict(st_entry)), \
+             patch("state.update_latest_shark_state") as m_upd, \
+             patch.object(ind, "get_btc_shock_context", return_value={"active": False}), \
+             patch.object(wd, "fetch_live_market_price", new_callable=AsyncMock, return_value=101.10):
+            await ex_night.sync_and_manage_live_orders(MagicMock())
+        ex_night.modify_stop_loss.assert_awaited_once_with(
+            ex_night.modify_stop_loss.call_args[0][0], "SOLUSDT", "BUY", 100.12, 2.0, is_trailed=True
+        )
+        m_upd.assert_called()
+        self.assertTrue(any("NIGHT PROFIT-LOCK" in str(c) for c in ex_night.send_alert.call_args_list))
+
+        # 4. Idempotent when SL already at BE (100.12)
+        ex_done = _make_exec_with_sl(101.10, sl_px="100.12")
+        with patch("executor.is_night_maintenance_window", return_value=True), \
+             patch("state.get_latest_symbol_state", return_value=dict(st_entry)), \
+             patch.object(ind, "get_btc_shock_context", return_value={"active": False}), \
+             patch.object(wd, "fetch_live_market_price", new_callable=AsyncMock, return_value=101.10):
+            await ex_done.sync_and_manage_live_orders(MagicMock())
+        ex_done.modify_stop_loss.assert_not_awaited()
+
+        # 5. MultiAccountExecutor skips sleeping idle account inside idle_interval while syncing active account
+        acc_idle = MagicMock()
+        acc_idle.is_configured.return_value = True
+        acc_idle._was_idle = True
+        acc_idle._last_sync_at = time.monotonic() - 5.0
+        acc_idle._last_order_placed_at = time.monotonic() - 120.0
+        acc_idle.sync_and_manage_live_orders = AsyncMock()
+
+        acc_active = MagicMock()
+        acc_active.is_configured.return_value = True
+        acc_active._was_idle = False
+        acc_active._last_sync_at = time.monotonic() - 5.0
+        acc_active._last_order_placed_at = 0.0
+        acc_active.sync_and_manage_live_orders = AsyncMock()
+
+        ma = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        ma.accounts = [acc_idle, acc_active]
+        ma._max_concurrency = 5
+        ma._dispatch_sem = asyncio.Semaphore(5)
+        ma.sync_accounts_fill_parity = AsyncMock()
+        with patch.dict(os.environ, {"SHARK_IDLE_SYNC_INTERVAL_SECONDS": "20"}):
+            await ma.sync_and_manage_live_orders(MagicMock())
+        acc_idle.sync_and_manage_live_orders.assert_not_awaited()
+        acc_active.sync_and_manage_live_orders.assert_awaited_once()
+
+    async def test_all_commodities_usdt_perps_and_block_legacy_usd(self):
+        import fetcher
+        import web_dashboard as wd
+
+        self.assertEqual(pt.COMMODITIES, ["XAU/USDT", "NATGAS/USDT", "CL/USDT", "XAG/USDT"])
+        for sym_u in pt.COMMODITIES:
+            self.assertTrue(sym_u.endswith("/USDT"))
+
+        check_elig = _extract_eligibility_fn()
+        base_cand = {
+            "symbol": "NATGAS/USDT", "signal": "BUY", "aligned_count": 3, "rsi": 52.0,
+            "adx": 26.0, "tf_label": "1H", "cross_type": "EMA 26 Support Retest",
+            "tf_states": {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+            "analysis": {"score": 74, "verdict": "MODERATE", "components": {}},
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            for legacy_usd in ("XAU/USD", "XAG/USD", "CL/USD", "NATGAS/USD"):
+                ok_l, rsn_l = await check_elig(dict(base_cand, symbol=legacy_usd))
+                self.assertFalse(ok_l, f"Legacy CFD {legacy_usd} must be blocked")
+            for live_usdt in ("XAU/USDT", "XAG/USDT", "CL/USDT", "NATGAS/USDT"):
+                ok_u, rsn_u = await check_elig(dict(base_cand, symbol=live_usdt))
+                self.assertTrue(ok_u, f"USDT perp {live_usdt} rejected: {rsn_u}")
+
+        class _FakeResp:
+            def __init__(self, status, payload):
+                self.status = status
+                self._payload = payload
+            async def json(self):
+                return self._payload
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        # NATGAS/USDT fetches Binance FAPI (fallback Bitget USDT-Futures), NEVER OANDA/yfinance _fetch_commodity_sync
+        sample_bitget = {
+            "code": "00000",
+            "data": [
+                [str(1796187600000 + i * 3600000), "3.510", "3.540", "3.505", f"{3.515 + i * 0.002:.3f}", "7100.0", "25000.0"]
+                for i in range(6)
+            ],
+        }
+        fake_session = MagicMock()
+        def _mock_natgas(url, **kwargs):
+            if "fapi.binance.com/fapi/v1/klines" in url:
+                return _FakeResp(451, {})
+            if "api.bitget.com/api/v2/mix/market/candles" in url and "NATGASUSDT" in url:
+                return _FakeResp(200, sample_bitget)
+            if "api.bitget.com/api/v2/mix/market/ticker" in url and "NATGASUSDT" in url:
+                return _FakeResp(200, {"code": "00000", "data": [{"lastPr": "3.527", "markPrice": "3.527"}]})
+            return _FakeResp(404, {})
+        fake_session.get = MagicMock(side_effect=_mock_natgas)
+
+        fetcher._ohlcv_cache.clear()
+        wd._live_px_cache.clear()
+        with patch("fetcher._fetch_commodity_sync", side_effect=AssertionError("Must not call OANDA/yfinance for /USDT commodities")):
+            df_ng = await fetcher.fetch_ohlcv_async(fake_session, "NATGAS/USDT", "1h", 10, asyncio.Semaphore(2))
+            self.assertIsNotNone(df_ng)
+            self.assertAlmostEqual(float(df_ng["close"].iloc[-1]), 3.525, places=3)
+            px_ng = await wd.fetch_live_market_price(fake_session, "NATGASUSDT")
+            self.assertAlmostEqual(px_ng, 3.527, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

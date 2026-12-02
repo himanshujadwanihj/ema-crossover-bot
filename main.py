@@ -161,6 +161,9 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
             if is_us_stock_token(symbol):
                 update_trade_outcome(key, "SIGNAL_ONLY_US_STOCK")
                 continue
+            if symbol in ("XAU/USD", "XAG/USD", "CL/USD", "NATGAS/USD", "BZ/USD"):
+                update_trade_outcome(key, "LEGACY_CFD_EXPIRED")
+                continue
             
             entry = data.get("entry")
             sl = data.get("sl")
@@ -1050,7 +1053,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
         crossover_labels = [] if in_crypto_shock else ["5M", "15M", "30M", "1H", "4H", "1D", "1W"]
         for label in crossover_labels:
-            is_gold = symbol in ["XAU/USD", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper()
+            is_gold = symbol in ["XAU/USDT", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper()
 
             # 5M timeframe: Strictly Gold Scalps only!
             if label in ["5M", "5m"] and not is_gold:
@@ -1872,7 +1875,7 @@ async def main_loop():
                         all_futures_pairs = get_top_pairs_by_volume(top_n=None)
                         if not all_futures_pairs: all_futures_pairs = []
 
-                        commodities_set = {"XAU/USD", "XAU/USDT", "XAUT/USDT", "XAG/USDT", "NATGAS/USDT", "CL/USDT", "OIL/USDT"}
+                        commodities_set = {"XAU/USDT", "XAUT/USDT", "XAG/USDT", "NATGAS/USDT", "CL/USDT", "BZ/USDT", "OIL/USDT"}
 
                         if not is_weekend:
                             # Mon - Fri: ONLY Top 25 Crypto + Commodities + US Equities
@@ -1945,6 +1948,8 @@ async def main_loop():
                                 sym_clean = sym_upper.replace("/", "").replace("_", "").replace("-", "").split(":")[0]
                                 if sym_clean == "XAUUSD":
                                     return False, "OANDA XAU/USD disabled — Gold trading strictly uses Binance Futures XAU/USDT."
+                                if sym_clean in ("XAGUSD", "CLUSD", "NATGASUSD", "BZUSD"):
+                                    return False, f"Legacy /USD CFD ({sym}) disabled — Commodity trading strictly uses /USDT Perpetuals."
                                 sym_base = sym_clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
                                 for excl in AUTO_TRADE_EXCLUDED_SYMBOLS:
                                     excl_clean = excl.upper().replace("/", "").replace("_", "")
