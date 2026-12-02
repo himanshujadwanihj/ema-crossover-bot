@@ -1800,8 +1800,7 @@ class SharkExchangeExecutor:
                 else:
                     pos_direction = direction
 
-                from state import get_latest_symbol_state
-                st_entry_check = get_latest_symbol_state(clean_sym)
+                st_entry_check = self._load_account_symbol_state(clean_sym)
                 is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
                 is_already_be = self._is_sl_at_breakeven(pos_direction, actual_sl, fill_price) or bool(st_entry_check and st_entry_check.get("be_hit"))
 
@@ -1844,12 +1843,25 @@ class SharkExchangeExecutor:
                 tp2 = tp1
                 tp3 = tp1
 
-                # Update state so downstream monitoring uses unified 100% TP1
-                from state import update_latest_shark_state
-                st_updates = {"tp1": tp1, "tp2": tp1, "tp3": tp1}
-                if not is_cont_trailed or not (st_entry_check and st_entry_check.get("initial_sl")):
-                    st_updates["initial_sl"] = actual_sl
-                update_latest_shark_state(clean_sym, st_updates)
+                # Update state so downstream monitoring uses unified 100% TP1 (per-tenant DB isolated)
+                if self.account_id is not None:
+                    self._persist_account_trade_state(
+                        clean_sym,
+                        pos_direction,
+                        "open",
+                        entry_price=fill_price,
+                        initial_sl=actual_sl if (not is_cont_trailed or not (st_entry_check and st_entry_check.get("initial_sl"))) else 0.0,
+                        cur_sl=actual_sl,
+                        tp1=tp1,
+                        tp2=tp1,
+                        quantity=actual_qty,
+                    )
+                if self.user_id is None or self.account_id is None:
+                    from state import update_latest_shark_state
+                    st_updates = {"tp1": tp1, "tp2": tp1, "tp3": tp1}
+                    if not is_cont_trailed or not (st_entry_check and st_entry_check.get("initial_sl")):
+                        st_updates["initial_sl"] = actual_sl
+                    update_latest_shark_state(clean_sym, st_updates)
 
                 if pos_id and actual_qty > 0:
                     logger.info(f"place_tp_limits: Placing SL={actual_sl} + 100% TP1={tp1} ({target_r:.1f}R) for {clean_sym} fill@{fill_price} qty={actual_qty}")
@@ -2514,10 +2526,7 @@ class SharkExchangeExecutor:
                                 pass
 
                     # Fallback 2: state limit_placed_at / sent_at ONLY for matching active PENDING entry
-                    st_exp = None
-                    if sym:
-                        from state import get_latest_symbol_state
-                        st_exp = get_latest_symbol_state(sym)
+                    st_exp = self._load_account_symbol_state(sym) if sym else None
                     if order_time is None and st_exp and st_exp.get("outcome", "PENDING") == "PENDING":
                         placed_str = st_exp.get("limit_placed_at") or st_exp.get("sent_at")
                         if placed_str:
@@ -2562,6 +2571,8 @@ class SharkExchangeExecutor:
                         if del_param:
                             st_code, res = await self.shark_delete(session, "/v1/order/delete-order", del_param)
                             if st_code in (200, 201):
+                                if cid:
+                                    cancelled_cids.add(str(cid))
                                 log_tag = "NIGHT PURGE" if night_active else f"Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins"
                                 logger.info(f"EXCHANGE SWEEPER: Cancelled entry order {del_param} for {sym} ({log_tag})")
                                 self._pending_entry_orders.pop(sym, None)
@@ -2590,6 +2601,7 @@ class SharkExchangeExecutor:
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
             await self._alert_critical_worker_error("sweep_outer", "sweep_expired_entry_orders", e)
+        return cancelled_cids
 
     @staticmethod
     def _is_sl_at_breakeven(direction: str, sl_price: float, entry_price: float) -> bool:
@@ -2629,10 +2641,13 @@ class SharkExchangeExecutor:
             return False, live_sl_order_p, sl_orders
 
         self._tp_sl_heal_lock[sym + lock_suffix] = time.time()
-        from state import update_latest_shark_state
         updates = dict(state_updates)
         updates["cur_sl"] = be_sl
-        update_latest_shark_state(sym, updates)
+        if self.account_id is not None:
+            self._persist_account_trade_state(sym, direction, "open", cur_sl=be_sl, quantity=pos_qty_abs)
+        if self.user_id is None or self.account_id is None:
+            from state import update_latest_shark_state
+            update_latest_shark_state(sym, updates)
         if state_entry is not None:
             state_entry.update(updates)
         fresh_sl_orders = [
@@ -2646,7 +2661,6 @@ class SharkExchangeExecutor:
         if alert_msg:
             await self.send_alert(alert_msg.format(be_sl=format_price(be_sl)))
         return True, be_sl, fresh_sl_orders
-        return cancelled_cids
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """
@@ -3082,8 +3096,11 @@ class SharkExchangeExecutor:
                                     self._tp_sl_heal_lock[sym + "_cont_entry_sl"] = time.time()
                                     self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
                                     live_sl_order_p = clean_cont_sl
-                                    from state import update_latest_shark_state
-                                    update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
+                                    if self.account_id is not None:
+                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=clean_cont_sl, quantity=pos_qty_abs)
+                                    if self.user_id is None or self.account_id is None:
+                                        from state import update_latest_shark_state
+                                        update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
                                     state_entry["cur_sl"] = clean_cont_sl
                                     state_entry["continuation_trailed"] = True
                                     sl_orders = [

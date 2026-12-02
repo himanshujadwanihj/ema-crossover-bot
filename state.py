@@ -662,7 +662,7 @@ def get_all_active_radars() -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DAILY RISK CIRCUIT BREAKER: 5 CONSECUTIVE STOP-LOSSES -> 60-MIN PAUSE
+# DAILY RISK CIRCUIT BREAKER: 5 STOP-LOSSES IN AN IST DAY -> PAUSE UNTIL NEXT IST MIDNIGHT
 # ─────────────────────────────────────────────────────────────────────────────
 
 def get_today_ist_str() -> str:

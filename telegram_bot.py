@@ -162,6 +162,7 @@ def format_display_symbol(symbol: str) -> str:
     if not symbol:
         return ""
     cfd_labels = {
+        "XAU/USDT": "XAU/USDT",
         "XAU/USD": "XAU/USD",
         "XAUT/USDT": "XAUT/USDT",
         "XAG/USDT": "XAG/USD",
@@ -252,6 +253,34 @@ def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cros
     return False
 
 
+def _extract_signal_candle_metrics(tf_data, tf_label: str) -> dict:
+    """Extracts last completed candle volume, volume SMA, body ratio, and MACD from tf_data."""
+    df_tf = None
+    if isinstance(tf_data, dict):
+        df_tf = tf_data.get(tf_label)
+        if df_tf is None:
+            df_tf = tf_data.get("1H")
+
+    out = {"volume": None, "volume_sma": None, "body_ratio": None, "macd_line": None, "macd_signal_val": None}
+    if df_tf is not None and len(df_tf) >= 22:
+        try:
+            out["volume"] = float(df_tf["volume"].iloc[-2])
+            out["volume_sma"] = float(df_tf["volume"].iloc[-22:-2].mean())
+            c_open = float(df_tf["open"].iloc[-2])
+            c_high = float(df_tf["high"].iloc[-2])
+            c_low = float(df_tf["low"].iloc[-2])
+            c_close = float(df_tf["close"].iloc[-2])
+            c_range = max(c_high - c_low, 1e-8)
+            out["body_ratio"] = abs(c_close - c_open) / c_range
+            macd_line_ser = df_tf["close"].ewm(span=12, adjust=False).mean() - df_tf["close"].ewm(span=26, adjust=False).mean()
+            macd_sig_ser = macd_line_ser.ewm(span=9, adjust=False).mean()
+            out["macd_line"] = float(macd_line_ser.iloc[-2])
+            out["macd_signal_val"] = float(macd_sig_ser.iloc[-2])
+        except Exception:
+            pass
+    return out
+
+
 def _compute_signal_ai_analysis(
     symbol: str,
     signal: str,
@@ -261,50 +290,26 @@ def _compute_signal_ai_analysis(
     tf_label: str,
     aligned_count: int,
     cross_type: str = "9/26 EMA Cross",
+    volume=None,
+    volume_sma=None,
+    macd_line=None,
+    macd_signal_val=None,
+    body_ratio=None,
 ) -> dict:
-    """Computes AI Signal Analyser score & components from OHLCV dataframe + indicators."""
+    """Computes AI Signal Analyser score & components from OHLCV dataframe + explicit metrics."""
     from signal_analyser import analyse_signal
 
-    df_tf = None
-    if isinstance(tf_data, dict):
-        df_tf = tf_data.get(tf_label)
-        if df_tf is None:
-            df_tf = tf_data.get("1H")
-
-    vol_now = None
-    vol_sma_now = None
-    body_ratio_now = None
-    macd_line_now = None
-    macd_sig_now = None
-
-    if df_tf is not None and len(df_tf) >= 22:
-        try:
-            vol_now = float(df_tf["volume"].iloc[-2])
-            vol_sma_now = float(df_tf["volume"].iloc[-22:-2].mean())
-            c_open = float(df_tf["open"].iloc[-2])
-            c_high = float(df_tf["high"].iloc[-2])
-            c_low = float(df_tf["low"].iloc[-2])
-            c_close = float(df_tf["close"].iloc[-2])
-            c_body = abs(c_close - c_open)
-            c_range = max(c_high - c_low, 1e-8)
-            body_ratio_now = c_body / c_range
-            macd_line_ser = df_tf["close"].ewm(span=12, adjust=False).mean() - df_tf["close"].ewm(span=26, adjust=False).mean()
-            macd_sig_ser = macd_line_ser.ewm(span=9, adjust=False).mean()
-            macd_line_now = float(macd_line_ser.iloc[-2])
-            macd_sig_now = float(macd_sig_ser.iloc[-2])
-        except Exception:
-            pass
-
+    extracted = _extract_signal_candle_metrics(tf_data, tf_label)
     return analyse_signal(
         symbol=symbol,
         signal=signal,
         rsi=rsi,
         adx=adx,
-        volume=vol_now,
-        volume_sma=vol_sma_now,
-        macd_line=macd_line_now,
-        macd_signal_val=macd_sig_now,
-        body_ratio=body_ratio_now,
+        volume=volume if volume is not None else extracted["volume"],
+        volume_sma=volume_sma if volume_sma is not None else extracted["volume_sma"],
+        macd_line=macd_line if macd_line is not None else extracted["macd_line"],
+        macd_signal_val=macd_signal_val if macd_signal_val is not None else extracted["macd_signal_val"],
+        body_ratio=body_ratio if body_ratio is not None else extracted["body_ratio"],
         aligned_count=aligned_count,
         tf_label=tf_label,
         cross_type=cross_type,
@@ -384,7 +389,15 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 return False
 
     # STRICT RSI MOMENTUM GATE (Bypassed for 3★/4★ or Option B 2★ Bull Long setups with AI Score > 77):
-    ai_check = None
+    pre_ai = kwargs.get("analysis")
+    ai_check = pre_ai if (isinstance(pre_ai, dict) and "score" in pre_ai) else None
+    extracted_metrics = _extract_signal_candle_metrics(tf_data, tf_label)
+    m_vol = kwargs.get("volume") if kwargs.get("volume") is not None else extracted_metrics["volume"]
+    m_vsma = kwargs.get("volume_sma") if kwargs.get("volume_sma") is not None else extracted_metrics["volume_sma"]
+    m_ml = kwargs.get("macd_line") if kwargs.get("macd_line") is not None else extracted_metrics["macd_line"]
+    m_ms = kwargs.get("macd_signal_val") if kwargs.get("macd_signal_val") is not None else extracted_metrics["macd_signal_val"]
+    m_body = kwargs.get("body_ratio") if kwargs.get("body_ratio") is not None else extracted_metrics["body_ratio"]
+
     if rsi is not None:
         try:
             f_rsi = float(rsi)
@@ -414,16 +427,22 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 bypass_rsi_ai = False
                 if aligned_count >= 3 or is_valid_2star_long:
                     try:
-                        ai_check = _compute_signal_ai_analysis(
-                            symbol=symbol,
-                            signal=signal,
-                            rsi=f_rsi,
-                            adx=adx,
-                            tf_data=tf_data,
-                            tf_label=tf_label,
-                            aligned_count=aligned_count,
-                            cross_type=cross_type,
-                        )
+                        if ai_check is None:
+                            ai_check = _compute_signal_ai_analysis(
+                                symbol=symbol,
+                                signal=signal,
+                                rsi=f_rsi,
+                                adx=adx,
+                                tf_data=tf_data,
+                                tf_label=tf_label,
+                                aligned_count=aligned_count,
+                                cross_type=cross_type,
+                                volume=m_vol,
+                                volume_sma=m_vsma,
+                                macd_line=m_ml,
+                                macd_signal_val=m_ms,
+                                body_ratio=m_body,
+                            )
                         if ai_check.get("score", 0) > 77:
                             bypass_rsi_ai = True
                             logger.info(
@@ -438,6 +457,54 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                     return False
         except (ValueError, TypeError):
             pass
+
+    # STRICT 2-STAR SIGNAL PARITY GATE (prevents weak 2-star Telegram alerts that execution rejects)
+    is_strict_2star_alert = is_valid_2star_long and aligned_count < 3 and (not is_trap_type) and (not is_squeeze_type) and (not is_runaway_chase) and (not is_gold_scalp)
+    if is_strict_2star_alert:
+        if adx is not None:
+            try:
+                f_adx_2s = float(adx)
+                if f_adx_2s == f_adx_2s and f_adx_2s < 24.0:
+                    logger.info(f"🚫 BLOCKED 2-Star {symbol} {signal} ({tf_label}) — ADX {f_adx_2s:.1f} < 24.0 required.")
+                    return False
+            except (TypeError, ValueError):
+                pass
+        has_rich_2s_data = (tf_data is not None) or (m_vol is not None and m_vsma is not None) or (m_ml is not None and m_ms is not None) or (ai_check is not None)
+        if has_rich_2s_data:
+            from market_cache import validate_2star_quality, is_commodity_symbol
+            if ai_check is None:
+                try:
+                    ai_check = _compute_signal_ai_analysis(
+                        symbol=symbol,
+                        signal=signal,
+                        rsi=rsi,
+                        adx=adx,
+                        tf_data=tf_data,
+                        tf_label=tf_label,
+                        aligned_count=aligned_count,
+                        cross_type=cross_type,
+                        volume=m_vol,
+                        volume_sma=m_vsma,
+                        macd_line=m_ml,
+                        macd_signal_val=m_ms,
+                        body_ratio=m_body,
+                    )
+                except Exception:
+                    ai_check = None
+            if isinstance(ai_check, dict):
+                cand_2s_q = {
+                    "adx": adx,
+                    "volume": m_vol,
+                    "volume_sma": m_vsma,
+                    "macd_line": m_ml,
+                    "macd_signal_val": m_ms,
+                }
+                ok_2s_q, reason_2s_q = validate_2star_quality(
+                    cand_2s_q, int(ai_check.get("score", 0)), is_commodity=is_commodity_symbol(symbol)
+                )
+                if not ok_2s_q:
+                    logger.info(f"🚫 BLOCKED 2-Star {symbol} {signal} ({tf_label}) — {reason_2s_q}")
+                    return False
     
  
             
@@ -2858,7 +2925,7 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
 
 
 async def send_circuit_breaker_resumed_alert() -> None:
-    """Sends notification when 60-min circuit breaker cooldown completes."""
+    """Sends notification when daily circuit breaker cooldown completes at IST midnight."""
     msg = (
         f"✅ <b>CIRCUIT BREAKER COOLDOWN COMPLETE</b>\n\n"
         f"▶️ <b>Trading and scanning have officially RESUMED.</b>\n"

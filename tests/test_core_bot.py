@@ -2,6 +2,7 @@ import ast
 import asyncio
 import logging
 import os
+import time
 import unittest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -821,18 +822,35 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             ok_low_ai, _ = await check_elig(dict(cand_2s_ok, is_retest=True, cross_type="EMA 9 Support Retest"))
             self.assertFalse(ok_low_ai)
 
-        # 3. queue_alert & user_prefs allow 2-star 1H+4H Bull Long cleanly while keeping 4-star-only user protected
+        # 3. queue_alert & user_prefs allow strict 2-star 1H+4H Bull Long cleanly while rejecting weak 2-star & protecting 4-star-only users
         old_cross = list(tb.BATCH_CROSSOVERS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
         tb.BATCH_CROSSOVERS.clear()
+        tb._RECENT_ALERT_TIMESTAMPS.clear()
         try:
             with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
                  patch("fetcher.get_market_session_info", return_value="London"):
                 q_ok = await tb.queue_alert(
                     "SOL/USDT", "1H", "BUY", 100.0, 98.5, 102.25,
                     states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=25.0,
+                    volume=1600.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
                 )
                 self.assertTrue(q_ok)
                 self.assertTrue(tb.BATCH_CROSSOVERS[-1]["is_1h_4h_bull_long"])
+
+                q_weak_adx = await tb.queue_alert(
+                    "AVAX/USDT", "1H", "BUY", 20.0, 19.5, 20.75,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=21.0,
+                    volume=1600.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
+                )
+                self.assertFalse(q_weak_adx)
+
+                q_weak_vol = await tb.queue_alert(
+                    "LINK/USDT", "1H", "BUY", 15.0, 14.5, 15.75,
+                    states_1h_4h_bull, "9/26 EMA Cross", rsi=52.0, adx=26.0,
+                    volume=800.0, volume_sma=1000.0, macd_line=0.5, macd_signal_val=0.2, body_ratio=0.65,
+                )
+                self.assertFalse(q_weak_vol)
 
                 q_no4h = await tb.queue_alert(
                     "ADA/USDT", "1H", "BUY", 1.0, 0.985, 1.0225,
@@ -847,6 +865,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(q_sell)
         finally:
             tb.BATCH_CROSSOVERS[:] = old_cross
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
 
         alert_sample = {
             "symbol": "SOL/USDT", "tf_label": "1H", "aligned_count": 2,
@@ -1160,6 +1180,48 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex_oid.shark_delete.assert_awaited_once_with(
             ex_oid.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "sl_oid_only"}
         )
+
+        # Full TP1 exit cleanup uses orderId fallback cleanly via shark_delete
+        ex_oid.shark_delete.reset_mock()
+        ex_oid.get_open_position = AsyncMock(return_value=None)
+        ex_oid.get_open_orders = AsyncMock(return_value=[{
+            "symbol": "SOLUSDT", "orderId": "sl_rest_oid",
+            "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS",
+        }])
+        with patch("state.get_latest_symbol_state", return_value={"initial_sl": 98.5, "signal": "BUY", "total_qty": 2.0}), \
+             patch("state._load", return_value={}), \
+             patch("state._save"):
+            await ex_oid.update_trailing_sl_on_tp_hit(MagicMock(), "SOLUSDT", "TP1", 100.0, 102.25, 102.25)
+        ex_oid.shark_delete.assert_awaited_once_with(
+            ex_oid.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "sl_rest_oid"}
+        )
+
+        # sweep_expired_entry_orders returns cancelled clientOrderIds & _apply_breakeven_shield stays tenant-DB isolated
+        ex_ten = SharkExchangeExecutor("TenantAcc", "test_api_key_ten", "test_api_secret_ten", "http://127.0.0.1", user_id=7, account_id=99)
+        ex_ten.send_alert = AsyncMock()
+        ex_ten.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+        ex_ten.modify_stop_loss = AsyncMock(return_value=True)
+        ex_ten.get_open_orders = AsyncMock(return_value=[])
+        ex_ten._persist_account_trade_state = MagicMock()
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+            swept = await ex_ten.sweep_expired_entry_orders(
+                MagicMock(),
+                max_minutes=30.0,
+                pre_fetched_orders=[{
+                    "symbol": "SOLUSDT", "type": "LIMIT", "placeType": "ORDER_FORM",
+                    "reduceOnly": False, "clientOrderId": "cid_swept",
+                    "time": int((time.time() - 2100) * 1000),
+                }],
+            )
+            self.assertEqual(swept, {"cid_swept"})
+            with patch("state.update_latest_shark_state", side_effect=AssertionError("Must not mutate global state for tenant")):
+                moved, _, _ = await ex_ten._apply_breakeven_shield(
+                    MagicMock(), "SOLUSDT", "BUY", 100.0, 98.5, 2.0,
+                    {}, "_auto_be", 0.0012, {"be_hit": True}, [{"stopLossPrice": "98.5"}],
+                )
+            self.assertTrue(moved)
+            ex_ten._persist_account_trade_state.assert_called_once()
 
         import saas_worker as sw
         import executor as ex_mod
