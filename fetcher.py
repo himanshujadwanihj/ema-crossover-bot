@@ -181,13 +181,31 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
 
 
 _ohlcv_cache = {}
+_inflight_ohlcv_locks = {}
 
-# ── GOLD ROUTING: XAU/USDT -> BINANCE FUTURES XAUUSDT; XAU/USD -> OANDA SPOT ─
+
+def _get_ohlcv_lock(cache_key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    full_key = (id(loop), cache_key)
+    lock = _inflight_ohlcv_locks.get(full_key)
+    if lock is None:
+        if len(_inflight_ohlcv_locks) > 2000:
+            _inflight_ohlcv_locks.clear()
+        lock = asyncio.Lock()
+        _inflight_ohlcv_locks[full_key] = lock
+    return lock
+
+
+# ── COMMODITIES & GOLD ROUTING: */USDT -> BINANCE FUTURES / BYBIT / BITGET / GATE PERPS ─
 SPOT_GOLD_MAP = {
     "XAU/USD":   "XAU/USD",
     "XAUUSD":    "XAU/USD",
     "XAUT/USDT": "XAUT/USDT",  # Live Tether Gold Token
     "XAUTUSDT":  "XAUT/USDT",
+}
+
+_USDT_COMMODITY_PERP_SYMBOLS = {
+    "XAUUSDT", "XAGUSDT", "CLUSDT", "NATGASUSDT", "BZUSDT"
 }
 
 _BYBIT_INTERVAL_MAP = {
@@ -200,27 +218,42 @@ _BYBIT_INTERVAL_MAP = {
     "1w": "W",
 }
 
+_BITGET_INTERVAL_MAP = {
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "1h": "1H",
+    "4h": "4H",
+    "1d": "1Dutc",
+    "1w": "1Wutc",
+}
 
-async def _fetch_xauusdt_futures_ohlcv_async(
+
+async def _fetch_usdt_commodity_futures_ohlcv_async(
     session: aiohttp.ClientSession,
+    symbol: str,
     interval: str,
     limit: int = 100,
     headers: dict = None,
 ):
     """
-    Fetches live Gold Perpetual Futures (XAUUSDT) OHLCV strictly matching crypto perp pricing
-    (used by Shark Exchange XAUUSDT):
+    Fetches live /USDT Commodity Perpetual Futures (XAUUSDT, XAGUSDT, CLUSDT, NATGASUSDT, BZUSDT)
+    OHLCV strictly matching Shark Exchange USDT perp pricing:
       1. Binance USD-M Futures (fapi.binance.com) — primary
-      2. Bybit Linear Futures (api.bybit.com) — cloud-resilient perp fallback
-      3. Gate.io USDT Futures (api.gateio.ws) — secondary perp fallback
-    Never substitutes Spot OANDA CFD (~$5-$15 discount) for XAU/USDT trading candles.
+      2. Bybit Linear Futures (api.bybit.com) — cloud-resilient perp fallback (XAU/XAG/CL/BZ)
+      3. Bitget USDT Futures (api.bitget.com) — full perp fallback incl. NATGASUSDT
+      4. Gate.io USDT Futures (api.gateio.ws) — secondary perp fallback (XAU/XAG/CL/BZ)
+    Never substitutes Spot OANDA CFD / CME futures for /USDT perpetual trading candles.
     """
     hdrs = headers or {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     itv_lower = str(interval or "1h").lower()
     lim = int(limit or 100)
+    fut_sym = str(symbol or "XAUUSDT").upper().replace("/", "").replace("-", "").split(":")[0]
+    if fut_sym.endswith("_USDT"):
+        fut_sym = fut_sym.replace("_", "")
 
-    # 1. Primary: Binance USD-M Futures XAUUSDT
-    fapi_url = f"https://fapi.binance.com/fapi/v1/klines?symbol=XAUUSDT&interval={itv_lower}&limit={lim}"
+    # 1. Primary: Binance USD-M Futures (XAUUSDT, XAGUSDT, CLUSDT, NATGASUSDT, BZUSDT)
+    fapi_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={fut_sym}&interval={itv_lower}&limit={lim}"
     try:
         async with session.get(fapi_url, headers=hdrs, timeout=5) as resp:
             if resp.status == 200:
@@ -235,19 +268,44 @@ async def _fetch_xauusdt_futures_ohlcv_async(
                     ]
                     df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
                     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                    df.set_index("timestamp", inplace=True)
+                    df = df.set_index("timestamp")
                     return df.astype(float)
     except Exception as e_fapi:
-        logger.debug(f"Binance FAPI XAUUSDT fetch failed ({itv_lower}): {e_fapi}")
+        logger.debug(f"Binance FAPI {fut_sym} fetch failed ({itv_lower}): {e_fapi}")
 
-    # 2. Fallback: Bybit Linear Perpetual XAUUSDT (same USDT perp basis, zero US datacenter 451 blocks)
-    bybit_itv = _BYBIT_INTERVAL_MAP.get(itv_lower, "60")
-    bybit_url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol=XAUUSDT&interval={bybit_itv}&limit={lim}"
+    # 2. Fallback: Bybit Linear Perpetual (same USDT perp basis, zero US datacenter 451 blocks)
+    if fut_sym != "NATGASUSDT":
+        bybit_itv = _BYBIT_INTERVAL_MAP.get(itv_lower, "60")
+        bybit_url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol={fut_sym}&interval={bybit_itv}&limit={lim}"
+        try:
+            async with session.get(bybit_url, headers=hdrs, timeout=5) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    items = ((payload or {}).get("result") or {}).get("list") or []
+                    if isinstance(items, list) and len(items) >= 5:
+                        rows = [
+                            [
+                                int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
+                                float(x[5]), float(x[5]) * 0.5,
+                            ]
+                            for x in items
+                        ]
+                        rows.sort(key=lambda r: r[0])
+                        df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                        df = df.set_index("timestamp")
+                        return df.astype(float)
+        except Exception as e_bybit:
+            logger.debug(f"Bybit Linear {fut_sym} fetch failed ({itv_lower}): {e_bybit}")
+
+    # 3. Fallback: Bitget USDT-Futures (covers ALL USDT commodities incl. NATGASUSDT)
+    bg_itv = _BITGET_INTERVAL_MAP.get(itv_lower, "1H")
+    bg_url = f"https://api.bitget.com/api/v2/mix/market/candles?symbol={fut_sym}&productType=USDT-FUTURES&granularity={bg_itv}&limit={lim}"
     try:
-        async with session.get(bybit_url, headers=hdrs, timeout=5) as resp:
+        async with session.get(bg_url, headers=hdrs, timeout=5) as resp:
             if resp.status == 200:
                 payload = await resp.json()
-                items = ((payload or {}).get("result") or {}).get("list") or []
+                items = (payload or {}).get("data") or []
                 if isinstance(items, list) and len(items) >= 5:
                     rows = [
                         [
@@ -259,34 +317,46 @@ async def _fetch_xauusdt_futures_ohlcv_async(
                     rows.sort(key=lambda r: r[0])
                     df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
                     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                    df.set_index("timestamp", inplace=True)
+                    df = df.set_index("timestamp")
                     return df.astype(float)
-    except Exception as e_bybit:
-        logger.debug(f"Bybit Linear XAUUSDT fetch failed ({itv_lower}): {e_bybit}")
+    except Exception as e_bg:
+        logger.debug(f"Bitget Futures {fut_sym} fetch failed ({itv_lower}): {e_bg}")
 
-    # 3. Secondary Fallback: Gate.io USDT Perpetual XAU_USDT
-    gate_url = f"https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=XAU_USDT&interval={itv_lower}&limit={lim}"
-    try:
-        async with session.get(gate_url, headers=hdrs, timeout=5) as resp:
-            if resp.status == 200:
-                items = await resp.json()
-                if isinstance(items, list) and len(items) >= 5:
-                    rows = [
-                        [
-                            int(float(x["t"]) * 1000), float(x["o"]), float(x["h"]), float(x["l"]), float(x["c"]),
-                            float(x.get("v", 0.0)), float(x.get("v", 0.0)) * 0.5,
+    # 4. Secondary Fallback: Gate.io USDT Perpetual
+    if fut_sym != "NATGASUSDT":
+        gate_sym = f"{fut_sym[:-4]}_USDT" if fut_sym.endswith("USDT") else fut_sym
+        gate_url = f"https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract={gate_sym}&interval={itv_lower}&limit={lim}"
+        try:
+            async with session.get(gate_url, headers=hdrs, timeout=5) as resp:
+                if resp.status == 200:
+                    items = await resp.json()
+                    if isinstance(items, list) and len(items) >= 5:
+                        rows = [
+                            [
+                                int(float(x["t"]) * 1000), float(x["o"]), float(x["h"]), float(x["l"]), float(x["c"]),
+                                float(x.get("v", 0.0)), float(x.get("v", 0.0)) * 0.5,
+                            ]
+                            for x in items
                         ]
-                        for x in items
-                    ]
-                    rows.sort(key=lambda r: r[0])
-                    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
-                    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                    df.set_index("timestamp", inplace=True)
-                    return df.astype(float)
-    except Exception as e_gate:
-        logger.debug(f"Gate.io Futures XAU_USDT fetch failed ({itv_lower}): {e_gate}")
+                        rows.sort(key=lambda r: r[0])
+                        df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                        df = df.set_index("timestamp")
+                        return df.astype(float)
+        except Exception as e_gate:
+            logger.debug(f"Gate.io Futures {gate_sym} fetch failed ({itv_lower}): {e_gate}")
 
     return None
+
+
+async def _fetch_xauusdt_futures_ohlcv_async(
+    session: aiohttp.ClientSession,
+    interval: str,
+    limit: int = 100,
+    headers: dict = None,
+):
+    """Backward-compatible wrapper for XAUUSDT Perpetual Futures OHLCV fetch."""
+    return await _fetch_usdt_commodity_futures_ohlcv_async(session, "XAUUSDT", interval, limit, headers)
 
 _bybit_exchange = None
 
@@ -316,7 +386,7 @@ def _fetch_spot_gold_sync(symbol: str, interval: str, limit: int = 100):
                     import pandas as pd
                     df = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
                     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                    df.set_index("timestamp", inplace=True)
+                    df = df.set_index("timestamp")
                     return df.astype(float)
         except Exception as e_tok:
             logger.warning(f"XAUT/USDT Token fetch error: {e_tok}")
@@ -479,158 +549,162 @@ def _fetch_commodity_sync(symbol: str, interval: str, limit: int = 100):
 
 async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interval: str, limit: int, semaphore: asyncio.Semaphore):
     """
-    Fetch OHLCV candles asynchronously with TTL caching.
-    Routes Commodities (Gold, Silver, Oil, Gas) to institutional CFD feeds.
-    Routes Crypto to Binance Futures / Spot API.
+    Fetch OHLCV candles asynchronously with TTL caching and in-flight coalescing.
+    Routes /USDT Commodities (XAU, XAG, CL, NATGAS, BZ) strictly to USDT Perpetual Futures feeds.
+    Routes Crypto & Equities to Binance Futures / Spot / yfinance fallback.
     Returns DataFrame or None.
     """
     cache_key = f"{symbol}_{interval}"
     now = time.time()
-    
+
     # TTL caching to stay well under rate limits
     ttl = 20.0  # 20 seconds for fast timeframes
     if interval.lower() in ["4h"]:
         ttl = 60.0  # 1 minute for 4H
     elif interval.lower() in ["1d", "1w"]:
-        ttl = 300.0 # 5 minutes for 1D/1W
-        
+        ttl = 300.0  # 5 minutes for 1D/1W
+
     if cache_key in _ohlcv_cache:
         cached_df, cached_time = _ohlcv_cache[cache_key]
         if now - cached_time < ttl:
             return cached_df
 
-    clean_gold_key = symbol.replace("/", "").replace("-", "").split(":")[0].upper()
+    async with _get_ohlcv_lock(cache_key):
+        now = time.time()
+        if cache_key in _ohlcv_cache:
+            cached_df, cached_time = _ohlcv_cache[cache_key]
+            if now - cached_time < ttl:
+                return cached_df
 
-    # 1. PERPETUAL FUTURES GOLD ROUTE (XAU/USDT / XAUUSDT -> Binance Futures XAUUSDT primary)
-    if clean_gold_key == "XAUUSDT":
+        clean_gold_key = symbol.replace("/", "").replace("-", "").split(":")[0].upper()
+
+        # 1. PERPETUAL FUTURES COMMODITIES ROUTE (XAUUSDT, XAGUSDT, CLUSDT, NATGASUSDT, BZUSDT)
+        if clean_gold_key in _USDT_COMMODITY_PERP_SYMBOLS:
+            async with semaphore:
+                await asyncio.sleep(0.05)
+                comm_fut_df = await _fetch_usdt_commodity_futures_ohlcv_async(session, clean_gold_key, interval, limit)
+            if comm_fut_df is not None and len(comm_fut_df) >= 5:
+                _ohlcv_cache[cache_key] = (comm_fut_df, time.time())
+                return comm_fut_df
+            logger.warning(f"Futures {clean_gold_key} route returned no data for {symbol} {interval}")
+            return None
+
+        # 1A. LEGACY SPOT/TOKEN GOLD ROUTE ONLY (XAU/USD CFD / XAUT/USDT token)
+        if symbol in SPOT_GOLD_MAP or clean_gold_key in ("XAUUSD", "XAUTUSDT", "XAUTUSD"):
+            loop = asyncio.get_running_loop()
+            spot_df = await loop.run_in_executor(None, _fetch_spot_gold_sync, symbol, interval, limit)
+            if spot_df is not None and len(spot_df) >= 5:
+                _ohlcv_cache[cache_key] = (spot_df, time.time())
+                return spot_df
+            logger.warning(f"Spot gold route returned no data for {symbol} {interval}, falling back to Binance")
+
+        # 1B. LEGACY /USD COMMODITIES ROUTE ONLY (NATGAS/USD, CL/USD, XAG/USD, BZ/USD)
+        clean_sym_upper = symbol.replace("/", "").replace("-", "").upper()
+        if any(k in clean_sym_upper for k in ("NATGASUSD", "CRUDEOIL", "CLUSD", "XAGUSD", "BZUSD")):
+            loop = asyncio.get_running_loop()
+            comm_df = await loop.run_in_executor(None, _fetch_commodity_sync, symbol, interval, limit)
+            if comm_df is not None and len(comm_df) >= 5:
+                _ohlcv_cache[cache_key] = (comm_df, time.time())
+                return comm_df
+            logger.warning(f"Commodity route returned no data for {symbol} {interval}")
+
+        # 2. ALL OTHER ASSETS USE NATIVE USDT TOKENS (Binance Futures API)
+        binance_symbol = symbol.replace("/", "").upper()
+        target_symbols = [binance_symbol]
+        if binance_symbol in STOCK_ALIAS_MAP:
+            target_symbols.insert(0, STOCK_ALIAS_MAP[binance_symbol])
+        elif binance_symbol.endswith("BUSDT"):
+            target_symbols.append(binance_symbol[:-5] + "USDT")
+
+        # Crypto Ticker Aliases & 1000x mapping for Binance klines
+        crypto_kline_aliases = {
+            "MUBUSDT": "MUBARAKUSDT",
+            "RAYSOLUSDT": "RAYUSDT",
+            "1000PEPEUSDT": "PEPEUSDT",
+            "1000SHIBUSDT": "SHIBUSDT",
+            "1000BONKUSDT": "BONKUSDT",
+            "1000FLOKIUSDT": "FLOKIUSDT",
+            "1000CATUSDT": "CATUSDT",
+            "1000RATSUSDT": "RATSUSDT",
+            "1MBABYDOGEUSDT": "BABYDOGEUSDT",
+            "MATICUSDT": "POLUSDT",
+            "RNDRUSDT": "RENDERUSDT",
+        }
+        if binance_symbol in crypto_kline_aliases:
+            target_symbols.append(crypto_kline_aliases[binance_symbol])
+        spot_url = f"https://api.binance.com/api/v3/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
+
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         async with semaphore:
-            await asyncio.sleep(0.05)
-            xau_fut_df = await _fetch_xauusdt_futures_ohlcv_async(session, interval, limit)
-        if xau_fut_df is not None and len(xau_fut_df) >= 5:
-            _ohlcv_cache[cache_key] = (xau_fut_df, time.time())
-            return xau_fut_df
-        logger.warning(f"Futures XAUUSDT route returned no data for {symbol} {interval}")
-        return None
+            await asyncio.sleep(0.10)  # Throttling to prevent Binance rate limit WAF bans
+            try:
+                # Try unblocked vision/me API first, then Futures/Spot
+                urls_to_try = []
+                for t_sym in target_symbols:
+                    urls_to_try.extend([
+                        f"https://data-api.binance.vision/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
+                        f"https://api.binance.me/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
+                        f"https://fapi.binance.com/fapi/v1/klines?symbol={t_sym}&interval={interval}&limit={limit}",
+                        f"https://api.binance.com/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
+                    ])
 
-    # 1A. LEGACY SPOT/TOKEN GOLD ROUTE ONLY (XAU/USD CFD / XAUT/USDT token)
-    if symbol in SPOT_GOLD_MAP or clean_gold_key in ("XAUUSD", "XAUTUSDT", "XAUTUSD"):
-        loop = asyncio.get_running_loop()
-        spot_df = await loop.run_in_executor(None, _fetch_spot_gold_sync, symbol, interval, limit)
-        if spot_df is not None and len(spot_df) >= 5:
-            _ohlcv_cache[cache_key] = (spot_df, time.time())
-            return spot_df
-        logger.warning(f"Spot gold route returned no data for {symbol} {interval}, falling back to Binance")
-
-    # 1B. COMMODITIES ROUTE (NATGAS, CRUDE OIL, SILVER, BRENT)
-    clean_sym_upper = symbol.replace("/", "").replace("-", "").upper()
-    if any(k in clean_sym_upper for k in ("NATGAS", "CRUDEOIL", "CLUSD", "CLUSDT", "XAG", "SILVER", "BZUSD", "BZUSDT")):
-        loop = asyncio.get_running_loop()
-        comm_df = await loop.run_in_executor(None, _fetch_commodity_sync, symbol, interval, limit)
-        if comm_df is not None and len(comm_df) >= 5:
-            _ohlcv_cache[cache_key] = (comm_df, time.time())
-            return comm_df
-        logger.warning(f"Commodity route returned no data for {symbol} {interval}")
-
-    # 2. ALL OTHER ASSETS USE NATIVE USDT TOKENS (Binance Futures API)
-    binance_symbol = symbol.replace("/", "").upper()
-    target_symbols = [binance_symbol]
-    if binance_symbol in STOCK_ALIAS_MAP:
-        target_symbols.insert(0, STOCK_ALIAS_MAP[binance_symbol])
-    elif binance_symbol.endswith("BUSDT"):
-        target_symbols.append(binance_symbol[:-5] + "USDT")
-
-    # Crypto Ticker Aliases & 1000x mapping for Binance klines
-    crypto_kline_aliases = {
-        "MUBUSDT": "MUBARAKUSDT",
-        "RAYSOLUSDT": "RAYUSDT",
-        "1000PEPEUSDT": "PEPEUSDT",
-        "1000SHIBUSDT": "SHIBUSDT",
-        "1000BONKUSDT": "BONKUSDT",
-        "1000FLOKIUSDT": "FLOKIUSDT",
-        "1000CATUSDT": "CATUSDT",
-        "1000RATSUSDT": "RATSUSDT",
-        "1MBABYDOGEUSDT": "BABYDOGEUSDT",
-        "MATICUSDT": "POLUSDT",
-        "RNDRUSDT": "RENDERUSDT",
-    }
-    if binance_symbol in crypto_kline_aliases:
-        target_symbols.append(crypto_kline_aliases[binance_symbol])
-    vision_url = f"https://data-api.binance.vision/api/v3/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
-    spot_me_url = f"https://api.binance.me/api/v3/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
-    futures_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
-    spot_url = f"https://api.binance.com/api/v3/klines?symbol={binance_symbol}&interval={interval}&limit={limit}"
-    
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    async with semaphore:
-        await asyncio.sleep(0.10)  # Throttling to prevent Binance rate limit WAF bans
-        try:
-            # Try unblocked vision/me API first, then Futures/Spot
-            urls_to_try = []
-            for t_sym in target_symbols:
-                urls_to_try.extend([
-                    f"https://data-api.binance.vision/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
-                    f"https://api.binance.me/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
-                    f"https://fapi.binance.com/fapi/v1/klines?symbol={t_sym}&interval={interval}&limit={limit}",
-                    f"https://api.binance.com/api/v3/klines?symbol={t_sym}&interval={interval}&limit={limit}",
-                ])
-
-            for k_url in urls_to_try:
-                try:
-                    async with session.get(k_url, headers=headers, timeout=5) as response:
-                        if response.status == 200:
-                            raw = await response.json()
-                            if isinstance(raw, list) and len(raw) >= 5:
-                                data = [
-                                    [
-                                        x[0], x[1], x[2], x[3], x[4], x[5],
-                                        float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
+                for k_url in urls_to_try:
+                    try:
+                        async with session.get(k_url, headers=headers, timeout=5) as response:
+                            if response.status == 200:
+                                raw = await response.json()
+                                if isinstance(raw, list) and len(raw) >= 5:
+                                    data = [
+                                        [
+                                            x[0], x[1], x[2], x[3], x[4], x[5],
+                                            float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
+                                        ]
+                                        for x in raw
                                     ]
-                                    for x in raw
+                                    df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                                    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                                    df = df.set_index("timestamp")
+                                    res_df = df.astype(float)
+                                    _ohlcv_cache[cache_key] = (res_df, time.time())
+                                    return res_df
+                    except Exception:
+                        continue
+
+                # Fallback to Spot API
+                async with session.get(spot_url, headers=headers, timeout=10) as response:
+                    if response.status == 200:
+                        raw = await response.json()
+                        if isinstance(raw, list) and len(raw) >= 5:
+                            data = [
+                                [
+                                    x[0], x[1], x[2], x[3], x[4], x[5],
+                                    float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
                                 ]
-                                df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
-                                df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                                df.set_index("timestamp", inplace=True)
-                                res_df = df.astype(float)
-                                _ohlcv_cache[cache_key] = (res_df, time.time())
-                                return res_df
-                except Exception:
-                    continue
-
-            # Fallback to Spot API
-            async with session.get(spot_url, headers=headers, timeout=10) as response:
-                if response.status == 200:
-                    raw = await response.json()
-                    if isinstance(raw, list) and len(raw) >= 5:
-                        data = [
-                            [
-                                x[0], x[1], x[2], x[3], x[4], x[5],
-                                float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
+                                for x in raw
                             ]
-                            for x in raw
-                        ]
-                        df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
-                        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-                        df.set_index("timestamp", inplace=True)
-                        res_df = df.astype(float)
-                        _ohlcv_cache[cache_key] = (res_df, time.time())
-                        return res_df
+                            df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                            df = df.set_index("timestamp")
+                            res_df = df.astype(float)
+                            _ohlcv_cache[cache_key] = (res_df, time.time())
+                            return res_df
 
-            # Check yfinance fallback for US stocks
-            yf_ticker = STOCK_YFINANCE_MAP.get(binance_symbol)
-            if yf_ticker:
-                loop = asyncio.get_running_loop()
-                yf_df = await loop.run_in_executor(None, _fetch_stock_yfinance_sync, yf_ticker, interval, limit)
-                if yf_df is not None and len(yf_df) >= 5:
-                    _ohlcv_cache[cache_key] = (yf_df, time.time())
-                    logger.info(f"Loaded US Stock {symbol} ({yf_ticker}) via yfinance fallback.")
-                    return yf_df
+                # Check yfinance fallback for US stocks
+                yf_ticker = STOCK_YFINANCE_MAP.get(binance_symbol)
+                if yf_ticker:
+                    loop = asyncio.get_running_loop()
+                    yf_df = await loop.run_in_executor(None, _fetch_stock_yfinance_sync, yf_ticker, interval, limit)
+                    if yf_df is not None and len(yf_df) >= 5:
+                        _ohlcv_cache[cache_key] = (yf_df, time.time())
+                        logger.info(f"Loaded US Stock {symbol} ({yf_ticker}) via yfinance fallback.")
+                        return yf_df
 
-            logger.warning(f"Failed to fetch OHLCV for {symbol} {interval} from Binance Futures/Spot")
-            return None
+                logger.warning(f"Failed to fetch OHLCV for {symbol} {interval} from Binance Futures/Spot")
+                return None
 
-        except Exception as e:
-            logger.warning(f"Failed to fetch {symbol} {interval}: {e}")
-            return None
+            except Exception as e:
+                logger.warning(f"Failed to fetch {symbol} {interval}: {e}")
+                return None
 
 
 async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str, semaphore: asyncio.Semaphore) -> dict:
@@ -639,7 +713,7 @@ async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str
     Returns dict keyed by display label + "1H_raw" for SMC.
     """
     ALLOWED_15M_COINS = {
-        "BTC/USDT", "ETH/USDT", "XAUT/USDT", "XAG/USDT", "BNB/USDT", "XRP/USDT", "SOL/USDT",
+        "BTC/USDT", "ETH/USDT", "XAU/USDT", "XAG/USDT", "CL/USDT", "NATGAS/USDT", "BNB/USDT", "XRP/USDT", "SOL/USDT",
         "NVDA/USDT", "TSLA/USDT", "MSTR/USDT", "AAPL/USDT", "AMZN/USDT", "GOOGL/USDT", "META/USDT", "MSFT/USDT", "COIN/USDT", "AMD/USDT", "QQQ/USDT", "SPY/USDT"
     }
     results = {}
@@ -652,7 +726,7 @@ async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str
     }
     # Always fetch 15M for all scanned pairs to support 15M Squeeze Triggers & Pre-Squeeze Radar
     intervals_to_fetch["15M"] = ("15m", OHLCV_LIMIT)
-    if symbol in ["XAU/USD", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper():
+    if symbol in ["XAU/USDT", "XAUUSDT", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper():
         intervals_to_fetch["5M"] = ("5m", OHLCV_LIMIT)
     
     tasks = {}

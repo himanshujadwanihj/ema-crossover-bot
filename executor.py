@@ -437,7 +437,7 @@ class SharkExchangeExecutor:
         self.api_key = api_key or os.getenv("SHARK_API_KEY", SHARK_API_KEY)
         self.api_secret = api_secret or os.getenv("SHARK_API_SECRET", SHARK_API_SECRET)
         self.base_url = base_url or os.getenv("SHARK_BASE_URL", SHARK_BASE_URL)
-        self.telegram_chat_id = telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "771305593")
+        self.telegram_chat_id = str(telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID) or "").strip()
         self.margin_inr = float(AUTO_TRADE_MARGIN_INR)
         self.leverage = AUTO_TRADE_LEVERAGE
         self.max_concurrent_trades = AUTO_TRADE_MAX_CONCURRENT
@@ -460,6 +460,9 @@ class SharkExchangeExecutor:
         self._orders_cache = (0.0, None)  # (ts, data) short-TTL read cache invalidated immediately on mutations
         self._positions_cache = (0.0, None)
         self._leverage_configured = {}  # clean_sym -> leverage cached per session to avoid pre-order POST latency
+        self._last_sync_at = 0.0
+        self._was_idle = False
+        self._last_order_placed_at = 0.0
         self._bg_tasks = set()
         self._recent_closed_ts = {}  # clean_sym -> epoch sec when closed on exchange (guards parity re-entry)
 
@@ -474,7 +477,7 @@ class SharkExchangeExecutor:
             return
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_continuation_trail", "_cont_entry_sl"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -1539,6 +1542,8 @@ class SharkExchangeExecutor:
             order_id = resp_obj.get("orderId") or resp_obj.get("id") or "CONFIRMED"
             actual_cid = resp_obj.get("clientOrderId") or ""
             logger.info(f"SHARK ORDER PLACED SUCCESSFULLY: {clean_sym} OrderID={order_id} ClientID={actual_cid}")
+            self._was_idle = False
+            self._last_order_placed_at = time.monotonic()
             self._reset_symbol_locks(clean_sym)
             self._session_active_symbols[clean_sym] = time.time()
             self._pending_entry_orders[clean_sym] = {
@@ -2304,22 +2309,28 @@ class SharkExchangeExecutor:
             logger.error(f"Error in close_position_market for {clean_sym}: {e}")
             return False
 
-    async def sweep_expired_entry_orders(self, session: aiohttp.ClientSession, max_minutes: float = 30.0) -> None:
+    async def sweep_expired_entry_orders(
+        self,
+        session: aiohttp.ClientSession,
+        max_minutes: float = 30.0,
+        pre_fetched_orders: list = None,
+    ) -> set:
         """
         EXCHANGE-NATIVE 30-MIN ORDER SWEEPER:
-        Directly queries Shark Exchange for ALL open orders across the account.
+        Directly queries Shark Exchange for ALL open orders across the account (or reuses pre_fetched_orders).
         Identifies any non-position entry limit orders created > 30 minutes ago
         and cancels them directly via DELETE /v1/order/delete-order.
         Completely independent of local JSON state files!
         """
+        cancelled_cids: set = set()
         if not self.is_configured() or not session:
-            return
+            return cancelled_cids
 
         try:
-            all_orders = await self.get_open_orders(session)
+            all_orders = pre_fetched_orders if pre_fetched_orders is not None else await self.get_open_orders(session)
             if not all_orders:
                 self._sweep_first_seen.clear()
-                return
+                return cancelled_cids
 
             now_utc = datetime.now(timezone.utc)
             night_active = is_night_maintenance_window(now_utc)
@@ -2431,6 +2442,8 @@ class SharkExchangeExecutor:
                         if del_param:
                             st_code, res = await self.shark_delete(session, "/v1/order/delete-order", del_param)
                             if st_code in (200, 201):
+                                if cid:
+                                    cancelled_cids.add(str(cid))
                                 log_tag = "NIGHT PURGE" if night_active else f"Age: {elapsed_mins:.1f} mins >= {order_expire_mins:.0f} mins"
                                 logger.info(f"EXCHANGE SWEEPER: Cancelled entry order {del_param} for {sym} ({log_tag})")
                                 self._pending_entry_orders.pop(sym, None)
@@ -2459,6 +2472,7 @@ class SharkExchangeExecutor:
         except Exception as e:
             logger.error(f"Error in sweep_expired_entry_orders: {e}")
             await self._alert_critical_worker_error("sweep_outer", "sweep_expired_entry_orders", e)
+        return cancelled_cids
 
     @staticmethod
     def _is_sl_at_breakeven(direction: str, sl_price: float, entry_price: float) -> bool:
@@ -2536,10 +2550,7 @@ class SharkExchangeExecutor:
             # 0. Cancel any over-cap pending entry orders (SAFE — never touches TP/SL or live positions)
             await self.cancel_over_limit_pending_orders(session)
 
-            # 1. Sweep expired entry orders
-            await self.sweep_expired_entry_orders(session, max_minutes=30.0)
-
-            # 2. Fetch live positions and orders
+            # 1. Fetch live positions and orders ONCE
             positions  = await self.get_open_positions(session)
             all_orders = await self.get_open_orders(session)
 
@@ -2549,6 +2560,16 @@ class SharkExchangeExecutor:
                     f"orders_ok={self._last_orders_fetch_ok}). Skipping iteration to protect state integrity."
                 )
                 return
+
+            self._last_sync_at = time.monotonic()
+
+            # 2. Sweep expired entry orders using already-fetched orders (no duplicate GET)
+            if all_orders:
+                swept_cids = await self.sweep_expired_entry_orders(session, max_minutes=30.0, pre_fetched_orders=all_orders)
+                if swept_cids:
+                    all_orders = [o for o in all_orders if str(o.get("clientOrderId") or "") not in swept_cids]
+
+            self._was_idle = (not positions and not all_orders and not self._known_live_positions)
 
             # Sync local in-memory active symbols with live exchange positions + open orders + recent local entries
             live_syms = {clean_contract_symbol(self.clean_sym(p)) for p in positions}
@@ -2859,6 +2880,7 @@ class SharkExchangeExecutor:
 
                 # Global Auto-Breakeven (+0.90R for 1.5R, +1.15R/+1.20R for 2.2R Squeeze -> +0.12% Fee-Buffered CTC)
                 # Preserves +1.2R for BTC/ETH 1H Squeeze and 0.0 (disabled) for ETH 15M Tight Squeeze.
+                reached_auto_be = False
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
                     try:
                         from config import is_btc_or_eth_symbol
@@ -2904,6 +2926,43 @@ class SharkExchangeExecutor:
                                 logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
                     except Exception as e_abe:
                         logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
+
+                # Night Maintenance Profit-Lock Shield (12:30 AM - 05:30 AM IST):
+                # Protects already-open profitable positions reaching >= +0.50R overnight -> +0.12% Fee-Buffered CTC
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and not reached_auto_be:
+                    try:
+                        if is_night_maintenance_window() and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                            prog_night_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                            if prog_night_r >= 0.35:
+                                try:
+                                    from web_dashboard import fetch_live_market_price
+                                    live_px_nbe = float(await fetch_live_market_price(session, sym) or 0.0)
+                                    if live_px_nbe > 0:
+                                        mark_p = live_px_nbe
+                                except Exception:
+                                    pass
+                            reached_night_be = (
+                                (direction == "BUY" and mark_p >= entry_price + 0.50 * be_risk_step)
+                                or (direction == "SELL" and mark_p <= entry_price - 0.50 * be_risk_step)
+                            )
+                            if reached_night_be:
+                                alert_tmpl_night = (
+                                    f"🌙 <b>NIGHT PROFIT-LOCK ARMED (+0.50R OVERNIGHT BE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"<b>Asset:</b> {sym} [{direction}]\n"
+                                    f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
+                                    f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered CTC)"
+                                )
+                                moved_nbe, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                    session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                    state_entry, "_night_be", 0.0012,
+                                    {"be_hit": True, "be_hit_time_shield": True, "night_be_locked": True},
+                                    sl_orders,
+                                    alert_msg=alert_tmpl_night,
+                                )
+                                if moved_nbe:
+                                    logger.info(f"🌙 NIGHT BE SHIELD (+0.50R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
+                    except Exception as e_nbe:
+                        logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry:
@@ -3811,11 +3870,22 @@ class MultiAccountExecutor:
         }
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
-        """Monitors, heals, and trails orders across ALL accounts with bounded concurrency."""
-        tasks = [
-            self._run_bounded(lambda a=acc: a.sync_and_manage_live_orders(session), max_retries=1)
-            for acc in self.accounts if acc.is_configured()
-        ]
+        """Monitors, heals, and trails orders across ALL accounts with bounded concurrency and idle throttling."""
+        sem = asyncio.Semaphore(max(1, getattr(self, "_max_concurrency", 10)))
+        idle_interval = max(5.0, float(os.getenv("SHARK_IDLE_SYNC_INTERVAL_SECONDS", "20")))
+        now_m = time.monotonic()
+
+        async def _sync_one(acc_obj):
+            if (
+                acc_obj._was_idle
+                and (now_m - acc_obj._last_sync_at) < idle_interval
+                and (acc_obj._last_order_placed_at <= 0.0 or (now_m - acc_obj._last_order_placed_at) > 60.0)
+            ):
+                return
+            async with sem:
+                return await self._run_bounded(lambda a=acc_obj: a.sync_and_manage_live_orders(session), max_retries=1)
+
+        tasks = [_sync_one(acc) for acc in self.accounts if acc.is_configured()]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         try:
