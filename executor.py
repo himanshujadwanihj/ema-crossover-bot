@@ -62,6 +62,42 @@ logger = logging.getLogger("executor")
 USD_INR_RATE = 102.0  # Shark Exchange native USDT/INR conversion rate
 
 
+def _order_sl_price(o: dict) -> float:
+    return float(o.get("stopLossPrice") or o.get("stopPrice") or o.get("price") or 0)
+
+
+def _is_sl_order(o: dict) -> bool:
+    typ_u = str(o.get("type") or "").upper()
+    if typ_u == "LIMIT":
+        return False
+    place_u = str(o.get("placeType") or "").upper()
+    return (
+        typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+        or o.get("subType") == "STOP_LOSS"
+        or (place_u == "POSITION" and bool(o.get("stopLossPrice") or o.get("stopPrice")))
+    )
+
+
+def _is_tp_order(o: dict, exit_side: str | None = None, include_link: bool = False) -> bool:
+    place_u = str(o.get("placeType") or "").upper()
+    if place_u == "ORDER_FORM":
+        return False
+    if exit_side is not None and str(o.get("side") or "").upper() != exit_side.upper():
+        return False
+    typ_u = str(o.get("type") or "").upper()
+    sub_u = str(o.get("subType") or "").upper()
+    is_pos_limit = typ_u == "LIMIT" and (place_u == "POSITION" or bool(o.get("reduceOnly")) or sub_u == "PRIMARY")
+    return is_pos_limit or sub_u == "TAKE_PROFIT" or (include_link and o.get("linkType") in ("ORDER_TP", "ORDER_TP_SL"))
+
+
+def _extract_sl_orders(orders: list) -> list:
+    return [o for o in orders if _is_sl_order(o)]
+
+
+def _extract_tp_orders(orders: list, exit_side: str | None = None, include_link: bool = False) -> list:
+    return [o for o in orders if _is_tp_order(o, exit_side=exit_side, include_link=include_link)]
+
+
 def is_us_stock_token(symbol: str) -> bool:
     """Identifies US stock tokens / synthetic equities using exact base-asset matching.
     Avoids substring collisions: SHIB≠SHI, ARB≠AR, METAM≠META, TRB≠TR, BNB≠BN etc.
@@ -1101,19 +1137,10 @@ class SharkExchangeExecutor:
         try:
             # 1. Fetch current open orders for this symbol
             cur_orders = await self.get_open_orders(session, symbol=clean_sym)
-            sl_orders = [o for o in cur_orders if (
-                o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                or o.get("subType") == "STOP_LOSS"
-                or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
-            ) and not (str(o.get("placeType") or "").upper() == "ORDER_FORM" and str(o.get("type") or "").upper() == "LIMIT")]
-            
-            tp_orders = [o for o in cur_orders if (
-                (o.get("type", "").upper() == "LIMIT" and o.get("placeType") == "POSITION")
-                or o.get("subType") == "TAKE_PROFIT"
-                or (o.get("reduceOnly") and o.get("type", "").upper() == "LIMIT")
-            ) and str(o.get("placeType") or "").upper() != "ORDER_FORM"]
+            sl_orders = _extract_sl_orders(cur_orders)
+            tp_orders = _extract_tp_orders(cur_orders)
 
-            current_sl = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
+            current_sl = _order_sl_price(sl_orders[0]) if sl_orders else 0
             current_tp = float(tp_orders[0].get("price") or 0) if tp_orders else 0
 
             # Scale prices if needed for 1000x multiplier contracts
@@ -1653,15 +1680,8 @@ class SharkExchangeExecutor:
             # Resolve actual SL: prefer explicit param → exchange live SL order → state → asset-capped fallback (NOT entry!)
             actual_sl = initial_sl
             open_ords = await self.get_open_orders(session, symbol=clean_sym)
-            sl_ords = [
-                o for o in open_ords
-                if (
-                    o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                    or o.get("subType") == "STOP_LOSS"
-                    or (o.get("placeType") == "POSITION" and (o.get("stopLossPrice") or o.get("stopPrice")))
-                ) and str(o.get("type") or "").upper() != "LIMIT"
-            ]
-            orig_exch_sl = float(sl_ords[0].get("stopLossPrice") or sl_ords[0].get("stopPrice") or sl_ords[0].get("price") or 0) if sl_ords else 0.0
+            sl_ords = _extract_sl_orders(open_ords)
+            orig_exch_sl = _order_sl_price(sl_ords[0]) if sl_ords else 0.0
             if (not actual_sl or actual_sl == entry) and orig_exch_sl > 0:
                 actual_sl = orig_exch_sl
             if not actual_sl or actual_sl == entry:
@@ -1812,15 +1832,11 @@ class SharkExchangeExecutor:
         # 0. Clean up any existing TP bracket/limit orders on position to enforce single 100% TP1
         try:
             cur_orders = await self.get_open_orders(session, symbol=clean_sym)
-            for o in cur_orders:
-                is_tp = (o.get("subType") == "TAKE_PROFIT" or 
-                         o.get("linkType") in ("ORDER_TP", "ORDER_TP_SL") or 
-                         (o.get("type") == "LIMIT" and (o.get("placeType") == "POSITION" or o.get("reduceOnly"))))
-                if is_tp:
-                    del_p = self._build_delete_params(o)
-                    if del_p:
-                        logger.info(f"Purging old TP order {del_p} for {clean_sym} to enforce clean 100% TP1")
-                        await self.shark_delete(session, "/v1/order/delete-order", del_p)
+            for o in _extract_tp_orders(cur_orders, include_link=True):
+                del_p = self._build_delete_params(o)
+                if del_p:
+                    logger.info(f"Purging old TP order {del_p} for {clean_sym} to enforce clean 100% TP1")
+                    await self.shark_delete(session, "/v1/order/delete-order", del_p)
         except Exception as e_clean:
             logger.debug(f"TP bracket cleanup check error for {clean_sym}: {e_clean}")
 
@@ -1921,14 +1937,7 @@ class SharkExchangeExecutor:
         try:
             # 1. Fetch current open orders to locate existing SL order(s)
             open_orders = await self.get_open_orders(session, symbol=clean_sym)
-            sl_orders = [
-                o for o in open_orders
-                if (
-                    o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                    or o.get("subType") == "STOP_LOSS"
-                    or (o.get("placeType") == "POSITION" and (o.get("stopLossPrice") or o.get("stopPrice")))
-                ) and str(o.get("type") or "").upper() != "LIMIT"
-            ]
+            sl_orders = _extract_sl_orders(open_orders)
 
             # 2. Get active position for positionId and actual qty
             pos = await self.get_open_position(session, clean_sym)
@@ -2065,14 +2074,7 @@ class SharkExchangeExecutor:
         try:
             # 1. Fetch current open orders to locate existing TP order(s)
             open_orders = await self.get_open_orders(session, symbol=clean_sym)
-            tp_orders = [
-                o for o in open_orders
-                if (
-                    str(o.get("type") or "").upper() == "LIMIT"
-                    and (o.get("placeType") == "POSITION" or o.get("reduceOnly") is True or o.get("subType") == "PRIMARY")
-                    and str(o.get("side") or "").upper() == exit_side
-                )
-            ]
+            tp_orders = _extract_tp_orders(open_orders, exit_side=exit_side)
 
             # 2. Get active position for positionId and actual qty
             pos = await self.get_open_position(session, clean_sym)
@@ -2518,14 +2520,7 @@ class SharkExchangeExecutor:
         update_latest_shark_state(sym, updates)
         if state_entry is not None:
             state_entry.update(updates)
-        fresh_sl_orders = [
-            o for o in (await self.get_open_orders(session, symbol=sym))
-            if (
-                o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                or o.get("subType") == "STOP_LOSS"
-                or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
-            ) and not (str(o.get("placeType") or "").upper() == "ORDER_FORM" and str(o.get("type") or "").upper() == "LIMIT")
-        ]
+        fresh_sl_orders = _extract_sl_orders(await self.get_open_orders(session, symbol=sym))
         if alert_msg:
             await self.send_alert(alert_msg.format(be_sl=format_price(be_sl)))
         return True, be_sl, fresh_sl_orders
@@ -2547,8 +2542,6 @@ class SharkExchangeExecutor:
         try:
             # Always start monitor cycle with fresh exchange snapshot
             self._invalidate_order_caches()
-            # 0. Cancel any over-cap pending entry orders (SAFE — never touches TP/SL or live positions)
-            await self.cancel_over_limit_pending_orders(session)
 
             # 1. Fetch live positions and orders ONCE
             positions  = await self.get_open_positions(session)
@@ -2755,28 +2748,9 @@ class SharkExchangeExecutor:
                     except Exception:
                         pass
 
-                # Count TP orders (Native position TP brackets & reduceOnly position limit orders)
-                tp_orders = [
-                    o for o in sym_orders
-                    if (
-                        (o.get("type", "").upper() == "LIMIT" and o.get("placeType") == "POSITION")
-                        or o.get("subType") == "TAKE_PROFIT"
-                        or (o.get("reduceOnly") and o.get("type", "").upper() == "LIMIT")
-                    ) and str(o.get("placeType") or "").upper() != "ORDER_FORM"
-                ]
-
-                # Count SL orders (Native position SL brackets)
-                sl_orders = [
-                    o for o in sym_orders
-                    if (
-                        o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
-                        or o.get("subType") == "STOP_LOSS"
-                        or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
-                    ) and not (
-                        str(o.get("placeType") or "").upper() == "ORDER_FORM"
-                        and str(o.get("type") or "").upper() == "LIMIT"
-                    )
-                ]
+                # Count TP & SL orders (Native position brackets & reduceOnly position limits)
+                tp_orders = _extract_tp_orders(sym_orders)
+                sl_orders = _extract_sl_orders(sym_orders)
                 tp_qty_field = float(pos.get("takeProfitOrdersQty") or 0)
                 current_tp_count = len(tp_orders)
 
@@ -2844,7 +2818,7 @@ class SharkExchangeExecutor:
                         tp2 = state_entry.get("tp2")
                         tp3 = state_entry.get("tp3")
 
-                live_sl_order_p = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
+                live_sl_order_p = _order_sl_price(sl_orders[0]) if sl_orders else 0
                 orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
                 initial_sl_val = live_sl_order_p or orig_sl_stored
                 risk_step = abs(entry_price - initial_sl_val) if (initial_sl_val > 0 and initial_sl_val != entry_price) else (entry_price * 0.015)
@@ -3885,13 +3859,15 @@ class MultiAccountExecutor:
             async with sem:
                 return await self._run_bounded(lambda a=acc_obj: a.sync_and_manage_live_orders(session), max_retries=1)
 
-        tasks = [_sync_one(acc) for acc in self.accounts if acc.is_configured()]
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        tasks = [_sync_one(acc) for acc in configured_accs]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            await self.sync_accounts_fill_parity(session)
-        except Exception as e_par:
-            logger.debug(f"Multi-account fill parity check error: {e_par}")
+        if len(configured_accs) >= 2 and not all(acc._was_idle for acc in configured_accs):
+            try:
+                await self.sync_accounts_fill_parity(session)
+            except Exception as e_par:
+                logger.debug(f"Multi-account fill parity check error: {e_par}")
 
     async def sync_accounts_fill_parity(self, session: aiohttp.ClientSession) -> None:
         """

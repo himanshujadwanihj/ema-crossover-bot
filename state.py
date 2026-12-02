@@ -94,8 +94,6 @@ def set_coin_cooldown(symbol: str, tf: str = None) -> None:
     state[key] = datetime.now(timezone.utc).isoformat()
     _save(state)
 
-def is_symbol_cooldown(symbol: str, tf: str = None, max_hours: float = 0.25) -> bool:
-    return is_coin_on_cooldown(symbol, tf, max_hours)
 
 def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
     state = _load()
@@ -437,39 +435,6 @@ def get_all_signals() -> list:
             pass
     signals.sort(key=lambda x: x["sent_at"], reverse=True)
     return signals
-
-def is_news_sent(news_id: str) -> bool:
-    state = _load()
-    key = f"NEWS|{news_id}"
-    return key in state
-
-def mark_news_sent(news_id: str) -> None:
-    state = _load()
-    key = f"NEWS|{news_id}"
-    state[key] = {
-        "sent_at": datetime.now(timezone.utc).isoformat()
-    }
-    _save(state)
-
-def purge_old_news(hours: float = 24.0) -> int:
-    state = _load()
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    news_keys = [k for k in state.keys() if k.startswith("NEWS|")]
-    purged = 0
-    for k in news_keys:
-        val = state[k]
-        sent_at_str = val.get("sent_at") if isinstance(val, dict) else None
-        if sent_at_str:
-            try:
-                if datetime.fromisoformat(sent_at_str.replace("Z", "+00:00")) < cutoff:
-                    del state[k]
-                    purged += 1
-            except Exception:
-                pass
-    if purged > 0:
-        _save(state)
-        logger.info(f"Purged {purged} old news entries older than {hours}h")
-    return purged
 
 
 

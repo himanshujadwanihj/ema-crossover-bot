@@ -11,89 +11,55 @@ from dynamic_config import get_dyn_config
 
 logger = logging.getLogger("indicators")
 
-def check_amd_killzone(symbol: str, candle_ts) -> bool:
-    """
-    Checks if a BTC or ETH trade is allowed based on ICT Killzones.
-    Only allows trades during Asian (00:00-04:00 UTC) and London Close (14:00-16:00 UTC).
-    For all other coins, always returns True.
-    """
-    if symbol not in ["BTC/USDT", "ETH/USDT"]:
-        return True
-    
-    try:
-        import dateutil.parser
-        from datetime import timezone
-        dt = dateutil.parser.parse(str(candle_ts))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            dt = dt.astimezone(timezone.utc)
-            
-        time_val = dt.hour + dt.minute / 60.0
-        
-        # Asian Killzone: 00:00 to 04:00 UTC
-        if 0.0 <= time_val <= 4.0:
-            return True
-            
-        # London Close Killzone: 14:00 to 16:00 UTC
-        if 14.0 <= time_val <= 16.0:
-            return True
-            
-        return False
-    except Exception:
-        return True
-
 def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None: return None
+    if df is None:
+        return None
     if 'ema_9' in df.columns:
         return df
     df = df.copy()
-    
-    # Standard EMAs
-    df['ema_9'] = df['close'].ewm(span=9, adjust=False).mean()
-    df['ema_21'] = df['close'].ewm(span=21, adjust=False).mean()
-    df['ema_26'] = df['close'].ewm(span=26, adjust=False).mean()
-    df['ema_34'] = df['close'].ewm(span=34, adjust=False).mean()
-    df['ema_50'] = df['close'].ewm(span=50, adjust=False).mean()
-    df['ema_89'] = df['close'].ewm(span=89, adjust=False).mean()
-    df['ema_200'] = df['close'].ewm(span=200, adjust=False).mean()
-    
-    # Standard SMAs
-    df['sma_50'] = df['close'].rolling(window=50).mean()
-    df['sma_200'] = df['close'].rolling(window=200).mean()
-    
+    close = df['close']
+
+    # Required EMAs & SMAs
+    df['ema_9'] = close.ewm(span=9, adjust=False).mean()
+    df['ema_26'] = close.ewm(span=26, adjust=False).mean()
+    df['ema_34'] = close.ewm(span=34, adjust=False).mean()
+    df['ema_89'] = close.ewm(span=89, adjust=False).mean()
+    df['ema_200'] = close.ewm(span=200, adjust=False).mean()
+    df['sma_200'] = close.rolling(window=200).mean()
+
     # Volume 20 SMA
     df['vol_sma_20'] = df['volume'].rolling(20).mean()
 
     # Relative Strength Index (RSI 14)
-    delta = df['close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(14).mean()
+    delta = close.diff()
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
     rs = gain / loss.replace(0, 1e-9)
     df['rsi'] = 100 - (100 / (1 + rs))
 
-    # ADX 14 Trend Strength Indicator
-    df['tr0'] = abs(df['high'] - df['low'])
-    df['tr1'] = abs(df['high'] - df['close'].shift(1))
-    df['tr2'] = abs(df['low'] - df['close'].shift(1))
-    df['tr'] = df[['tr0', 'tr1', 'tr2']].max(axis=1)
-    df['+dm'] = df['high'].diff().clip(lower=0)
-    df['-dm'] = (-df['low'].diff()).clip(lower=0)
-    df['+dm'] = df['+dm'].where(df['+dm'] > df['-dm'], 0)
-    df['-dm'] = df['-dm'].where(df['-dm'] > df['+dm'], 0)
-    df['tr_14'] = df['tr'].rolling(14).sum()
-    df['+di_14'] = 100 * (df['+dm'].rolling(14).sum() / df['tr_14'].replace(0, 1))
-    df['-di_14'] = 100 * (df['-dm'].rolling(14).sum() / df['tr_14'].replace(0, 1))
-    df['dx'] = 100 * abs(df['+di_14'] - df['-di_14']) / (df['+di_14'] + df['-di_14']).replace(0, 1)
-    df['adx'] = df['dx'].rolling(14).mean()
-    df['atr'] = df['tr'].rolling(14).mean()
-    
+    # ADX 14 & ATR 14 (keep intermediate scratch series local to cut DataFrame column bloat)
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        (df['high'] - df['low']).abs(),
+        (df['high'] - prev_close).abs(),
+        (df['low'] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    plus_dm = df['high'].diff().clip(lower=0)
+    minus_dm = (-df['low'].diff()).clip(lower=0)
+    plus_dm_clean = plus_dm.where(plus_dm > minus_dm, 0)
+    minus_dm_clean = minus_dm.where(minus_dm > plus_dm, 0)
+    tr_14 = tr.rolling(14).sum().replace(0, 1)
+    plus_di_14 = 100 * (plus_dm_clean.rolling(14).sum() / tr_14)
+    minus_di_14 = 100 * (minus_dm_clean.rolling(14).sum() / tr_14)
+    dx = 100 * (plus_di_14 - minus_di_14).abs() / (plus_di_14 + minus_di_14).replace(0, 1)
+    df['adx'] = dx.rolling(14).mean()
+    df['atr'] = tr.rolling(14).mean()
+
     # MACD
-    macd_line = df['close'].ewm(span=12, adjust=False).mean() - df['close'].ewm(span=26, adjust=False).mean()
-    macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+    macd_line = close.ewm(span=12, adjust=False).mean() - df['ema_26']
     df['macd_line'] = macd_line
-    df['macd_signal'] = macd_signal
-    
+    df['macd_signal'] = macd_line.ewm(span=9, adjust=False).mean()
+
     return df
 
 def get_sl_cap_percent(symbol: str) -> float:
