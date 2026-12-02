@@ -346,6 +346,47 @@ def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str 
     return bool(cand and cand.get("is_1h_4h_bull_long"))
 
 
+def validate_2star_quality(cand: dict, quality_score: int, is_commodity: bool = False) -> tuple[bool, str]:
+    """Strict confirmation gate for Option B 2-Star (1H+4H Bull Long) auto-trades."""
+    min_ai = 72
+    if int(quality_score or 0) < min_ai:
+        return False, f"2-Star AI Quality Score {quality_score}/100 < {min_ai} required (strict 2-Star gate)."
+
+    adx_raw = (cand or {}).get("adx")
+    if adx_raw is not None:
+        try:
+            adx_val = float(adx_raw)
+            if adx_val == adx_val and adx_val < 24.0:
+                return False, f"2-Star ADX {adx_val:.1f} < 24.0 required (weak trend strength)."
+        except (TypeError, ValueError):
+            pass
+
+    if not is_commodity:
+        vol_raw = (cand or {}).get("volume")
+        vsma_raw = (cand or {}).get("volume_sma")
+        if vol_raw is not None and vsma_raw is not None:
+            try:
+                vol_val = float(vol_raw)
+                vsma_val = float(vsma_raw)
+                if vol_val == vol_val and vsma_val == vsma_val and vsma_val > 0 and vol_val < vsma_val:
+                    return False, f"2-Star Volume {vol_val:.0f} < 1.0x SMA {vsma_val:.0f} (weak bounce conviction)."
+            except (TypeError, ValueError):
+                pass
+
+    macd_l = (cand or {}).get("macd_line")
+    macd_s = (cand or {}).get("macd_signal_val")
+    if macd_l is not None and macd_s is not None:
+        try:
+            ml = float(macd_l)
+            ms = float(macd_s)
+            if ml == ml and ms == ms and ml <= ms:
+                return False, f"2-Star MACD bearish/unaligned ({ml:.4f} <= {ms:.4f})."
+        except (TypeError, ValueError):
+            pass
+
+    return True, "2-Star Strict Quality Confirmed"
+
+
 def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = "standard") -> tuple[float, float]:
     """Returns canonical (min_rsi, max_rsi) bounds shared across detector, queue, and auto-trade gates."""
     is_buy = str(signal or "").upper() in ("BUY", "LONG")

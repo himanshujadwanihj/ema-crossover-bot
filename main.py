@@ -2064,6 +2064,9 @@ async def main_loop():
                                 # 3-Star or 4-Star trade RSI sign not there but score above 77 -> execute the trade!"
                                 # Hard RSI Exhaustion Guardrails even on AI Score > 77 bypass:
                                 # Never chase overbought tops (BUY RSI > 68) or short oversold crash bottoms (SELL RSI < 32).
+                                is_commodity_sym = any(x in sym_clean for x in ["XAU", "GOLD", "XAUT", "XAG", "CL", "OIL", "NATGAS"])
+                                is_strict_2star = (stars < 3 and is_2star_bull_long)
+
                                 if not is_rsi_valid:
                                     rsi_within_extreme_bounds = (
                                         f_rsi_val is not None
@@ -2078,11 +2081,9 @@ async def main_loop():
                                         return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 or extreme RSI exhaustion)."
                                 else:
                                     # RSI is healthy!
-                                    # For 3-Star and 4-Star setups with verified healthy RSI:
-                                    # - Retest setups: pullbacks naturally have low volume and rejection wicks; min score 60 required.
-                                    # - 4-Star setups: min score 65 required (allows off-hours session / 24/7 crypto execution).
-                                    # - 2-Star (1H+4H Bull Long): HTF score is 10/20 instead of 16-20/20 -> min score 60 keeps bar consistent.
-                                    min_score_required = 60 if (is_retest or is_2star_bull_long) else (65 if stars >= 4 else 70)
+                                    # - 2-Star (1H+4H Bull Long): strict >= 72 AI floor (+ ADX/Volume/MACD checks below)
+                                    # - 3-Star / 4-Star Retests: min score 60; 4-Star Cross: 65; 3-Star Cross: 70.
+                                    min_score_required = 72 if is_strict_2star else (60 if is_retest else (65 if stars >= 4 else 70))
                                     if quality_score < min_score_required:
                                         comps = analysis.get("components", {})
                                         comp_summary = (
@@ -2092,9 +2093,14 @@ async def main_loop():
                                         )
                                         return False, f"Multi-Factor Score is {quality_score}/100 (< {min_score_required} required | {verdict} | Breakdown: {comp_summary})"
 
+                                if is_strict_2star:
+                                    from market_cache import validate_2star_quality
+                                    ok_2s, reason_2s = validate_2star_quality(c, quality_score, is_commodity=is_commodity_sym)
+                                    if not ok_2s:
+                                        return False, reason_2s
+
                                 # USER DIRECTIVE: Funding Rate Squeeze Shield (Live Binance Microstructure)
                                 # Shields against crowded trades (Short Squeezes & Long Liquidations)
-                                is_commodity_sym = any(x in sym_clean for x in ["XAU", "GOLD", "XAUT", "XAG", "CL", "OIL", "NATGAS"])
                                 if not is_commodity_sym and not c.get("is_trap_reversal"):
                                     try:
                                         from fetcher import fetch_futures_microstructure_async
