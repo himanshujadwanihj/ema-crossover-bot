@@ -28,9 +28,9 @@ TOP_25_ALTS = [
     "APT/USDT", "GRT/USDT", "ENA/USDT", "FIL/USDT", "HBAR/USDT"
 ]
 
-# Commodities (Spot Gold, Silver, Crude Oil, Natural Gas)
+# Commodities (Gold strictly Binance Futures XAU/USDT, Silver, Crude Oil, Natural Gas)
 COMMODITIES = [
-    "XAU/USD", "XAU/USDT", "XAUT/USDT", "NATGAS/USDT", "NATGAS/USD", "CL/USDT", "CL/USD", "XAG/USDT", "XAG/USD"
+    "XAU/USDT", "NATGAS/USDT", "NATGAS/USD", "CL/USDT", "CL/USD", "XAG/USDT", "XAG/USD"
 ]
 
 # US Equities (15 Assets)
