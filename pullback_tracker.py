@@ -6,7 +6,7 @@ import zoneinfo
 from fetcher import fetch_ohlcv_async, get_top_pairs_by_volume
 from indicators import _compute_indicators, get_macro_structure, find_liquidity_pool_targets, get_trend_state
 from telegram_bot import send_text_alert, format_price, queue_alert
-from state import is_coin_on_cooldown, is_already_sent, mark_sent, set_coin_cooldown
+from state import is_coin_on_cooldown, is_already_sent, mark_sent, set_coin_cooldown, has_executed_recent_signal
 from executor import check_and_apply_retest_trailing_sl
 
 logger = logging.getLogger("pullback_tracker")
@@ -64,12 +64,11 @@ SPECIAL_LIST = []
 
 
 
-def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, threshold_pct: float = 0.015, max_hours: float = 2.5) -> bool:
+def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, threshold_pct: float = 0.015, max_hours: float = 2.5, executed_only: bool = False) -> bool:
     """
     Checks if a signal in the SAME direction on the SAME timeframe was already alerted
-    for this symbol at virtually the SAME price level (within threshold_pct) within the last max_hours.
-    Returns True (PAUSE) if price is hovering at the same level on that TF.
-    Returns False (ALLOW) if price has moved away, or if it is on a different timeframe / level.
+    (or executed when `executed_only=True`) at virtually the SAME price level within `max_hours`.
+    Never lets `CANCELLED_*` (e.g. `CANCELLED_UNFILLED`) entries lock out fresh setups.
     """
     from state import _load
     state = _load()
@@ -80,6 +79,10 @@ def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, th
 
     for k, v in reversed(list(state.items())):
         if not isinstance(v, dict):
+            continue
+        if str(v.get("outcome") or "").upper().startswith("CANCELLED_"):
+            continue
+        if executed_only and not v.get("shark_order_placed"):
             continue
         parts = k.split("|")
         if len(parts) < 4:
@@ -96,11 +99,11 @@ def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, th
         if sig_part.upper() != signal.upper():
             continue
             
-        sent_at_str = v.get("sent_at")
+        sent_at_str = v.get("limit_placed_at") or v.get("sent_at") if executed_only else v.get("sent_at")
         if not sent_at_str:
             continue
         try:
-            sent_at = datetime.fromisoformat(sent_at_str.replace("Z", "+00:00"))
+            sent_at = datetime.fromisoformat(str(sent_at_str).replace("Z", "+00:00"))
             if sent_at.tzinfo is None:
                 sent_at = sent_at.replace(tzinfo=timezone.utc)
             if sent_at < cutoff:
@@ -301,32 +304,58 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 unique_key = f"{tf_label}_{ema_name.replace(' ', '')}_{action_name.replace(' ', '')}"
                 unified_key = f"{tf_label}_EMARetest_{action_name.replace(' ', '')}"
                 
-                # 1. Deduplication per candle so each fresh pullback tap generates an alert
+                # 1. Deduplication & Per-Coin Anti-Spam Cooldown:
+                # Separate Telegram spam suppression from Shark auto-trade eligibility so an unexecuted
+                # or CANCELLED_UNFILLED alert never locks out a stronger qualified setup.
                 dedup_ts = str(candle_time_utc)
-                if is_already_sent(symbol, unique_key, sig_type, dedup_ts) or \
-                   is_already_sent(symbol, unified_key, sig_type, dedup_ts):
-                    continue
+                already_sent_hit = (
+                    is_already_sent(symbol, unique_key, sig_type, dedup_ts)
+                    or is_already_sent(symbol, unified_key, sig_type, dedup_ts)
+                )
 
-                # 2. Strict Per-Coin Anti-Spam Cooldown (Strict 4-Hour Lock to prevent repeated notifications!)
+                # 2. Strict Per-Coin Anti-Spam Cooldown
                 is_gold_asset = any(k in symbol.upper() for k in ["XAU", "XAUT"])
                 if tf_label in ["5M", "15M"]:
                     cooldown_hours = 0.35 if tf_label == "5M" else 0.75  # 20m for 5M, 45m for 15M Gold scalps
-                    if is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours):
-                        logger.info(f"COOLDOWN: {symbol} {tf_label} scalp suppressed - already notified in last {cooldown_hours*60:.0f}m.")
-                        continue
+                    cd_hit = is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours)
+                    gold_htf_exec_lock = False
                 else:
                     # Reserve 3h global Gold lockout strictly for actually executed Shark HTF trades (set in main.py);
                     # unexecuted/rejected Telegram alerts keep 1.0h per-TF anti-spam so Gold is not locked for 4h.
-                    htf_cooldown_hours = 1.0
-                    if is_coin_on_cooldown(symbol, tf_label, max_hours=htf_cooldown_hours) or \
-                       (is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0)):
-                        logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified/executed in cooldown window.")
-                        continue
+                    cooldown_hours = 1.0
+                    cd_hit = is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours)
+                    gold_htf_exec_lock = bool(is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0))
+
+                if gold_htf_exec_lock:
+                    logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified/executed in cooldown window.")
+                    continue
 
                 # 3. Smart Level-Aware Filter: If price is identical to an alert in the last 1.5 hours on this TF, pause spam
-                if is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.008, max_hours=1.5):
-                    logger.info(f"PAUSED duplicate retest for {symbol} {tf_label} {sig_type} @ {retest_price:.4f}: Price within 1.5% of recent alerted level.")
-                    continue
+                same_level_tg = is_same_level_retest(symbol, tf_label, retest_price, sig_type, threshold_pct=0.008, max_hours=1.5)
+                silent_execution_only = False
+                if already_sent_hit or cd_hit or same_level_tg:
+                    same_level_exec = False
+                    if same_level_tg:
+                        try:
+                            same_level_exec = bool(
+                                is_same_level_retest(
+                                    symbol, tf_label, retest_price, sig_type,
+                                    threshold_pct=0.008, max_hours=1.5, executed_only=True,
+                                )
+                            )
+                        except TypeError:
+                            same_level_exec = True
+                    if has_executed_recent_signal(symbol, tf_label, max_hours=cooldown_hours, signal=sig_type) or same_level_exec:
+                        if cd_hit:
+                            logger.info(f"COOLDOWN: {symbol} {tf_label} suppressed - already executed in cooldown window.")
+                        elif same_level_exec:
+                            logger.info(f"PAUSED duplicate retest for {symbol} {tf_label} {sig_type} @ {retest_price:.4f}: Price within 0.8% of recent executed level.")
+                        continue
+                    silent_execution_only = True
+                    logger.info(
+                        f"🔄 SILENT EXECUTION RE-EVAL: {symbol} {tf_label} {sig_type} @ {retest_price:.4f} — "
+                        f"Telegram cooldown active, evaluating silently for auto-execution (prior alert unexecuted)."
+                    )
 
                 # ─── HIGH-WINRATE UPGRADES (58% WIN RATE ENGINE) ───────────────────
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)
@@ -439,97 +468,108 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 }
 
                 cur_rsi = float(row['rsi']) if ('rsi' in row and not pd.isna(row['rsi'])) else None
-                c_open = float(row.get('open', 0))
-                c_close = float(row.get('close', 0))
-                c_high = float(row.get('high', 0))
-                c_low = float(row.get('low', 0))
-                c_range = max(c_high - c_low, 1e-8)
-                b_ratio = abs(c_close - c_open) / c_range
+                # Use prev_row (closed candle) consistently across volume, ADX, MACD, and body ratio
+                # so forming pin-bar retest wicks match telegram_bot metrics and never lose -8 AI points.
+                p_open = float(prev_row['open']) if ('open' in prev_row and not pd.isna(prev_row['open'])) else float(row.get('open', 0))
+                p_close = float(prev_row['close']) if ('close' in prev_row and not pd.isna(prev_row['close'])) else float(row.get('close', 0))
+                p_high = float(prev_row['high']) if ('high' in prev_row and not pd.isna(prev_row['high'])) else float(row.get('high', 0))
+                p_low = float(prev_row['low']) if ('low' in prev_row and not pd.isna(prev_row['low'])) else float(row.get('low', 0))
+                p_range = max(p_high - p_low, 0.0)
+                if p_range > 1e-8:
+                    b_ratio = abs(p_close - p_open) / p_range
+                else:
+                    c_open = float(row.get('open', 0))
+                    c_close = float(row.get('close', 0))
+                    c_high = float(row.get('high', 0))
+                    c_low = float(row.get('low', 0))
+                    b_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-8)
 
-                # Use prev_row volume (closed candle) since current row is a live forming candle
                 p_vol = float(prev_row.get('volume', 0)) if 'volume' in prev_row else (float(row.get('volume', 0)) if 'volume' in row else None)
                 p_vol_sma = float(prev_row.get('vol_sma_20', 0)) if 'vol_sma_20' in prev_row else (float(row.get('vol_sma_20', 0)) if 'vol_sma_20' in row else None)
                 adx_val = float(prev_row.get('adx', row.get('adx', 25.0))) if ('adx' in prev_row and not pd.isna(prev_row['adx'])) else (float(row.get('adx', 25.0)) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
-                macd_line_val = float(row.get('macd_line', 0)) if 'macd_line' in row and not pd.isna(row.get('macd_line')) else None
-                macd_sig_val = float(row.get('macd_signal', 0)) if 'macd_signal' in row and not pd.isna(row.get('macd_signal')) else None
+                macd_line_val = float(prev_row.get('macd_line', 0)) if ('macd_line' in prev_row and not pd.isna(prev_row['macd_line'])) else (float(row.get('macd_line', 0)) if 'macd_line' in row and not pd.isna(row.get('macd_line')) else None)
+                macd_sig_val = float(prev_row.get('macd_signal', 0)) if ('macd_signal' in prev_row and not pd.isna(prev_row['macd_signal'])) else (float(row.get('macd_signal', 0)) if 'macd_signal' in row and not pd.isna(row.get('macd_signal')) else None)
+
+                # Compute canonical AI analysis once for ALL retest signals (shared across Telegram & auto-trade)
+                from market_cache import get_healthy_rsi_bounds, is_2star_1h_4h_bull_long
+                target_trend = "bullish" if sig_type == "BUY" else "bearish"
+                al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
+                is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label, symbol=symbol)
+                pb_ai = None
+                try:
+                    from signal_analyser import analyse_signal
+                    pb_ai = analyse_signal(
+                        symbol=symbol,
+                        signal=sig_type,
+                        rsi=cur_rsi,
+                        adx=adx_val,
+                        volume=p_vol,
+                        volume_sma=p_vol_sma,
+                        macd_line=macd_line_val,
+                        macd_signal_val=macd_sig_val,
+                        body_ratio=b_ratio,
+                        aligned_count=al_cnt,
+                        tf_label=tf_label,
+                        cross_type=f"{ema_name} {action_name}",
+                    )
+                except Exception:
+                    pb_ai = None
 
                 # Strict RSI Retest Filter (ensures healthy pullbacks, rejects falling knives)
-                pb_ai = None
                 if cur_rsi is not None:
-                    from market_cache import get_healthy_rsi_bounds, is_2star_1h_4h_bull_long
                     r_min, r_max = get_healthy_rsi_bounds(sig_type, tf_label)
                     rsi_out = not (r_min <= cur_rsi <= r_max)
 
                     if rsi_out:
                         # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
-                        target_trend = "bullish" if sig_type == "BUY" else "bearish"
-                        al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
-                        is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label, symbol=symbol)
                         bypass_retest_rsi = False
-                        if al_cnt >= 3 or is_2s_bull:
-                            try:
-                                from signal_analyser import analyse_signal
-                                pb_ai = analyse_signal(
-                                    symbol=symbol,
-                                    signal=sig_type,
-                                    rsi=cur_rsi,
-                                    adx=adx_val,
-                                    volume=p_vol,
-                                    volume_sma=p_vol_sma,
-                                    macd_line=macd_line_val,
-                                    macd_signal_val=macd_sig_val,
-                                    body_ratio=b_ratio,
-                                    aligned_count=al_cnt,
-                                    tf_label=tf_label,
-                                    cross_type=f"{ema_name} {action_name}",
-                                )
-                                rsi_within_extreme_bounds = (
-                                    (sig_type == "BUY" and cur_rsi <= 68.0) or
-                                    (sig_type == "SELL" and cur_rsi >= 32.0)
-                                )
-                                if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
-                                    bypass_retest_rsi = True
-                                    logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
-                                elif pb_ai.get("score", 0) > 77 and not rsi_within_extreme_bounds:
-                                    logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {pb_ai.get('score')}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
-                            except Exception:
-                                pass
+                        if (al_cnt >= 3 or is_2s_bull) and isinstance(pb_ai, dict):
+                            rsi_within_extreme_bounds = (
+                                (sig_type == "BUY" and cur_rsi <= 68.0) or
+                                (sig_type == "SELL" and cur_rsi >= 32.0)
+                            )
+                            if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
+                                bypass_retest_rsi = True
+                                logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
+                            elif pb_ai.get("score", 0) > 77 and not rsi_within_extreme_bounds:
+                                logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {pb_ai.get('score')}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
                         if not bypass_retest_rsi:
                             logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77 (or capped).")
                             continue
 
                 is_special = symbol in SPECIAL_LIST
-                is_ret_queued = await queue_alert(
-                    symbol=symbol,
-                    tf_label=tf_label,
-                    signal=sig_type,
-                    entry=retest_price,
-                    sl=sl,
-                    tp=tp1,
-                    tf_states=tf_states,
-                    cross_type=f"{ema_name} {action_name}",
-                    candle_time=candle_time_ist,
-                    macro_struct=macro_struct,
-                    tp1=tp1, tp2=tp2,
-                    rr1=rr1, rr2=rr2,
-                    lbl1=lbl1, lbl2=lbl2,
-                    tf_data=tf_data,
-                    is_special_list=is_special,
-                    rsi=cur_rsi,
-                    adx=adx_val,
-                    volume=p_vol,
-                    volume_sma=p_vol_sma,
-                    macd_line=macd_line_val,
-                    macd_signal_val=macd_sig_val,
-                    body_ratio=b_ratio,
-                    analysis=pb_ai,
-                )
-                if not is_ret_queued:
-                    continue
-                mark_sent(symbol, unique_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
-                mark_sent(symbol, unified_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
-                logger.info(f"Sent {ema_name} {action_name} Alert for {symbol} {tf_label} {trend}")
-                set_coin_cooldown(symbol, tf_label)
+                if not silent_execution_only:
+                    is_ret_queued = await queue_alert(
+                        symbol=symbol,
+                        tf_label=tf_label,
+                        signal=sig_type,
+                        entry=retest_price,
+                        sl=sl,
+                        tp=tp1,
+                        tf_states=tf_states,
+                        cross_type=f"{ema_name} {action_name}",
+                        candle_time=candle_time_ist,
+                        macro_struct=macro_struct,
+                        tp1=tp1, tp2=tp2,
+                        rr1=rr1, rr2=rr2,
+                        lbl1=lbl1, lbl2=lbl2,
+                        tf_data=tf_data,
+                        is_special_list=is_special,
+                        rsi=cur_rsi,
+                        adx=adx_val,
+                        volume=p_vol,
+                        volume_sma=p_vol_sma,
+                        macd_line=macd_line_val,
+                        macd_signal_val=macd_sig_val,
+                        body_ratio=b_ratio,
+                        analysis=pb_ai,
+                    )
+                    if not is_ret_queued:
+                        continue
+                    mark_sent(symbol, unique_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
+                    mark_sent(symbol, unified_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
+                    logger.info(f"Sent {ema_name} {action_name} Alert for {symbol} {tf_label} {trend}")
+                    set_coin_cooldown(symbol, tf_label)
                 # Global 3h Gold HTF cooldown is now armed in main.py ONLY when Shark trade execution succeeds.
                 
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
@@ -569,6 +609,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "body_ratio": b_ratio,
                     "tf_label": tf_label,
                     "cross_type": f"{ema_name} {action_name}",
+                    "silent_execution_only": silent_execution_only,
                 }
                 if isinstance(pb_ai, dict) and "score" in pb_ai:
                     cand_dict["quality_score"] = int(pb_ai.get("score", 0))

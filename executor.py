@@ -2597,6 +2597,13 @@ class SharkExchangeExecutor:
                                 self._pending_entry_orders.pop(sym, None)
                                 self._session_active_symbols.pop(sym, None)
                                 self._sweep_first_seen.pop(track_key, None)
+                                try:
+                                    from state import release_unfilled_cooldowns, update_latest_shark_state
+                                    if st_exp and st_exp.get("outcome", "PENDING") == "PENDING" and not st_exp.get("tp1_hit"):
+                                        update_latest_shark_state(sym, {"outcome": "CANCELLED_UNFILLED"})
+                                    release_unfilled_cooldowns(sym)
+                                except Exception:
+                                    pass
                                 hdr = "NIGHT MAINTENANCE LIMIT PURGE" if night_active else f"{int(order_expire_mins)}-MIN LIMIT EXPIRATION"
                                 msg = (
                                     f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({hdr})</b>\n\n"

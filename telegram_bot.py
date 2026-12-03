@@ -230,29 +230,62 @@ def format_price(p: float, symbol: str = None) -> str:
 
 _RECENT_ALERT_TIMESTAMPS = {}
 
-def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cross_type: str) -> bool:
-    """Anti-spam deduplication gate: Prevents repeated notifications for the same symbol & TF."""
-    global _RECENT_ALERT_TIMESTAMPS
+def _telegram_alert_cooldown_key(symbol: str, tf_label: str, signal: str, cross_type: str) -> str:
     clean_sym = symbol.upper()
     clean_tf = str(tf_label).upper()
-    
+    kind = "retest" if "retest" in str(cross_type).lower() else ("squeeze" if "squeeze" in str(cross_type).lower() else "cross")
+    return f"{clean_sym}_{clean_tf}_{signal}_{kind}"
+
+
+def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cross_type: str, record: bool = False) -> bool:
+    """Anti-spam deduplication gate: Prevents repeated notifications for the same symbol & TF."""
+    global _RECENT_ALERT_TIMESTAMPS
+    clean_tf = str(tf_label).upper()
+
     cooldown_seconds = 3600  # 60 minutes for 1H
     if "15M" in clean_tf:
         cooldown_seconds = 1200  # 20 minutes
     elif "30M" in clean_tf:
         cooldown_seconds = 1800  # 30 minutes
+    elif "5M" in clean_tf:
+        cooldown_seconds = 600   # 10 minutes
     elif any(k in clean_tf for k in ["4H", "1D", "1W"]):
         cooldown_seconds = 10800  # 3 hours
 
-    kind = "retest" if "retest" in str(cross_type).lower() else ("squeeze" if "squeeze" in str(cross_type).lower() else "cross")
-    key = f"{clean_sym}_{clean_tf}_{signal}_{kind}"
+    key = _telegram_alert_cooldown_key(symbol, tf_label, signal, cross_type)
     now = time.time()
     last_time = _RECENT_ALERT_TIMESTAMPS.get(key, 0.0)
     if now - last_time < cooldown_seconds:
         return True
-    
-    _RECENT_ALERT_TIMESTAMPS[key] = now
+
+    if record:
+        _RECENT_ALERT_TIMESTAMPS[key] = now
     return False
+
+
+def _record_telegram_alert_sent(symbol: str, tf_label: str, signal: str, cross_type: str) -> None:
+    """Records Telegram alert dispatch timestamp ONLY after validation & queuing succeed."""
+    key = _telegram_alert_cooldown_key(symbol, tf_label, signal, cross_type)
+    _RECENT_ALERT_TIMESTAMPS[key] = time.time()
+
+
+def clear_telegram_alert_cooldown(symbol: str) -> int:
+    """Clears in-memory Telegram cooldown entries for `symbol` (e.g. after CANCELLED_UNFILLED)."""
+    from config import clean_contract_symbol, to_shark_symbol
+    target_raw = str(symbol or "").upper()
+    target_clean = clean_contract_symbol(symbol)
+    target_shark = to_shark_symbol(symbol)
+    removed = 0
+    for k in list(_RECENT_ALERT_TIMESTAMPS.keys()):
+        k_sym = k.split("_", 1)[0]
+        if (
+            k_sym == target_raw
+            or clean_contract_symbol(k_sym) == target_clean
+            or to_shark_symbol(k_sym) == target_shark
+        ):
+            _RECENT_ALERT_TIMESTAMPS.pop(k, None)
+            removed += 1
+    return removed
 
 
 def _extract_signal_candle_metrics(tf_data, tf_label: str) -> dict:
@@ -612,6 +645,8 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "rr1": rr1, "rr2": rr1 if rr1 is not None else rr, "rr3": rr1 if rr1 is not None else rr,
         "is_special_list": is_special_list, "tf_data": tf_data, "aligned_count": aligned_count,
         "rsi": rsi, "adx": adx,
+        "volume": m_vol, "volume_sma": m_vsma,
+        "macd_line": m_ml, "macd_signal_val": m_ms, "body_ratio": m_body,
         "microstructure": micro, "session_info": session_info, 
         "is_squeeze": is_dedicated_sq,
         "is_dedicated_squeeze": is_dedicated_sq,
@@ -641,6 +676,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         BATCH_BREAKOUTS.append(alert_data)
     else:
         BATCH_CROSSOVERS.append(alert_data)
+    _record_telegram_alert_sent(symbol, tf_label, signal, cross_type)
     return True
 
 def calculate_candle_close_time(candle_time_str: str, tf_label: str) -> str:
@@ -896,6 +932,11 @@ def _build_single_coin_block(data, index=None):
                 tf_label=tf_label,
                 aligned_count=aligned_count,
                 cross_type=cross_type,
+                volume=data.get("volume"),
+                volume_sma=data.get("volume_sma"),
+                macd_line=data.get("macd_line"),
+                macd_signal_val=data.get("macd_signal_val"),
+                body_ratio=data.get("body_ratio"),
             )
         # Background only -- do NOT append to Telegram message
         logger.info(

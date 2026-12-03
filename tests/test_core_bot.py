@@ -2539,6 +2539,156 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(kwargs_fp["tp1"], 0.003374, places=6)
             self.assertAlmostEqual(state_be["initial_sl"], 0.003203, places=6)
 
+    async def test_unexecuted_and_cancelled_signals_do_not_starve_auto_trades(self):
+        import time as _time
+        import state as st
+        import pullback_tracker as pt
+        import telegram_bot as tb
+        import main as bot_main
+
+        old_cache = st._state_cache
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
+        old_retests = list(tb.BATCH_RETESTS)
+        st_data = {}
+        try:
+            st._state_cache = st_data
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb.BATCH_RETESTS.clear()
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            old_iso = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+            c_ts = "2026-12-03 17:45:00+00:00"
+            k_unexec = st._make_key("XAU/USDT", "15M_EMA26_SupportRetest", "BUY", c_ts)
+            st_data[k_unexec] = {
+                "sent_at": old_iso,
+                "limit_placed_at": old_iso,
+                "entry": 3760.0,
+                "sl": 3740.0,
+                "tp1": 3790.0,
+                "outcome": "PENDING",
+                "shark_order_placed": False,
+            }
+            st_data["COOLDOWN|XAU/USDT|15M"] = old_iso
+
+            # 1. Unexecuted alert does NOT qualify as executed trade and executed_only retest is False
+            self.assertFalse(st.has_executed_recent_signal("XAU/USDT", "15M", max_hours=1.0, signal="BUY"))
+            self.assertTrue(pt.is_same_level_retest("XAU/USDT", "15M", 3761.0, "BUY", threshold_pct=0.008, max_hours=1.5))
+            self.assertFalse(pt.is_same_level_retest("XAU/USDT", "15M", 3761.0, "BUY", threshold_pct=0.008, max_hours=1.5, executed_only=True))
+
+            # 2. CANCELLED_UNFILLED order is ignored by BOTH is_already_sent and is_same_level_retest
+            k_canc = st._make_key("NATGAS/USDT", "1H_EMA26_ResistanceRetest", "SELL", c_ts)
+            st_data[k_canc] = {
+                "sent_at": now_iso,
+                "limit_placed_at": now_iso,
+                "entry": 4.20,
+                "outcome": "CANCELLED_UNFILLED",
+                "shark_order_placed": True,
+            }
+            self.assertFalse(st.is_already_sent("NATGAS/USDT", "1H_EMA26_ResistanceRetest", "SELL", c_ts))
+            self.assertFalse(pt.is_same_level_retest("NATGAS/USDT", "1H", 4.20, "SELL", threshold_pct=0.008, max_hours=1.5))
+
+            # 3. check_symbol_pullbacks silently re-evaluates unexecuted pullback when cooldown active,
+            # skips duplicate Telegram alert, and populates canonical AI score using prev_row closed metrics.
+            df_pb = _make_retest_df(n=60, tf_minutes=15, age_minutes=8)
+            df_1h = _make_retest_df(n=60, tf_minutes=60, age_minutes=10)
+            df_pb["ema_9"] = 100.5
+            df_pb["ema_26"] = 99.0
+            df_pb["rsi"] = 52.0
+            df_pb["adx"] = 30.0
+            df_pb["vol_sma_20"] = 900.0
+            df_pb["macd_line"] = 0.6
+            df_pb["macd_signal"] = 0.2
+            # prev_row (-2): strong red candle (body ratio 0.80) above EMA 26
+            df_pb.iloc[-2, df_pb.columns.get_loc("open")] = 101.8
+            df_pb.iloc[-2, df_pb.columns.get_loc("high")] = 101.9
+            df_pb.iloc[-2, df_pb.columns.get_loc("low")] = 99.9
+            df_pb.iloc[-2, df_pb.columns.get_loc("close")] = 100.2
+            # row (-1): pin-bar retest tapping EMA 26 (low 98.8 <= 99.0 <= high 99.3, close within 0.4%, tiny body 0.14)
+            df_pb.iloc[-1, df_pb.columns.get_loc("open")] = 99.18
+            df_pb.iloc[-1, df_pb.columns.get_loc("low")] = 98.80
+            df_pb.iloc[-1, df_pb.columns.get_loc("high")] = 99.35
+            df_pb.iloc[-1, df_pb.columns.get_loc("close")] = 99.26
+            df_pb.iloc[-1, df_pb.columns.get_loc("volume")] = 1200.0
+            tfs = {"15M": df_pb, "1H": df_1h, "4H": df_1h, "1D": df_1h, "1W": df_1h, "30M": df_1h}
+            with patch("state._save"), \
+                 patch("state.is_trading_paused", return_value=(False, 0, "")), \
+                 patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("pullback_tracker._compute_indicators", side_effect=lambda d: d), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HH"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(4, 96.0, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bullish"), \
+                 patch("pullback_tracker.is_already_sent", return_value=True), \
+                 patch("pullback_tracker.is_coin_on_cooldown", return_value=True), \
+                 patch("pullback_tracker.find_liquidity_pool_targets", return_value=(3740.0, (3790.0, 3790.0), (1.5, 1.5), ("1.5R", "1.5R"))), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=True) as m_q, \
+                 patch("pullback_tracker.mark_sent") as m_ms:
+                res_silent = await pt.check_symbol_pullbacks("XAU/USDT", tfs)
+                self.assertIsInstance(res_silent, list)
+                self.assertEqual(len(res_silent), 1)
+                self.assertTrue(res_silent[0]["silent_execution_only"])
+                self.assertIsNotNone(res_silent[0].get("analysis"))
+                self.assertEqual(res_silent[0]["quality_score"], res_silent[0]["analysis"]["score"])
+                self.assertGreater(res_silent[0]["body_ratio"], 0.70)  # Uses closed prev_row body (0.80), not pin-bar body (0.14)
+                m_q.assert_not_awaited()
+                m_ms.assert_not_called()
+
+                # Promote unexecuted candidate to Shark execution -> fresh limit_placed_at + suppressed on next scan
+                with patch("state.update_trade_progress") as m_utp, \
+                     patch("state._load", return_value=st_data):
+                    st.record_shark_order_state("XAU/USDT", "BUY", res_silent[0], total_qty=1.0)
+                    st_data[st._make_key("XAU/USDT", res_silent[0]["unique_key"], "BUY", res_silent[0]["candle_ts"])] = {
+                        "sent_at": now_iso, "limit_placed_at": now_iso, "entry": res_silent[0]["entry"],
+                        "outcome": "PENDING", "shark_order_placed": True,
+                    }
+                    self.assertGreaterEqual(m_utp.call_count, 1)
+                self.assertTrue(st.has_executed_recent_signal("XAU/USDT", "15M", max_hours=1.0, signal="BUY"))
+                res_suppressed = await pt.check_symbol_pullbacks("XAU/USDT", tfs)
+                self.assertFalse(res_suppressed)
+
+            # 4. notify_signal_rejection stays silent for silent_execution_only retries
+            with patch("telegram_bot.send_text_to_chat", new_callable=AsyncMock) as m_dm:
+                await bot_main.notify_signal_rejection("XAU/USDT", "BUY", "Score too low", cand={"silent_execution_only": True})
+                m_dm.assert_not_awaited()
+
+            # 5. telegram_bot: 5M cooldown is 600s (not 3600s), rejected queue_alert doesn't poison cooldown,
+            #    and release_unfilled_cooldowns clears both persistent & Telegram cooldowns.
+            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_5M_BUY_retest"] = _time.time() - 700
+            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest"))
+            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_15M_BUY_retest"] = _time.time() - 700
+            self.assertTrue(tb._is_telegram_alert_in_cooldown("XAU/USDT", "15M", "BUY", "EMA 26 Support Retest"))
+
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={})), \
+                 patch("telegram_bot.send_text_to_chat", new_callable=AsyncMock):
+                blocked = await tb.queue_alert(
+                    "XAU/USDT", "5M", "BUY", 3760.0, 3740.0, 3790.0,
+                    {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+                    cross_type="EMA 26 Support Retest", rsi=72.0, adx=15.0,
+                )
+                self.assertFalse(blocked)
+                self.assertEqual(tb._RECENT_ALERT_TIMESTAMPS, {})  # Never poisoned by rejected alert!
+                ok_q = await tb.queue_alert(
+                    "XAU/USDT", "5M", "BUY", 3760.0, 3740.0, 3790.0,
+                    {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+                    cross_type="EMA 26 Support Retest", rsi=50.0, adx=28.0,
+                )
+                self.assertTrue(ok_q)
+                self.assertIn("XAU/USDT_5M_BUY_retest", tb._RECENT_ALERT_TIMESTAMPS)
+
+            with patch("state._save"):
+                st.release_unfilled_cooldowns("XAU/USDT")
+            self.assertNotIn("XAU/USDT_5M_BUY_retest", tb._RECENT_ALERT_TIMESTAMPS)
+            self.assertNotIn("COOLDOWN|XAU/USDT|15M", st_data)
+        finally:
+            st._state_cache = old_cache
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
+            tb.BATCH_RETESTS[:] = old_retests
+
 
 if __name__ == "__main__":
     unittest.main()

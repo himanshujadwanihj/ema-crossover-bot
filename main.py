@@ -270,6 +270,8 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                     from executor import executor as _exec
                     await _exec.cancel_all_open_orders(session, symbol)
                     update_trade_outcome(key, outcome)
+                    from state import release_unfilled_cooldowns
+                    release_unfilled_cooldowns(symbol)
                     continue
 
             for row in after_signal.itertuples(index=True):
@@ -366,6 +368,9 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                         
             if outcome:
                 update_trade_outcome(key, outcome)
+                if outcome == "CANCELLED_UNFILLED":
+                    from state import release_unfilled_cooldowns
+                    release_unfilled_cooldowns(symbol)
                 # DAILY RISK CIRCUIT BREAKER: Only track if live auto-trading is NOT active.
                 # (When live trading is active, executor.py is the 100% authoritative real broker source).
                 from config import AUTO_TRADING_ENABLED
@@ -1764,6 +1769,8 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
 
     reason_str = str(reason or "Unspecified rejection reason")
     record_quiet_scan_event(reason_str, f"{symbol} {tf_lbl} {signal}".strip())
+    if cand.get("silent_execution_only"):
+        return
     dedup_key = f"{symbol}_{signal}_{uniq_k}_{c_ts}_{reason_str[:35]}"
     now_ts = time.time()
 

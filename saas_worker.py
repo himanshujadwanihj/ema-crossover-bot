@@ -220,7 +220,7 @@ async def dispatch_candidate_batch(
     with per-account concurrency bounds and audit recording.
     """
     from executor import executor, to_shark_symbol
-    from state import update_trade_progress, _make_key, set_coin_cooldown as _set_exec_cd, record_trade_activity_ts
+    from state import record_shark_order_state, record_trade_activity_ts
     from indicators import get_btc_shock_context
     from market_cache import is_commodity_symbol, is_stock_symbol
 
@@ -328,11 +328,8 @@ async def dispatch_candidate_batch(
             sh_sym = to_shark_symbol(sym)
             if sh_sym not in batch_submitted_by_dir[cand_dir]:
                 batch_submitted_by_dir[cand_dir].append(sh_sym)
-            state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
             t_qty = shark_res.get("total_qty", 0)
-            update_trade_progress(state_key, shark_order_placed=True, total_qty=t_qty)
-            if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
-                _set_exec_cd(sym)
+            record_shark_order_state(sym, sig, cand, t_qty)
             record_trade_activity_ts()
             try:
                 from main import reset_quiet_scan_stats

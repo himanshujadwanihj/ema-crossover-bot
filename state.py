@@ -95,15 +95,138 @@ def set_coin_cooldown(symbol: str, tf: str = None) -> None:
     _save(state)
 
 
+def clear_coin_cooldown(symbol: str, tf: str = None) -> int:
+    """Clears stored cooldown keys for `symbol` (all timeframes when `tf` is None)."""
+    state = _load()
+    clean_sym = clean_contract_symbol(symbol)
+    shark_sym = to_shark_symbol(symbol)
+    removed = 0
+    for k in list(state.keys()):
+        if not k.startswith("COOLDOWN|"):
+            continue
+        parts = k.split("|")
+        k_sym = parts[1] if len(parts) >= 2 else ""
+        if not (
+            k_sym.upper() == str(symbol).upper()
+            or clean_contract_symbol(k_sym) == clean_sym
+            or to_shark_symbol(k_sym) == shark_sym
+        ):
+            continue
+        if tf is not None:
+            k_tf = parts[2] if len(parts) >= 3 else ""
+            if str(k_tf).upper() != str(tf).upper():
+                continue
+        state.pop(k, None)
+        removed += 1
+    if removed > 0:
+        _save(state)
+    return removed
+
+
+def release_unfilled_cooldowns(symbol: str) -> None:
+    """Releases both persistent state cooldowns and in-memory Telegram cooldowns after CANCELLED_UNFILLED."""
+    clear_coin_cooldown(symbol)
+    try:
+        from telegram_bot import clear_telegram_alert_cooldown
+        clear_telegram_alert_cooldown(symbol)
+    except Exception:
+        pass
+
+
+def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -> str:
+    """
+    Ensures exact state entry exists (even for promoted silent-execution candidates or previously
+    cancelled orders) and records fresh shark_order_placed=True timestamps so 30m limit expiry starts now.
+    """
+    state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing = _load().get(state_key)
+    if not isinstance(existing, dict) or str(existing.get("outcome") or "").upper().startswith("CANCELLED_"):
+        mark_sent(
+            sym,
+            cand["unique_key"],
+            sig,
+            cand["candle_ts"],
+            entry=cand.get("entry", 0.0),
+            sl=cand.get("sl", 0.0),
+            tp=cand.get("tp", 0.0),
+            tp1=cand.get("tp1", 0.0),
+            tp2=cand.get("tp2", 0.0),
+            target_r=cand.get("target_r", 1.5),
+            auto_be_r=cand.get("auto_be_r", 0.0),
+            limit_expire_mins=cand.get("limit_expire_mins"),
+        )
+    update_trade_progress(
+        state_key,
+        shark_order_placed=True,
+        total_qty=total_qty,
+        sent_at=now_iso,
+        limit_placed_at=now_iso,
+        outcome="PENDING",
+    )
+    if cand.get("tf_label"):
+        set_coin_cooldown(sym, cand.get("tf_label"))
+    if any(k in sym.upper() for k in ("XAU", "XAUT")) and str(cand.get("tf_label", "")).upper() not in ("5M", "15M"):
+        set_coin_cooldown(sym)  # Arm 3h global HTF Gold cooldown ONLY after actual Shark order placement
+    return state_key
+
+
+def has_executed_recent_signal(symbol: str, tf: str = None, max_hours: float = 1.0, signal: str = None) -> bool:
+    """Returns True ONLY if a non-cancelled Shark order was placed for symbol[/tf/signal] within max_hours."""
+    state = _load()
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(hours=max_hours)
+    clean_sym = clean_contract_symbol(symbol)
+    shark_sym = to_shark_symbol(symbol)
+    clean_tf = str(tf).upper() if tf else None
+    clean_sig = str(signal).upper() if signal else None
+
+    for k, v in reversed(list(state.items())):
+        if not isinstance(v, dict) or not v.get("shark_order_placed"):
+            continue
+        if str(v.get("outcome") or "").upper().startswith("CANCELLED_"):
+            continue
+        parts = k.split("|")
+        if len(parts) < 3:
+            continue
+        k_sym, k_tf, k_sig = parts[0], parts[1], parts[2]
+        if not (
+            k_sym.upper() == str(symbol).upper()
+            or clean_contract_symbol(k_sym) == clean_sym
+            or to_shark_symbol(k_sym) == shark_sym
+        ):
+            continue
+        if clean_tf and not k_tf.upper().startswith(clean_tf):
+            continue
+        if clean_sig and k_sig.upper() != clean_sig:
+            continue
+        ts_str = v.get("limit_placed_at") or v.get("sent_at")
+        if not ts_str:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt >= cutoff:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
     state = _load()
     exact_key = _make_key(symbol, tf, signal, candle_ts)
-    if exact_key in state:
-        return True
+    exact_val = state.get(exact_key)
+    if exact_val is not None:
+        if not (isinstance(exact_val, dict) and str(exact_val.get("outcome") or "").upper().startswith("CANCELLED_")):
+            return True
 
     target_ts_clean = str(candle_ts).strip()
     prefix = f"{symbol}|{tf}|"
     for key, val in state.items():
+        if isinstance(val, dict) and str(val.get("outcome") or "").upper().startswith("CANCELLED_"):
+            continue
         if key.startswith(prefix):
             parts = key.split("|")
             if len(parts) >= 4:
