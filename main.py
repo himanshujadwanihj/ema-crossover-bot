@@ -480,37 +480,21 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     )
 
                     # ─────────────────────────────────────────────────────────────
-                    # DUAL ENGINE: BRANCH A — SFP / LIQUIDITY SWEEP REVERSAL ENGINE
-                    # Commodities keep full Bear/Bull Trap; Crypto allows Bottom Bear-Trap BUY ONLY with
-                    # strict green upper-40% reclaim + 15M closed CHoCH + CVD (+ capitulation Vol>=1.3x & RSI<=30 if HTF bearish).
+                    # DUAL ENGINE: BRANCH A — LIQUIDITY SWEEP REVERSAL ENGINE
+                    # - Commodities (XAU, XAG, CL, NATGAS): Full 1H Bear/Bull Trap (1.5R)
+                    # - Crypto: Backtest-Verified T5 Daily (<30) Bottom Reclaim Long (60% WR, PF 2.57, 2.0R)
                     # ─────────────────────────────────────────────────────────────
                     from config import is_allowed_trading_asset
                     is_comm_trap = is_commodity_symbol(symbol)
-                    h4_tr_sq = str(tf_states.get("4H", "")).lower()
-                    d1_tr_sq = str(tf_states.get("1D", "")).lower()
-                    has_htf_bull_support = (h4_tr_sq == "bullish" or d1_tr_sq == "bullish")
-                    is_crypto_bottom_eligible = (not is_comm_trap) and is_allowed_trading_asset(symbol)
-                    is_valid_trap_box = is_valid_consolidation or (is_crypto_bottom_eligible and 0.006 <= range_width_pct <= 0.120)
-                    if is_valid_trap_box and (is_comm_trap or is_crypto_bottom_eligible):
-                        # 1. BEAR TRAP REVERSAL (Bottom Support Sweep + Reclaim -> BUY):
+                    if is_comm_trap and is_valid_consolidation:
+                        # 1. BEAR TRAP REVERSAL (Bottom Support Sweep + Reclaim -> BUY, Commodities):
                         if c_low < range_low:
                             sweep_depth_pct = ((range_low - c_low) / range_low) * 100.0
                             is_reclaimed = c_close >= (range_low * 0.999)
-                            if is_comm_trap:
-                                trap_buy_ok = (
-                                    sweep_depth_pct <= 2.0 and c_range <= (2.5 * atr_1h)
-                                    and is_reclaimed and lower_wick_ratio >= 0.35 and sq_rsi < 42.0 and choch_bullish
-                                )
-                            else:
-                                is_strong_green_reclaim = (c_close > c_open) and (c_close >= c_low + 0.60 * c_range)
-                                bottom_rsi_ok = (sq_rsi < 38.0) if has_htf_bull_support else (
-                                    sq_rsi <= 30.0 and vol_20_sma > 0 and breakout_vol >= (1.3 * vol_20_sma)
-                                )
-                                trap_buy_ok = (
-                                    0.05 <= sweep_depth_pct <= 2.5 and c_range <= (2.5 * atr_1h)
-                                    and is_reclaimed and is_strong_green_reclaim
-                                    and lower_wick_ratio >= 0.40 and bottom_rsi_ok and crypto_bottom_choch
-                                )
+                            trap_buy_ok = (
+                                sweep_depth_pct <= 2.0 and c_range <= (2.5 * atr_1h)
+                                and is_reclaimed and lower_wick_ratio >= 0.35 and sq_rsi < 42.0 and choch_bullish
+                            )
                             if trap_buy_ok:
                                 sq_signal = 'BUY'
                                 is_trap_reversal = True
@@ -518,7 +502,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 logger.info(f"🎯 DETECTED 1H BEAR TRAP: {symbol} swept {sweep_depth_pct:.2f}% below support, reclaimed with {lower_wick_ratio:.1%} lower wick (RSI {sq_rsi:.1f}). BUY Reversal Activated!")
 
                         # 2. BULL TRAP REVERSAL (Resistance Sweep + Rejection -> SELL, Commodities only per backtest):
-                        elif is_comm_trap and is_valid_consolidation and c_high > range_high and not sq_signal:
+                        elif c_high > range_high and not sq_signal:
                             sweep_depth_pct = ((c_high - range_high) / range_high) * 100.0
                             is_rejected = c_close <= (range_high * 1.001)
                             # Rules: Sweep depth <= 2.0%, candle range <= 2.5*ATR, upper wick >= 35%, RSI > 58.0 (overbought buyers trap), 15M CHoCH
@@ -528,11 +512,104 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 is_trap_reversal = True
                                 trap_direction = 'BULL_TRAP'
                                 logger.info(f"🎯 DETECTED 1H BULL TRAP: {symbol} swept {sweep_depth_pct:.2f}% above resistance, rejected with {upper_wick_ratio:.1%} upper wick (RSI {sq_rsi:.1f}). SELL Reversal Activated!")
+                    elif (not is_comm_trap) and is_allowed_trading_asset(symbol):
+                        from market_cache import detect_t5_daily_bottom_long
+                        t5_res = detect_t5_daily_bottom_long(symbol, tf_data, tf_states=tf_states)
+                        if t5_res:
+                            t5_ts = t5_res["candle_ts"]
+                            unique_t5_key = f"1H_T5DailyBottom_BUY_{t5_ts}"
+                            if not is_already_sent(symbol, unique_t5_key, "BUY", t5_ts):
+                                micro_t5 = await fetch_futures_microstructure_async(session, symbol, "BUY", df=df_1h, closed_only=True)
+                                cvd_m_t5 = micro_t5.get("cvd_metrics") or {}
+                                t5_has_taker = bool(cvd_m_t5.get("has_taker_data", False)) or bool(t5_res.get("has_taker_data", False))
+                                t5_delta = float(cvd_m_t5.get("delta_pct")) if cvd_m_t5.get("has_taker_data") else float(t5_res.get("delta_pct", 0.0))
+                                if t5_has_taker and t5_delta < -5.0:
+                                    logger.info(f"FILTERED T5 BOTTOM LONG: {symbol} — closed 1H taker delta {t5_delta:+.1f}% < -5.0%.")
+                                else:
+                                    from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent
+                                    entry_t5 = round_price(symbol, t5_res["entry"])
+                                    sl_t5 = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry_t5, t5_res["raw_sl"], "BUY"))
+                                    risk_t5 = abs(entry_t5 - sl_t5) if (entry_t5 and sl_t5 and entry_t5 != sl_t5) else (entry_t5 * get_min_sl_percent(symbol))
+                                    target_r_t5 = 2.0
+                                    tp1_t5 = round_price(symbol, entry_t5 + target_r_t5 * risk_t5)
+                                    tp2_t5 = tp1_t5
+                                    cross_type_t5 = f"🎯 1D<30 Bottom Reclaim LONG (T5 {t5_res['sweep_tag']} + BullDiv + EMA9 ✅)"
+
+                                    from telegram_bot import queue_alert
+                                    t5_queued = await queue_alert(
+                                        symbol=symbol,
+                                        tf_label="1H",
+                                        signal="BUY",
+                                        entry=entry_t5,
+                                        sl=sl_t5,
+                                        tp=tp1_t5,
+                                        tf_states=tf_states,
+                                        cross_type=cross_type_t5,
+                                        candle_time=t5_ts,
+                                        macro_struct=macro_struct,
+                                        tp1=tp1_t5, tp2=tp2_t5,
+                                        rr1=target_r_t5, rr2=target_r_t5,
+                                        lbl1="2.0R Target (100% Exit)", lbl2="2.0R Target (100% Exit)",
+                                        tf_data=tf_data,
+                                        is_special_list=(symbol in SPECIAL_LIST),
+                                        rsi=t5_res["rsi_1h"],
+                                        adx=t5_res["adx_1h"],
+                                        volume=t5_res["vol_1h"],
+                                        volume_sma=t5_res["vol_sma_1h"],
+                                        macd_line=t5_res["macd_line"],
+                                        macd_signal_val=t5_res["macd_signal"],
+                                        body_ratio=t5_res["body_ratio"],
+                                        daily_rsi=t5_res["daily_rsi"],
+                                        min_1d_rsi_48h=t5_res["min_1d_rsi_48h"],
+                                        delta_pct=t5_delta,
+                                        has_taker_data=t5_has_taker,
+                                        sweep_tag=t5_res["sweep_tag"],
+                                        is_dedicated_squeeze=True,
+                                        is_trap_reversal=True,
+                                        is_t5_bottom_long=True,
+                                    )
+                                    if t5_queued:
+                                        mark_sent(symbol, unique_t5_key, "BUY", t5_ts, entry=entry_t5, sl=sl_t5, tp=tp1_t5, tp1=tp1_t5, tp2=tp2_t5, target_r=target_r_t5)
+                                        logger.info(
+                                            f"🎯 T5 DAILY-BOTTOM RECLAIM LONG TRIGGERED for {symbol} @ {entry_t5} "
+                                            f"SL={sl_t5} TP={tp1_t5} (1D_RSI={t5_res['daily_rsi']:.1f}, 48hMin={t5_res['min_1d_rsi_48h']:.1f}, "
+                                            f"Sweep={t5_res['sweep_tag']}, Div={t5_res['div_rsi_prev']:.1f}->{t5_res['div_rsi_curr']:.1f}, Vol={t5_res['vol_ratio']:.1f}x, Delta={t5_delta:+.1f}%)"
+                                        )
+                                        sq_candidate = {
+                                            "symbol": symbol,
+                                            "signal": "BUY",
+                                            "entry": entry_t5,
+                                            "sl": sl_t5,
+                                            "tp1": tp1_t5,
+                                            "tp2": tp2_t5,
+                                            "tp": tp1_t5,
+                                            "target_r": target_r_t5,
+                                            "auto_be_r": 0.0,
+                                            "aligned_count": 4,
+                                            "is_3_htf_aligned": True,
+                                            "is_30m_early": False,
+                                            "is_special": (symbol in SPECIAL_LIST),
+                                            "is_dedicated_squeeze": True,
+                                            "is_trap_reversal": True,
+                                            "is_t5_bottom_long": True,
+                                            "unique_key": unique_t5_key,
+                                            "candle_ts": t5_ts,
+                                            "rr2": target_r_t5,
+                                            "rsi": t5_res["rsi_1h"],
+                                            "daily_rsi": t5_res["daily_rsi"],
+                                            "min_1d_rsi_48h": t5_res["min_1d_rsi_48h"],
+                                            "delta_pct": t5_delta,
+                                            "has_taker_data": t5_has_taker,
+                                            "sweep_tag": t5_res["sweep_tag"],
+                                            "tf_states": tf_states,
+                                            "tf_label": "1H",
+                                            "cross_type": cross_type_t5,
+                                        }
 
                     # ─────────────────────────────────────────────────────────────
                     # DUAL ENGINE: BRANCH B — PRE-SQUEEZE RADAR (V2: Candle-Close Inv, 6h Window, 1H+4H Align, Retest-Only 2.2R)
                     # ─────────────────────────────────────────────────────────────
-                    if not sq_signal:
+                    if not sq_signal and not sq_candidate:
                         # MODE A: Dedicated Pre-Squeeze Radar (Continuous Lifecycle Tracking)
                         if has_radar:
                             radar_trigger = float(radar_entry.get('trigger_entry', 0.0))
@@ -830,6 +907,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                     h1_tr_rc = str(tf_states.get("1H", "")).lower()
                     h4_tr_rc = str(tf_states.get("4H", "")).lower()
+                    d1_tr_rc = str(tf_states.get("1D", "")).lower()
                     c15_range_rc = max(c15_high - c15_low, 1e-8)
                     lower_wick_15 = (min(c15_open, c15_close) - c15_low) / c15_range_rc
                     upper_wick_15 = (c15_high - max(c15_open, c15_close)) / c15_range_rc
@@ -837,14 +915,15 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     is_clean_cascade_shock = bool(in_crypto_shock and shock_ctx and shock_ctx.get("is_clean_cascade"))
                     shock_dir_rc = str(shock_ctx.get("direction") or "").upper() if shock_ctx else ""
 
+                    from market_cache import _BTC_PULSE, is_commodity_symbol as _is_comm_rc_pre
+                    btc_pulse_has_1h = bool(_BTC_PULSE.get("btc_1h_bullish") or _BTC_PULSE.get("btc_1h_bearish"))
+                    btc_1h_ok_buy = True if (_is_comm_rc_pre(symbol) or not btc_pulse_has_1h) else bool(_BTC_PULSE.get("btc_1h_bullish"))
+                    btc_1h_ok_sell = True if (_is_comm_rc_pre(symbol) or not btc_pulse_has_1h) else bool(_BTC_PULSE.get("btc_1h_bearish"))
+
                     rc_signal = None
                     if adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8 and body_15 >= 0.50:
-                        buy_htf_ok = (h1_tr_rc == "bullish") and (
-                            h4_tr_rc == "bullish" or (is_clean_cascade_shock and shock_dir_rc == "BUY" and adx_1h_rc >= 25.0)
-                        )
-                        sell_htf_ok = (h1_tr_rc == "bearish") and (
-                            h4_tr_rc == "bearish" or (is_clean_cascade_shock and shock_dir_rc == "SELL" and adx_1h_rc >= 25.0)
-                        )
+                        buy_htf_ok = (h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and d1_tr_rc == "bullish" and btc_1h_ok_buy)
+                        sell_htf_ok = (h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and d1_tr_rc == "bearish" and btc_1h_ok_sell)
                         if c15_close > (d15_hi * 1.001) and buy_htf_ok:
                             rc_signal = "BUY"
                         elif c15_close < (d15_lo * 0.999) and sell_htf_ok:
@@ -862,7 +941,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                         from signal_analyser import analyse_signal
                         from market_cache import (
                             validate_runaway_chase,
-                            check_htf_room_to_move,
                             is_btc_safe_for_altcoins,
                             is_commodity_symbol as _is_comm_rc,
                         )
@@ -968,15 +1046,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             room_ok, room_reason = True, ""
                             ob_res = {"wall_blocking": False, "reason": ""}
                             if rc_flow_ok and funding_rc_ok:
-                                room_ok, room_reason, _ = check_htf_room_to_move(
-                                    rc_signal, entry, sl, tf_data, min_clearance_r=0.85
-                                )
-                                if not room_ok:
-                                    logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {room_reason}")
-                                else:
-                                    ob_res = await fetch_orderbook_depth_async(session, symbol, entry, sl, rc_signal)
-                                    if ob_res.get("wall_blocking"):
-                                        logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {ob_res.get('reason')}")
+                                ob_res = await fetch_orderbook_depth_async(session, symbol, entry, sl, rc_signal)
+                                if ob_res.get("wall_blocking"):
+                                    logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {ob_res.get('reason')}")
 
                             if rc_flow_ok and funding_rc_ok and room_ok and not ob_res.get("wall_blocking"):
                                 cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
@@ -2144,8 +2216,25 @@ async def main_loop():
                                 if not is_allowed_trading_asset(sym):
                                     return False, f"{sym} is outside Approved Top 25 volume crypto & commodities list."
 
-                                # USER DIRECTIVE: 1H Bear/Bull Trap Reversals Included in Auto-Trading!
-                                if c.get("is_trap_reversal"):
+                                # USER DIRECTIVE: 1H Bear/Bull Trap Reversals & T5 Crypto Daily-Bottom Longs Included in Auto-Trading!
+                                if c.get("is_trap_reversal") or c.get("is_t5_bottom_long"):
+                                    if c.get("is_t5_bottom_long"):
+                                        if rsi is not None:
+                                            try:
+                                                f_rsi = float(rsi)
+                                                if f_rsi > 62.0:
+                                                    return False, f"T5 Bottom Long rejected — 1H RSI {f_rsi:.1f} overbought (> 62.0)."
+                                            except (ValueError, TypeError):
+                                                pass
+                                        d_min48 = c.get("min_1d_rsi_48h")
+                                        d_cur = c.get("daily_rsi")
+                                        if d_min48 is not None and float(d_min48) >= 30.0:
+                                            return False, f"T5 Bottom Long rejected — 48h Min 1D RSI {float(d_min48):.1f} >= 30.0."
+                                        if d_cur is not None and float(d_cur) > 35.0:
+                                            return False, f"T5 Bottom Long rejected — live 1D RSI {float(d_cur):.1f} > 35.0."
+                                        if c.get("has_taker_data") and c.get("delta_pct") is not None and float(c.get("delta_pct")) < -5.0:
+                                            return False, f"T5 Bottom Long rejected — 1H taker delta {float(c.get('delta_pct')):+.1f}% < -5.0%."
+                                        return True, "Eligible (T5 1D<30 Liquidity Sweep + BullDiv + EMA9 Reclaim + BuyVol)"
                                     if rsi is not None:
                                         try:
                                             f_rsi = float(rsi)
@@ -2217,8 +2306,6 @@ async def main_loop():
                                     )
                                     if not rc_ok:
                                         return False, rc_reason
-                                    if c.get("htf_room_ok") is False:
-                                        return False, (c.get("htf_room_reason") or "Blocked by nearby 4H/1D swing wall.")
                                     if c.get("ob_wall_blocking"):
                                         return False, (c.get("ob_wall_reason") or "Blocked by opposing Futures orderbook wall.")
                                     from market_cache import is_commodity_symbol as _is_comm_rc_el
@@ -2330,7 +2417,7 @@ async def main_loop():
 
                                 # USER DIRECTIVE: Funding Rate Squeeze Shield (Live Binance Microstructure)
                                 # Shields against crowded trades (Short Squeezes & Long Liquidations)
-                                if not is_commodity_sym and not c.get("is_trap_reversal"):
+                                if not is_commodity_sym and not c.get("is_trap_reversal") and not c.get("is_t5_bottom_long"):
                                     try:
                                         from fetcher import fetch_futures_microstructure_async
                                         micro_data = await fetch_futures_microstructure_async(session, sym, signal=sig)

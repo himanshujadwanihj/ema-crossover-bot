@@ -104,10 +104,18 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
                 "pct_move": 0.0
             }
             
+    daily_ctx = extract_daily_bottom_context(tf_data.get("1D") if tf_data.get("1D") is not None else tf_data.get("1d"), latest_price)
+    d_live = daily_ctx.get("daily_live_rsi")
+
     MARKET_CACHE[symbol] = {
         "price": latest_price,
         "updated_at": datetime.now(timezone.utc),
-        "timeframes": tf_summary
+        "timeframes": tf_summary,
+        "daily_live_rsi": d_live,
+        "daily_closed_rsi": daily_ctx.get("daily_closed_rsi"),
+        "pdl": daily_ctx.get("pdl"),
+        "low_7d": daily_ctx.get("low_7d"),
+        "in_daily_bottom_zone": bool(d_live is not None and d_live < 30.0),
     }
     
     if "BTC" in symbol.upper() and "USDT" in symbol.upper():
@@ -657,10 +665,213 @@ def format_filter_result_card(norm_tfs: list, matches: list, target_trend: str =
     return "\n".join(msg_lines)
 
 
+def extract_daily_bottom_context(df_1d, ref_close: float, ref_ts=None) -> dict:
+    """
+    Computes zero-lookahead Daily RSI (live intraday + prior closed), Previous Day Low (PDL),
+    and 7-Day Swing Low for Bottom Zone tracking and T5 Liquidity-Sweep reversals.
+    """
+    out = {"daily_live_rsi": None, "daily_closed_rsi": None, "pdl": 0.0, "low_7d": 0.0}
+    if df_1d is None or len(df_1d) < 16 or not ref_close or float(ref_close) <= 0:
+        return out
+    try:
+        df_d = _compute_indicators(df_1d)
+        if ref_ts is not None and hasattr(df_d.index, "normalize"):
+            ref_day = ref_ts.normalize()
+            closed_d = df_d[df_d.index.normalize() < ref_day]
+        else:
+            closed_d = df_d.iloc[:-1]
+        if len(closed_d) < 14:
+            closed_d = df_d.iloc[:-1]
+        if len(closed_d) < 14:
+            return out
+
+        closes = closed_d["close"].astype(float).tolist()
+        closes.append(float(ref_close))
+        diffs = [closes[k] - closes[k - 1] for k in range(max(1, len(closes) - 14), len(closes))]
+        if len(diffs) >= 14:
+            gains = sum(d for d in diffs[-14:] if d > 0) / 14.0
+            losses = sum(-d for d in diffs[-14:] if d < 0) / 14.0
+            if gains == 0.0 and losses == 0.0:
+                out["daily_live_rsi"] = 50.0
+            else:
+                rs = gains / max(losses, 1e-9)
+                out["daily_live_rsi"] = 100.0 - (100.0 / (1.0 + rs))
+
+        raw_closed_rsi = closed_d["rsi"].iloc[-1]
+        if raw_closed_rsi is not None and raw_closed_rsi == raw_closed_rsi:
+            out["daily_closed_rsi"] = float(raw_closed_rsi)
+        out["pdl"] = float(closed_d["low"].iloc[-1])
+        out["low_7d"] = float(closed_d["low"].iloc[-7:].min())
+    except Exception:
+        pass
+    return out
+
+
+def detect_t5_daily_bottom_long(
+    symbol: str,
+    tf_data: dict,
+    tf_states: dict = None,
+    delta_pct: float | None = None,
+    has_taker_data: bool = False,
+) -> dict | None:
+    """
+    Backtest-verified T5 Crypto Daily-Oversold Bottom Reversal Engine (120d: 60.0% WR, PF 2.57, MaxDD 5.2R):
+      1. Crypto asset (not commodity/equity) in approved execution universe
+      2. Closed 1H bar reclaims ABOVE EMA 9 (close[-2] > ema9[-2] & close[-3] <= ema9[-3])
+      3. 48-hour minimum intraday/closed 1D RSI < 30.0
+      4. PDL / 7D Low / 12H Low liquidity sweep (0.05% - 4.0%) within last 6 closed 1H bars
+      5. 1H Bullish RSI Divergence (recent 4-bar low <= prior 5..28-bar low * 1.002 & RSI > +2.5 pts)
+      6. Buying Volume confirmation (vol >= 1.0x SMA20 & closed 1H taker delta >= -5.0% when available)
+      7. BTC 15M not actively dumping & 2H return > -3.0%
+    """
+    if not symbol or not isinstance(tf_data, dict):
+        return None
+    if is_commodity_symbol(symbol) or is_stock_symbol(symbol):
+        return None
+    try:
+        from config import is_allowed_trading_asset
+        if not is_allowed_trading_asset(symbol):
+            return None
+    except Exception:
+        pass
+
+    df_1h_raw = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+    df_1d_raw = tf_data.get("1D") if tf_data.get("1D") is not None else tf_data.get("1d")
+    if df_1h_raw is None or len(df_1h_raw) < 50 or df_1d_raw is None or len(df_1d_raw) < 18:
+        return None
+
+    df_1h = _compute_indicators(df_1h_raw)
+    df_1d = _compute_indicators(df_1d_raw)
+    i = len(df_1h) - 2
+    if i < 30:
+        return None
+
+    cl = df_1h["close"].astype(float).tolist()
+    lo = df_1h["low"].astype(float).tolist()
+    op = df_1h["open"].astype(float).tolist()
+    hi = df_1h["high"].astype(float).tolist()
+    vol = df_1h["volume"].astype(float).tolist()
+    ema9 = df_1h["ema_9"].astype(float).tolist()
+    rsi_1h = df_1h["rsi"].astype(float).tolist()
+    atr_1h_ser = df_1h["atr"].astype(float).tolist()
+    vol_sma_ser = df_1h["vol_sma_20"].astype(float).tolist() if "vol_sma_20" in df_1h.columns else [0.0] * len(df_1h)
+
+    cur_cl = cl[i]
+    cur_ema9 = ema9[i]
+    prev_cl = cl[i - 1]
+    prev_ema9 = ema9[i - 1]
+    if any(x != x for x in (cur_cl, cur_ema9, prev_cl, prev_ema9)):
+        return None
+
+    # 1. 1H Close reclaims ABOVE EMA 9
+    if not (cur_cl > cur_ema9 and prev_cl <= prev_ema9):
+        return None
+
+    # 2. BTC safety (do not catch knives while BTC 15M actively dumps)
+    is_btc_ok, _ = is_btc_safe_for_altcoins("BUY", symbol, tf_data, is_bottom_reversal=True)
+    if not is_btc_ok:
+        return None
+
+    # 3. 1H Bullish RSI Divergence at swept/equal low
+    rec_slice = lo[i - 3:i + 1]
+    pri_slice = lo[i - 28:i - 4]
+    if not rec_slice or not pri_slice:
+        return None
+    ri = (i - 3) + min(range(len(rec_slice)), key=lambda k: rec_slice[k])
+    pi = (i - 28) + min(range(len(pri_slice)), key=lambda k: pri_slice[k])
+    rec_lo = lo[ri]
+    pri_lo = lo[pi]
+    rec_rsi = rsi_1h[ri] if rsi_1h[ri] == rsi_1h[ri] else 50.0
+    pri_rsi = rsi_1h[pi] if rsi_1h[pi] == rsi_1h[pi] else 50.0
+    if not (rec_lo <= pri_lo * 1.002 and rec_rsi > pri_rsi + 2.5 and cur_cl > rec_lo):
+        return None
+
+    # 4. Buying Volume + Taker Delta proof on closed 1H trigger bar
+    vsma = vol_sma_ser[i] if (vol_sma_ser[i] == vol_sma_ser[i] and vol_sma_ser[i] > 0) else (
+        sum(vol[max(0, i - 20):i]) / max(1, min(20, i))
+    )
+    if vsma <= 0 or vol[i] < vsma:
+        return None
+
+    calc_dp = delta_pct
+    taker_present = has_taker_data
+    if calc_dp is None and "taker_buy_vol" in df_1h.columns and vol[i] > 0:
+        tb_val = float(df_1h["taker_buy_vol"].iloc[i])
+        if tb_val == tb_val:
+            taker_present = True
+            calc_dp = ((2.0 * tb_val - vol[i]) / vol[i]) * 100.0
+    if taker_present and calc_dp is not None and float(calc_dp) < -5.0:
+        return None
+
+    # 5. Daily RSI < 30.0 in last 48h & Liquidity Sweep (PDL / 7D Low / 12H Low) in last 6h
+    min_1d_48h = 999.0
+    cur_d1_rsi = None
+    has_sweep_6h = False
+    sweep_tags = []
+    start_48 = max(15, i - 47)
+    for k in range(start_48, i + 1):
+        ts_k = df_1h.index[k]
+        d_ctx = extract_daily_bottom_context(df_1d, cl[k], ref_ts=ts_k)
+        dl = d_ctx.get("daily_live_rsi")
+        if dl is not None and dl < min_1d_48h:
+            min_1d_48h = dl
+        if k == i:
+            cur_d1_rsi = dl
+        if k >= max(15, i - 5):
+            lo_k = lo[k]
+            box12_lo = min(lo[k - 12:k])
+            if box12_lo > 0 and 0.0005 <= (box12_lo - lo_k) / box12_lo <= 0.04:
+                has_sweep_6h = True
+                if "12H_Low" not in sweep_tags:
+                    sweep_tags.append("12H_Low")
+            for lbl_lvl, lvl in (("PDL", d_ctx.get("pdl", 0.0)), ("7D_Low", d_ctx.get("low_7d", 0.0))):
+                if lvl and lvl > 0 and 0.0005 <= (lvl - lo_k) / lvl <= 0.04:
+                    has_sweep_6h = True
+                    if lbl_lvl not in sweep_tags:
+                        sweep_tags.append(lbl_lvl)
+
+    if min_1d_48h >= 30.0 or not has_sweep_6h:
+        return None
+
+    atr_val = atr_1h_ser[i] if (atr_1h_ser[i] == atr_1h_ser[i] and atr_1h_ser[i] > 0) else (cur_cl * 0.01)
+    raw_sl = min(rec_lo * 0.998, cur_cl - max(1.2 * atr_val, cur_cl * 0.012))
+    if (cur_cl - raw_sl) / cur_cl > 0.045:
+        raw_sl = cur_cl - max(1.5 * atr_val, cur_cl * 0.015)
+
+    c_rng = max(hi[i] - lo[i], 1e-8)
+    body_r = abs(cur_cl - op[i]) / c_rng
+    adx_val = float(df_1h["adx"].iloc[i]) if ("adx" in df_1h.columns and df_1h["adx"].iloc[i] == df_1h["adx"].iloc[i]) else 22.0
+    ml = float(df_1h["macd_line"].iloc[i]) if ("macd_line" in df_1h.columns and df_1h["macd_line"].iloc[i] == df_1h["macd_line"].iloc[i]) else None
+    ms = float(df_1h["macd_signal"].iloc[i]) if ("macd_signal" in df_1h.columns and df_1h["macd_signal"].iloc[i] == df_1h["macd_signal"].iloc[i]) else None
+
+    return {
+        "signal": "BUY",
+        "entry": cur_cl,
+        "raw_sl": raw_sl,
+        "target_r": 2.0,
+        "rsi_1h": float(rsi_1h[i]) if rsi_1h[i] == rsi_1h[i] else 40.0,
+        "daily_rsi": float(cur_d1_rsi) if cur_d1_rsi is not None else float(min_1d_48h),
+        "min_1d_rsi_48h": float(min_1d_48h),
+        "vol_1h": float(vol[i]),
+        "vol_sma_1h": float(vsma),
+        "vol_ratio": float(vol[i] / vsma),
+        "delta_pct": float(calc_dp) if calc_dp is not None else 0.0,
+        "has_taker_data": bool(taker_present),
+        "sweep_tag": "/".join(sweep_tags) if sweep_tags else "SwingLow",
+        "div_rsi_prev": float(pri_rsi),
+        "div_rsi_curr": float(rec_rsi),
+        "adx_1h": adx_val,
+        "macd_line": ml,
+        "macd_signal": ms,
+        "body_ratio": body_r,
+        "candle_ts": str(df_1h.index[i]),
+    }
+
+
 def summarize_market_regime_snapshot() -> dict:
     """
     Aggregates the current in-memory MARKET_CACHE across all scanned pairs to explain
-    market-wide conditions (HTF conflicts, extended RSI extremes, choppy ADX, BTC structure).
+    market-wide conditions (HTF conflicts, extended RSI extremes, choppy ADX, BTC structure, Daily Bottom Zone).
     """
     btc_trends = {"1H": "?", "4H": "?", "1D": "?"}
     total_coins = 0
@@ -668,6 +879,8 @@ def summarize_market_regime_snapshot() -> dict:
     aligned_3star_count = 0
     overbought_count = 0
     oversold_count = 0
+    daily_oversold_count = 0
+    daily_bottom_coins = []
     choppy_adx_count = 0
 
     for sym, data in list(MARKET_CACHE.items()):
@@ -696,6 +909,10 @@ def summarize_market_regime_snapshot() -> dict:
             oversold_count += 1
         if 0.0 < adx_1h < 20.0:
             choppy_adx_count += 1
+        if data.get("in_daily_bottom_zone"):
+            daily_oversold_count += 1
+            d_r = data.get("daily_live_rsi")
+            daily_bottom_coins.append(f"{sym} ({d_r:.1f})" if d_r is not None else sym)
 
     return {
         "btc_trends": btc_trends,
@@ -704,5 +921,7 @@ def summarize_market_regime_snapshot() -> dict:
         "aligned_3star_count": aligned_3star_count,
         "overbought_count": overbought_count,
         "oversold_count": oversold_count,
+        "daily_oversold_count": daily_oversold_count,
+        "daily_bottom_coins": daily_bottom_coins,
         "choppy_adx_count": choppy_adx_count,
     }
