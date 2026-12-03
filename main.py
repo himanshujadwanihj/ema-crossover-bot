@@ -2120,6 +2120,7 @@ async def main_loop():
 
                         commodities_set = {"XAU/USDT", "XAUT/USDT", "XAG/USDT", "NATGAS/USDT", "CL/USDT", "BZ/USDT", "OIL/USDT"}
 
+                        from fetcher import is_non_crypto_futures_symbol
                         if not is_weekend:
                             # Mon - Fri: ONLY Top 25 Crypto + Commodities + US Equities
                             # User Directive: PAXG is strictly stopped / blocked. Gold trading is strictly XAUUSDT.
@@ -2127,8 +2128,7 @@ async def main_loop():
                                 sym for sym in all_futures_pairs
                                 if sym not in stock_symbols_set
                                 and sym not in commodities_set
-                                and "PAXG" not in sym.upper()
-                                and not any(sym.startswith(s) for s in ["XAU", "XAG", "NATGAS", "CL", "SOXL", "SOXS", "SKHY", "KORU", "SPCX"])
+                                and not is_non_crypto_futures_symbol(sym)
                             ][:25]
                             active_pairs = list(dict.fromkeys(top_25_crypto + COMMODITIES_LIST + US_STOCKS_LIST))
                         else:
@@ -2137,8 +2137,7 @@ async def main_loop():
                             active_pairs = [
                                 sym for sym in all_futures_pairs
                                 if sym not in weekend_blocked
-                                and "PAXG" not in sym.upper()
-                                and not any(sym.startswith(s) for s in ["XAU", "XAG", "NATGAS", "CL", "OIL", "SOXL", "SOXS", "SKHY", "KORU", "SPCX", "SPY", "QQQ"])
+                                and not is_non_crypto_futures_symbol(sym)
                             ]
                             # Explicitly ensure BTC and ETH are scanned on weekends
                             for major in ["BTC/USDT", "ETH/USDT"]:

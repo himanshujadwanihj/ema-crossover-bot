@@ -473,12 +473,14 @@ def is_allowed_trading_asset(symbol: str) -> bool:
     if len(base) > 3 and base.endswith("B") and base[:-1] in us_stock_set:
         return False
 
-    # 3. Top 25 Crypto Coins by 24h Volume
+    # 3. Top 25 Crypto Coins by 24h Volume (strictly excluding non-crypto/TradFi/stable tokens first)
     try:
-        from fetcher import get_top_pairs_by_volume
-        top_25 = get_top_pairs_by_volume(top_n=25)
+        from fetcher import get_top_pairs_by_volume, is_non_crypto_futures_symbol
+        top_raw = get_top_pairs_by_volume(top_n=60)
+        top_25 = [s for s in top_raw if not is_non_crypto_futures_symbol(s)][:25]
         top_25_clean = {s.upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0] for s in top_25}
-        if clean in top_25_clean:
+        top_25_shark = {to_shark_symbol(s) for s in top_25}
+        if clean in top_25_clean or to_shark_symbol(clean) in top_25_shark:
             return True
     except Exception:
         pass
