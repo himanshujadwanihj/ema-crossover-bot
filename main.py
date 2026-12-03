@@ -472,26 +472,53 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     if df_15m is not None and len(df_15m) >= 3:
                         choch_bullish = bool(df_15m['high'].iloc[-1] >= df_15m['high'].iloc[-2])
                         choch_bearish = bool(df_15m['low'].iloc[-1] <= df_15m['low'].iloc[-2])
+                    # Stricter closed-bar 15M CHoCH required for crypto bottom sweep reclaims
+                    crypto_bottom_choch = bool(
+                        df_15m is not None and len(df_15m) >= 5
+                        and df_15m['close'].iloc[-2] > df_15m['open'].iloc[-2]
+                        and df_15m['close'].iloc[-2] > df_15m['high'].iloc[-3]
+                    )
 
                     # ─────────────────────────────────────────────────────────────
                     # DUAL ENGINE: BRANCH A — SFP / LIQUIDITY SWEEP REVERSAL ENGINE
-                    # Disabled across ALL crypto per 120d/41d backtest (-41R BTC/ETH, -30R Alts); Commodities only.
+                    # Commodities keep full Bear/Bull Trap; Crypto allows Bottom Bear-Trap BUY ONLY with
+                    # strict green upper-40% reclaim + 15M closed CHoCH + CVD (+ capitulation Vol>=1.3x & RSI<=30 if HTF bearish).
                     # ─────────────────────────────────────────────────────────────
-                    if is_valid_consolidation and is_commodity_symbol(symbol):
-                        # 1. BEAR TRAP REVERSAL (Support Sweep + Reclaim -> BUY):
+                    from config import is_allowed_trading_asset
+                    is_comm_trap = is_commodity_symbol(symbol)
+                    h4_tr_sq = str(tf_states.get("4H", "")).lower()
+                    d1_tr_sq = str(tf_states.get("1D", "")).lower()
+                    has_htf_bull_support = (h4_tr_sq == "bullish" or d1_tr_sq == "bullish")
+                    is_crypto_bottom_eligible = (not is_comm_trap) and is_allowed_trading_asset(symbol)
+                    is_valid_trap_box = is_valid_consolidation or (is_crypto_bottom_eligible and 0.006 <= range_width_pct <= 0.120)
+                    if is_valid_trap_box and (is_comm_trap or is_crypto_bottom_eligible):
+                        # 1. BEAR TRAP REVERSAL (Bottom Support Sweep + Reclaim -> BUY):
                         if c_low < range_low:
                             sweep_depth_pct = ((range_low - c_low) / range_low) * 100.0
                             is_reclaimed = c_close >= (range_low * 0.999)
-                            # Rules: Sweep depth <= 2.0% (not a bloodbath), candle range <= 2.5*ATR, lower wick >= 35%, RSI < 42.0 (oversold sellers trap), 15M CHoCH
-                            if (sweep_depth_pct <= 2.0 and c_range <= (2.5 * atr_1h) and 
-                                is_reclaimed and lower_wick_ratio >= 0.35 and sq_rsi < 42.0 and choch_bullish):
+                            if is_comm_trap:
+                                trap_buy_ok = (
+                                    sweep_depth_pct <= 2.0 and c_range <= (2.5 * atr_1h)
+                                    and is_reclaimed and lower_wick_ratio >= 0.35 and sq_rsi < 42.0 and choch_bullish
+                                )
+                            else:
+                                is_strong_green_reclaim = (c_close > c_open) and (c_close >= c_low + 0.60 * c_range)
+                                bottom_rsi_ok = (sq_rsi < 38.0) if has_htf_bull_support else (
+                                    sq_rsi <= 30.0 and vol_20_sma > 0 and breakout_vol >= (1.3 * vol_20_sma)
+                                )
+                                trap_buy_ok = (
+                                    0.05 <= sweep_depth_pct <= 2.5 and c_range <= (2.5 * atr_1h)
+                                    and is_reclaimed and is_strong_green_reclaim
+                                    and lower_wick_ratio >= 0.40 and bottom_rsi_ok and crypto_bottom_choch
+                                )
+                            if trap_buy_ok:
                                 sq_signal = 'BUY'
                                 is_trap_reversal = True
                                 trap_direction = 'BEAR_TRAP'
                                 logger.info(f"🎯 DETECTED 1H BEAR TRAP: {symbol} swept {sweep_depth_pct:.2f}% below support, reclaimed with {lower_wick_ratio:.1%} lower wick (RSI {sq_rsi:.1f}). BUY Reversal Activated!")
 
-                        # 2. BULL TRAP REVERSAL (Resistance Sweep + Rejection -> SELL):
-                        elif c_high > range_high and not sq_signal:
+                        # 2. BULL TRAP REVERSAL (Resistance Sweep + Rejection -> SELL, Commodities only per backtest):
+                        elif is_comm_trap and is_valid_consolidation and c_high > range_high and not sq_signal:
                             sweep_depth_pct = ((c_high - range_high) / range_high) * 100.0
                             is_rejected = c_close <= (range_high * 1.001)
                             # Rules: Sweep depth <= 2.0%, candle range <= 2.5*ATR, upper wick >= 35%, RSI > 58.0 (overbought buyers trap), 15M CHoCH
@@ -618,7 +645,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                     if sq_signal:
                         from market_cache import is_btc_safe_for_altcoins
-                        is_safe, btc_reason = is_btc_safe_for_altcoins(sq_signal, symbol, tf_data)
+                        is_safe, btc_reason = is_btc_safe_for_altcoins(
+                            sq_signal,
+                            symbol,
+                            tf_data,
+                            is_bottom_reversal=bool(is_trap_reversal and sq_signal == "BUY"),
+                        )
                         if not is_safe:
                             logger.info(f"FILTERED 1H SIGNAL: {symbol} {sq_signal} rejected by BTC Micro-Gate ({btc_reason}).")
                             sq_signal = None
@@ -798,93 +830,189 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                     h1_tr_rc = str(tf_states.get("1H", "")).lower()
                     h4_tr_rc = str(tf_states.get("4H", "")).lower()
-                    rc_signal = None
+                    c15_range_rc = max(c15_high - c15_low, 1e-8)
+                    lower_wick_15 = (min(c15_open, c15_close) - c15_low) / c15_range_rc
+                    upper_wick_15 = (c15_high - max(c15_open, c15_close)) / c15_range_rc
+                    vol_ratio_15 = (c15_vol / vol_sma_15) if vol_sma_15 > 0 else 0.0
+                    is_clean_cascade_shock = bool(in_crypto_shock and shock_ctx and shock_ctx.get("is_clean_cascade"))
+                    shock_dir_rc = str(shock_ctx.get("direction") or "").upper() if shock_ctx else ""
 
-                    if adx_1h_rc >= 22.0 and vol_sma_15 > 0 and c15_vol >= (1.8 * vol_sma_15) and body_15 >= 0.50:
-                        if c15_close > (d15_hi * 1.001) and h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and rsi_15_rc <= 72.0:
+                    rc_signal = None
+                    if adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8 and body_15 >= 0.50:
+                        buy_htf_ok = (h1_tr_rc == "bullish") and (
+                            h4_tr_rc == "bullish" or (is_clean_cascade_shock and shock_dir_rc == "BUY" and adx_1h_rc >= 25.0)
+                        )
+                        sell_htf_ok = (h1_tr_rc == "bearish") and (
+                            h4_tr_rc == "bearish" or (is_clean_cascade_shock and shock_dir_rc == "SELL" and adx_1h_rc >= 25.0)
+                        )
+                        if c15_close > (d15_hi * 1.001) and buy_htf_ok:
                             rc_signal = "BUY"
-                        elif c15_close < (d15_lo * 0.999) and h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and rsi_15_rc >= 28.0:
+                        elif c15_close < (d15_lo * 0.999) and sell_htf_ok:
                             rc_signal = "SELL"
 
                     if rc_signal and in_crypto_shock:
-                        if not shock_ctx.get("is_clean_cascade"):
+                        if not is_clean_cascade_shock:
                             logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — BTC shock is two-sided whipsaw.")
                             rc_signal = None
-                        elif shock_ctx.get("direction") and rc_signal != shock_ctx.get("direction"):
-                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — opposes BTC shock cascade ({shock_ctx.get('direction')}).")
+                        elif shock_dir_rc and rc_signal != shock_dir_rc:
+                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — opposes BTC shock cascade ({shock_dir_rc}).")
                             rc_signal = None
 
                     if rc_signal:
-                        from market_cache import is_btc_safe_for_altcoins
-                        is_btc_ok, btc_rc_reason = is_btc_safe_for_altcoins(rc_signal, symbol, tf_data)
+                        from signal_analyser import analyse_signal
+                        from market_cache import validate_runaway_chase, is_btc_safe_for_altcoins, is_commodity_symbol as _is_comm_rc
+                        from fetcher import fetch_futures_microstructure_async
+
+                        aligned_rc = sum(
+                            1 for t in ["1H", "4H", "1D", "1W"]
+                            if tf_states.get(t, "neutral").lower() == ("bullish" if rc_signal == "BUY" else "bearish")
+                        )
+                        macd_line_rc = float(df_15m_ind['macd_line'].iloc[-2]) if 'macd_line' in df_15m_ind and not pd.isna(df_15m_ind['macd_line'].iloc[-2]) else None
+                        macd_sig_rc = float(df_15m_ind['macd_signal'].iloc[-2]) if 'macd_signal' in df_15m_ind and not pd.isna(df_15m_ind['macd_signal'].iloc[-2]) else None
+                        rc_analysis = analyse_signal(
+                            symbol=symbol,
+                            signal=rc_signal,
+                            rsi=rsi_15_rc,
+                            adx=adx_1h_rc,
+                            volume=c15_vol,
+                            volume_sma=vol_sma_15,
+                            macd_line=macd_line_rc,
+                            macd_signal_val=macd_sig_rc,
+                            body_ratio=body_15,
+                            aligned_count=aligned_rc,
+                            tf_label="15M",
+                            cross_type="⚡ 15M Runaway Chase",
+                        )
+                        rc_score = int(rc_analysis.get("score", 0))
+                        rc_non_rsi = rc_score - int((rc_analysis.get("components") or {}).get("rsi", 0))
+                        rc_ok, rc_reason = validate_runaway_chase(
+                            rc_signal,
+                            rsi_15_rc,
+                            body_ratio=body_15,
+                            upper_wick=upper_wick_15,
+                            lower_wick=lower_wick_15,
+                            vol_ratio=vol_ratio_15,
+                            adx_1h=adx_1h_rc,
+                            analysis_score=rc_score,
+                            non_rsi_score=rc_non_rsi,
+                        )
+                        if not rc_ok:
+                            logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {rc_reason}")
+                            rc_signal = None
+
+                    if rc_signal:
+                        is_cascade_chaser = bool((is_clean_cascade_shock and rc_signal == shock_dir_rc) or rc_non_rsi >= 52)
+                        is_btc_ok, btc_rc_reason = is_btc_safe_for_altcoins(
+                            rc_signal,
+                            symbol,
+                            tf_data,
+                            is_cascade_chaser=is_cascade_chaser,
+                        )
                         candle_15_ts = str(df_15m_rc.index[-2])
                         unique_rc_key = f"15M_RunawayChase_{rc_signal}_{candle_15_ts}"
                         if is_btc_ok and not is_already_sent(symbol, unique_rc_key, rc_signal, candle_15_ts):
-                            target_r = 2.2
-                            live_15m_close = float(df_15m_rc['close'].iloc[-1])
-                            if rc_signal == "BUY":
-                                raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
-                            else:
-                                raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
-                            from indicators import clamp_sl_to_asset_bounds
-                            entry = round_price(symbol, raw_entry)
-                            raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
-                            sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
-                            risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
-                            tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
-                            tp2 = tp1
-                            cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
+                            micro_rc = await fetch_futures_microstructure_async(session, symbol, rc_signal, df=df_15m_rc, closed_only=True)
+                            cvd_rc_ok = (micro_rc.get("cvd_metrics") or {}).get("is_aligned", True)
+                            funding_rc = float(micro_rc.get("funding_pct", 0.0))
+                            funding_rc_ok = True
+                            if not _is_comm_rc(symbol):
+                                if rc_signal == "SELL" and funding_rc <= -0.040:
+                                    funding_rc_ok = False
+                                    logger.info(f"FILTERED 15M RUNAWAY {symbol} SELL — overcrowded short funding ({funding_rc:+.4f}%).")
+                                elif rc_signal == "BUY" and funding_rc >= 0.050:
+                                    funding_rc_ok = False
+                                    logger.info(f"FILTERED 15M RUNAWAY {symbol} BUY — overcrowded long funding ({funding_rc:+.4f}%).")
+                            if not cvd_rc_ok:
+                                logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — 15M CVD divergence (orderflow unaligned).")
 
-                            from telegram_bot import queue_alert
-                            rc_queued = await queue_alert(
-                                symbol=symbol,
-                                tf_label="15M",
-                                signal=rc_signal,
-                                entry=entry,
-                                sl=sl,
-                                tp=tp1,
-                                tf_states=tf_states,
-                                cross_type=cross_type_rc,
-                                candle_time=candle_15_ts,
-                                macro_struct=macro_struct,
-                                tp1=tp1, tp2=tp2,
-                                rr1=target_r, rr2=target_r,
-                                lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
-                                tf_data=tf_data,
-                                is_special_list=(symbol in SPECIAL_LIST),
-                                rsi=rsi_15_rc,
-                                adx=adx_1h_rc,
-                                is_runaway_chase=True,
-                            )
-                            if rc_queued:
-                                mark_sent(symbol, unique_rc_key, rc_signal, candle_15_ts, entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r)
-                                set_coin_cooldown(symbol, "15M_RUNAWAY")
-                                aligned_rc = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == ("bullish" if rc_signal == "BUY" else "bearish"))
-                                rc_candidate = {
-                                    "symbol": symbol,
-                                    "signal": rc_signal,
-                                    "entry": entry,
-                                    "sl": sl,
-                                    "tp1": tp1,
-                                    "tp2": tp2,
-                                    "tp": tp1,
-                                    "target_r": target_r,
-                                    "aligned_count": max(aligned_rc, 2),
-                                    "is_3_htf_aligned": aligned_rc >= 3,
-                                    "is_30m_early": False,
-                                    "is_special": (symbol in SPECIAL_LIST),
-                                    "is_runaway_chase": True,
-                                    "unique_key": unique_rc_key,
-                                    "candle_ts": candle_15_ts,
-                                    "rr2": target_r,
-                                    "rsi": rsi_15_rc,
-                                    "adx": adx_1h_rc,
-                                    "tf_label": "15M",
-                                    "cross_type": cross_type_rc,
-                                }
-                                logger.info(f"⚡ 15M 8H-BREAKOUT RUNAWAY CHASE TRIGGERED: {symbol} [{rc_signal}] @ {entry} SL={sl} TP={tp1} (ADX={adx_1h_rc:.1f}, Vol={c15_vol/vol_sma_15:.1f}x)")
+                            if cvd_rc_ok and funding_rc_ok:
+                                target_r = 2.2
+                                live_15m_close = float(df_15m_rc['close'].iloc[-1])
+                                if rc_signal == "BUY":
+                                    raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
+                                else:
+                                    raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
+                                from indicators import clamp_sl_to_asset_bounds
+                                entry = round_price(symbol, raw_entry)
+                                raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
+                                sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
+                                risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
+                                tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
+                                tp2 = tp1
+                                cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
+
+                                from telegram_bot import queue_alert
+                                rc_queued = await queue_alert(
+                                    symbol=symbol,
+                                    tf_label="15M",
+                                    signal=rc_signal,
+                                    entry=entry,
+                                    sl=sl,
+                                    tp=tp1,
+                                    tf_states=tf_states,
+                                    cross_type=cross_type_rc,
+                                    candle_time=candle_15_ts,
+                                    macro_struct=macro_struct,
+                                    tp1=tp1, tp2=tp2,
+                                    rr1=target_r, rr2=target_r,
+                                    lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
+                                    tf_data=tf_data,
+                                    is_special_list=(symbol in SPECIAL_LIST),
+                                    rsi=rsi_15_rc,
+                                    adx=adx_1h_rc,
+                                    volume=c15_vol,
+                                    volume_sma=vol_sma_15,
+                                    macd_line=macd_line_rc,
+                                    macd_signal_val=macd_sig_rc,
+                                    body_ratio=body_15,
+                                    upper_wick_ratio=upper_wick_15,
+                                    lower_wick_ratio=lower_wick_15,
+                                    vol_ratio=vol_ratio_15,
+                                    non_rsi_score=rc_non_rsi,
+                                    analysis=rc_analysis,
+                                    is_runaway_chase=True,
+                                )
+                                if rc_queued:
+                                    mark_sent(symbol, unique_rc_key, rc_signal, candle_15_ts, entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r)
+                                    set_coin_cooldown(symbol, "15M_RUNAWAY")
+                                    rc_candidate = {
+                                        "symbol": symbol,
+                                        "signal": rc_signal,
+                                        "entry": entry,
+                                        "sl": sl,
+                                        "tp1": tp1,
+                                        "tp2": tp2,
+                                        "tp": tp1,
+                                        "target_r": target_r,
+                                        "aligned_count": max(aligned_rc, 2),
+                                        "is_3_htf_aligned": aligned_rc >= 3,
+                                        "is_30m_early": False,
+                                        "is_special": (symbol in SPECIAL_LIST),
+                                        "is_runaway_chase": True,
+                                        "unique_key": unique_rc_key,
+                                        "candle_ts": candle_15_ts,
+                                        "rr2": target_r,
+                                        "rsi": rsi_15_rc,
+                                        "adx": adx_1h_rc,
+                                        "volume": c15_vol,
+                                        "volume_sma": vol_sma_15,
+                                        "macd_line": macd_line_rc,
+                                        "macd_signal_val": macd_sig_rc,
+                                        "body_ratio": body_15,
+                                        "upper_wick_ratio": upper_wick_15,
+                                        "lower_wick_ratio": lower_wick_15,
+                                        "vol_ratio": vol_ratio_15,
+                                        "non_rsi_score": rc_non_rsi,
+                                        "quality_score": rc_score,
+                                        "analysis": rc_analysis,
+                                        "funding_pct": funding_rc,
+                                        "tf_states": tf_states,
+                                        "tf_label": "15M",
+                                        "cross_type": cross_type_rc,
+                                    }
+                                    logger.info(f"⚡ 15M 8H-BREAKOUT RUNAWAY CHASE TRIGGERED: {symbol} [{rc_signal}] @ {entry} SL={sl} TP={tp1} (ADX={adx_1h_rc:.1f}, Vol={vol_ratio_15:.1f}x, AI={rc_score})")
                         elif not is_btc_ok:
-                            logger.debug(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {btc_rc_reason}")
+                            logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {btc_rc_reason}")
             except Exception as e_rc:
                 logger.warning(f"15M runaway chase engine error for {symbol}: {e_rc}", exc_info=True)
 
@@ -2020,16 +2148,54 @@ async def main_loop():
 
                                 # USER DIRECTIVE: 15M 8H-Breakout Runaway Chase (Wide 1H ATR SL, 2.2R)
                                 if c.get("is_runaway_chase"):
+                                    from market_cache import validate_runaway_chase
+                                    from signal_analyser import analyse_signal
+                                    f_rsi_rc = None
                                     if rsi is not None:
                                         try:
-                                            f_rsi = float(rsi)
-                                            if sig == "BUY" and f_rsi > 72.0:
-                                                return False, f"Runaway BUY RSI {f_rsi:.1f} > 72.0 (Exhausted)."
-                                            elif sig == "SELL" and f_rsi < 28.0:
-                                                return False, f"Runaway SELL RSI {f_rsi:.1f} < 28.0 (Exhausted)."
+                                            f_rsi_rc = float(rsi)
                                         except (ValueError, TypeError):
                                             pass
-                                    return True, "Eligible (15M 8H-Breakout Runaway Chase + 1H/4H/BTC + Wide ATR SL)"
+                                    rc_pre = c.get("analysis")
+                                    if not (isinstance(rc_pre, dict) and "score" in rc_pre):
+                                        rc_pre = analyse_signal(
+                                            symbol=sym,
+                                            signal=sig,
+                                            rsi=f_rsi_rc,
+                                            adx=c.get("adx"),
+                                            volume=c.get("volume"),
+                                            volume_sma=c.get("volume_sma"),
+                                            macd_line=c.get("macd_line"),
+                                            macd_signal_val=c.get("macd_signal_val"),
+                                            body_ratio=c.get("body_ratio"),
+                                            aligned_count=stars,
+                                            tf_label=c.get("tf_label", "15M"),
+                                            cross_type=c.get("cross_type", ""),
+                                        )
+                                        c["analysis"] = rc_pre
+                                    rc_tot = int(rc_pre.get("score", 0))
+                                    rc_non_rsi = int(c.get("non_rsi_score") if c.get("non_rsi_score") is not None else (rc_tot - int((rc_pre.get("components") or {}).get("rsi", 0))))
+                                    rc_ok, rc_reason = validate_runaway_chase(
+                                        sig,
+                                        f_rsi_rc,
+                                        body_ratio=c.get("body_ratio"),
+                                        upper_wick=c.get("upper_wick_ratio"),
+                                        lower_wick=c.get("lower_wick_ratio"),
+                                        vol_ratio=c.get("vol_ratio"),
+                                        adx_1h=float(c.get("adx")) if c.get("adx") is not None else None,
+                                        analysis_score=rc_tot,
+                                        non_rsi_score=rc_non_rsi,
+                                    )
+                                    if not rc_ok:
+                                        return False, rc_reason
+                                    from market_cache import is_commodity_symbol as _is_comm_rc_el
+                                    if not _is_comm_rc_el(sym) and c.get("funding_pct") is not None:
+                                        f_pct = float(c.get("funding_pct"))
+                                        if sig == "SELL" and f_pct <= -0.040:
+                                            return False, f"Runaway SELL funding negative ({f_pct:+.4f}%) — Short Squeeze risk."
+                                        if sig == "BUY" and f_pct >= 0.050:
+                                            return False, f"Runaway BUY funding positive ({f_pct:+.4f}%) — Long Liquidation risk."
+                                    return True, f"Eligible ({rc_reason} + 1H/HTF/CVD/Funding + Wide ATR SL)"
 
                                 # 30M Crossovers have negative expectancy in backtest (PF 0.85-0.95 vs 1H PF 1.65) -> signal only
                                 if str(c.get("tf_label", "")).upper() == "30M" or c.get("is_30m_early"):
