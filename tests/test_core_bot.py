@@ -1667,6 +1667,185 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rc_cands, "Expected 15M Runaway Chase SELL during BTC clean cascade shock")
             self.assertEqual(rc_cands[0]["signal"], "SELL")
 
+    async def test_chaser_taker_delta_climax_htf_room_and_orderbook_walls(self):
+        """
+        Verifies Upgrades 1, 2, 3A & 3B on Runaway Chase:
+        1) Trigger-candle taker delta dominance rejects Cautious/counter-delta flips.
+        2) Climax volume absorption (high vol + weak body or absorbed delta) rejects chase.
+        3) HTF 4H/1D swing pivot clearance blocks shorting/buying right into a nearby wall.
+        4) Binance L2 orderbook wall detector blocks nearby heavy bid/ask walls symmetrically.
+        5) End-to-end process_symbol_async honors orderbook blocking and attaches delta metadata.
+        """
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import asyncio
+        from datetime import datetime, timezone, timedelta
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import fetcher as ft
+        import main as bot_main
+
+        # 1. Trigger-candle taker delta dominance in calculate_cvd_metrics + validate_runaway_chase
+        idx = pd.date_range(end=datetime.now(timezone.utc) + timedelta(minutes=5), periods=10, freq="15min", tz="UTC")
+        df_cvd = pd.DataFrame({
+            "open": np.full(10, 100.0),
+            "high": np.full(10, 100.5),
+            "low": np.full(10, 99.0),
+            "close": np.linspace(100.0, 97.5, 10),
+            "volume": np.full(10, 1000.0),
+            # Prior bars heavy sell (taker_buy = 200 -> -60%), but closed bar [-2] flipped to buyer heavy (650 -> +30%)
+            "taker_buy_vol": [200.0] * 8 + [650.0, 500.0],
+        }, index=idx)
+        m_cautious = ft.calculate_cvd_metrics(df_cvd, signal="SELL", closed_only=True)
+        self.assertTrue(m_cautious["has_taker_data"])
+        self.assertGreater(m_cautious["delta_pct"], 0.0)
+
+        ok_weak, r_weak = mc.validate_runaway_chase(
+            "SELL", rsi=19.0, body_ratio=0.75, lower_wick=0.10, vol_ratio=2.3, adx_1h=28.0,
+            analysis_score=70, non_rsi_score=58,
+            delta_pct=m_cautious["delta_pct"], has_taker_data=True, cvd_aligned=m_cautious["is_aligned"],
+        )
+        self.assertFalse(ok_weak, "Positive delta on closed trigger bar must reject SELL chase")
+        self.assertIn("delta weak", r_weak)
+
+        ok_dom, _ = mc.validate_runaway_chase(
+            "SELL", rsi=19.0, body_ratio=0.75, lower_wick=0.10, vol_ratio=2.3, adx_1h=28.0,
+            analysis_score=70, non_rsi_score=58,
+            delta_pct=-24.0, has_taker_data=True, cvd_aligned=True,
+        )
+        self.assertTrue(ok_dom)
+
+        ok_buy_weak, _ = mc.validate_runaway_chase(
+            "BUY", rsi=79.0, body_ratio=0.75, upper_wick=0.10, vol_ratio=2.3, adx_1h=28.0,
+            analysis_score=70, non_rsi_score=58,
+            delta_pct=4.0, has_taker_data=True, cvd_aligned=True,
+        )
+        self.assertFalse(ok_buy_weak, "Weak +4% delta (< +8%) must reject BUY chase")
+
+        # 2. Climax exhaustion / hidden absorption guard
+        ok_climax_body, r_climax_body = mc.validate_runaway_chase(
+            "SELL", rsi=21.0, body_ratio=0.55, lower_wick=0.15, vol_ratio=4.6, adx_1h=29.0,
+            analysis_score=70, non_rsi_score=58,
+        )
+        self.assertFalse(ok_climax_body, r_climax_body)
+        self.assertIn("climax volume", r_climax_body)
+
+        ok_climax_abs, r_climax_abs = mc.validate_runaway_chase(
+            "SELL", rsi=21.0, body_ratio=0.72, lower_wick=0.10, vol_ratio=3.8, adx_1h=29.0,
+            analysis_score=70, non_rsi_score=58,
+            delta_pct=-9.5, has_taker_data=True, cvd_aligned=True,
+        )
+        self.assertFalse(ok_climax_abs, r_climax_abs)
+        self.assertIn("absorbed", r_climax_abs)
+
+        # 3. HTF 4H/1D pivot clearance check (Upgrade 3A)
+        idx_4h = pd.date_range(end=datetime.now(timezone.utc) + timedelta(hours=2), periods=25, freq="4h", tz="UTC")
+        lows_4h = np.full(25, 102.0)
+        highs_4h = np.full(25, 105.0)
+        lows_4h[12] = 99.4   # clear 5-bar pivot low (bars 10..14)
+        highs_4h[18] = 108.4 # clear 5-bar pivot high (bars 16..20)
+        df_4h = pd.DataFrame({
+            "open": np.full(25, 103.0), "high": highs_4h, "low": lows_4h,
+            "close": np.full(25, 103.0), "volume": np.full(25, 1000.0),
+        }, index=idx_4h)
+
+        room_blk, reason_blk, _ = mc.check_htf_room_to_move("SELL", 99.8, 101.2, {"4H": df_4h}, min_clearance_r=0.85)
+        self.assertFalse(room_blk, "Shorting 0.4 above 99.4 4H pivot with 1.4 SL (0.29R room) must block")
+        self.assertIn("4H swing support", reason_blk)
+
+        room_broke, _, _ = mc.check_htf_room_to_move("SELL", 98.9, 100.3, {"4H": df_4h}, min_clearance_r=0.85)
+        self.assertTrue(room_broke, "Breakdown already below 99.4 4H pivot should be allowed (open air)")
+
+        room_buy_blk, reason_buy_blk, _ = mc.check_htf_room_to_move("BUY", 108.0, 106.5, {"4H": df_4h}, min_clearance_r=0.85)
+        self.assertFalse(room_buy_blk, "Longing right below 108.4 4H pivot resistance must block")
+        self.assertIn("4H swing resistance", reason_buy_blk)
+
+        # 4. L2 Orderbook wall evaluation (Upgrade 3B)
+        normal_bids = [[99.9 - i * 0.1, 100.0] for i in range(25)]  # ~$10k per level
+        normal_asks = [[100.1 + i * 0.1, 100.0] for i in range(25)]
+        ob_clear = ft.evaluate_orderbook_wall(normal_bids, normal_asks, entry_price=100.0, sl_price=101.5, signal="SELL")
+        self.assertTrue(ob_clear["available"])
+        self.assertFalse(ob_clear["wall_blocking"])
+
+        wall_bids = list(normal_bids)
+        wall_bids[4] = [99.5, 2500.0]  # ~$248k wall (25x median) at 0.33R below entry
+        ob_wall = ft.evaluate_orderbook_wall(wall_bids, normal_asks, entry_price=100.0, sl_price=101.5, signal="SELL")
+        self.assertTrue(ob_wall["wall_blocking"], ob_wall)
+        self.assertIn("Bid Support Wall", ob_wall["reason"])
+
+        wall_asks = list(normal_asks)
+        wall_asks[4] = [100.5, 2500.0]  # Ask wall at 0.33R above entry
+        ob_ask_wall = ft.evaluate_orderbook_wall(normal_bids, wall_asks, entry_price=100.0, sl_price=98.5, signal="BUY")
+        self.assertTrue(ob_ask_wall["wall_blocking"], ob_ask_wall)
+        self.assertIn("Ask Resistance Wall", ob_ask_wall["reason"])
+
+        # 5. End-to-end process_symbol_async Runaway Chase respects orderbook block and attaches taker delta
+        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        idx_1h_dn = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+        dn_1h = np.linspace(120.0, 96.0, 60)
+        df_1h_dn = pd.DataFrame({
+            "open": dn_1h + 0.3, "high": dn_1h + 0.6, "low": dn_1h - 0.5, "close": dn_1h, "volume": np.full(60, 1200.0),
+        }, index=idx_1h_dn)
+        idx_15_dn = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        closes_rc = np.full(40, 100.0)
+        opens_rc = np.full(40, 100.1)
+        highs_rc = np.full(40, 100.5)
+        lows_rc = np.full(40, 99.6)
+        vols_rc = np.full(40, 500.0)
+        taker_rc = np.full(40, 220.0)
+        opens_rc[-2], highs_rc[-2], lows_rc[-2], closes_rc[-2], vols_rc[-2], taker_rc[-2] = 99.7, 99.8, 97.9, 98.0, 1400.0, 350.0  # 2.8x vol (<3.5 climax), -50% delta
+        opens_rc[-1], highs_rc[-1], lows_rc[-1], closes_rc[-1], vols_rc[-1], taker_rc[-1] = 98.0, 98.1, 97.7, 97.8, 800.0, 300.0
+        df_15_dn = pd.DataFrame({
+            "open": opens_rc, "high": highs_rc, "low": lows_rc, "close": closes_rc,
+            "volume": vols_rc, "taker_buy_vol": taker_rc,
+        }, index=idx_15_dn)
+
+        mc._BTC_PULSE["btc_15m_pumping"] = False
+        mc._BTC_PULSE["btc_15m_dumping"] = True
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("state.is_already_sent", return_value=False), \
+             patch("state.is_coin_on_cooldown", return_value=False), \
+             patch("state.set_coin_cooldown"), \
+             patch("state.mark_sent"), \
+             patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                 "funding_pct": 0.0,
+                 "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": -50.0, "absorption_flag": False},
+             })), \
+             patch("fetcher.fetch_orderbook_depth_async", new=AsyncMock(return_value={"available": True, "wall_blocking": True, "reason": "Test Bid Wall"})), \
+             patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+             patch("indicators.analyze_crossovers", return_value=[]):
+            res_blocked = await bot_main.process_symbol_async(
+                MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+            )
+            self.assertFalse([x for x in (res_blocked or []) if x.get("is_runaway_chase")], "Orderbook wall must block Runaway Chase")
+
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("state.is_already_sent", return_value=False), \
+             patch("state.is_coin_on_cooldown", return_value=False), \
+             patch("state.set_coin_cooldown"), \
+             patch("state.mark_sent"), \
+             patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                 "funding_pct": 0.0,
+                 "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": -50.0, "absorption_flag": False},
+             })), \
+             patch("fetcher.fetch_orderbook_depth_async", new=AsyncMock(return_value={"available": True, "wall_blocking": False, "reason": "Clear"})), \
+             patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+             patch("indicators.analyze_crossovers", return_value=[]):
+            res_pass = await bot_main.process_symbol_async(
+                MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+            )
+            pass_cands = [x for x in (res_pass or []) if x.get("is_runaway_chase")]
+            self.assertTrue(pass_cands)
+            self.assertTrue(pass_cands[0]["has_taker_data"])
+            self.assertAlmostEqual(pass_cands[0]["delta_pct"], -50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

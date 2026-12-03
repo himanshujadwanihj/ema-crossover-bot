@@ -860,8 +860,13 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                     if rc_signal:
                         from signal_analyser import analyse_signal
-                        from market_cache import validate_runaway_chase, is_btc_safe_for_altcoins, is_commodity_symbol as _is_comm_rc
-                        from fetcher import fetch_futures_microstructure_async
+                        from market_cache import (
+                            validate_runaway_chase,
+                            check_htf_room_to_move,
+                            is_btc_safe_for_altcoins,
+                            is_commodity_symbol as _is_comm_rc,
+                        )
+                        from fetcher import fetch_futures_microstructure_async, fetch_orderbook_depth_async
 
                         aligned_rc = sum(
                             1 for t in ["1H", "4H", "1D", "1W"]
@@ -911,34 +916,69 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                         candle_15_ts = str(df_15m_rc.index[-2])
                         unique_rc_key = f"15M_RunawayChase_{rc_signal}_{candle_15_ts}"
                         if is_btc_ok and not is_already_sent(symbol, unique_rc_key, rc_signal, candle_15_ts):
+                            target_r = 2.2
+                            live_15m_close = float(df_15m_rc['close'].iloc[-1])
+                            if rc_signal == "BUY":
+                                raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
+                            else:
+                                raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
+                            from indicators import clamp_sl_to_asset_bounds
+                            entry = round_price(symbol, raw_entry)
+                            raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
+                            sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
+                            risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
+                            tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
+                            tp2 = tp1
+
                             micro_rc = await fetch_futures_microstructure_async(session, symbol, rc_signal, df=df_15m_rc, closed_only=True)
-                            cvd_rc_ok = (micro_rc.get("cvd_metrics") or {}).get("is_aligned", True)
+                            cvd_m_rc = micro_rc.get("cvd_metrics") or {}
+                            cvd_rc_aligned = bool(cvd_m_rc.get("is_aligned", True))
+                            rc_has_taker = bool(cvd_m_rc.get("has_taker_data", False))
+                            rc_delta_pct = cvd_m_rc.get("delta_pct")
+                            rc_abs_flag = bool(cvd_m_rc.get("absorption_flag", False))
+
+                            rc_flow_ok, rc_flow_reason = validate_runaway_chase(
+                                rc_signal,
+                                rsi_15_rc,
+                                body_ratio=body_15,
+                                upper_wick=upper_wick_15,
+                                lower_wick=lower_wick_15,
+                                vol_ratio=vol_ratio_15,
+                                adx_1h=adx_1h_rc,
+                                analysis_score=rc_score,
+                                non_rsi_score=rc_non_rsi,
+                                delta_pct=rc_delta_pct,
+                                has_taker_data=rc_has_taker,
+                                cvd_aligned=cvd_rc_aligned,
+                                absorption_flag=rc_abs_flag,
+                            )
+                            if not rc_flow_ok:
+                                logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {rc_flow_reason}")
+
                             funding_rc = float(micro_rc.get("funding_pct", 0.0))
                             funding_rc_ok = True
-                            if not _is_comm_rc(symbol):
+                            if rc_flow_ok and not _is_comm_rc(symbol):
                                 if rc_signal == "SELL" and funding_rc <= -0.040:
                                     funding_rc_ok = False
                                     logger.info(f"FILTERED 15M RUNAWAY {symbol} SELL — overcrowded short funding ({funding_rc:+.4f}%).")
                                 elif rc_signal == "BUY" and funding_rc >= 0.050:
                                     funding_rc_ok = False
                                     logger.info(f"FILTERED 15M RUNAWAY {symbol} BUY — overcrowded long funding ({funding_rc:+.4f}%).")
-                            if not cvd_rc_ok:
-                                logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — 15M CVD divergence (orderflow unaligned).")
 
-                            if cvd_rc_ok and funding_rc_ok:
-                                target_r = 2.2
-                                live_15m_close = float(df_15m_rc['close'].iloc[-1])
-                                if rc_signal == "BUY":
-                                    raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
+                            room_ok, room_reason = True, ""
+                            ob_res = {"wall_blocking": False, "reason": ""}
+                            if rc_flow_ok and funding_rc_ok:
+                                room_ok, room_reason, _ = check_htf_room_to_move(
+                                    rc_signal, entry, sl, tf_data, min_clearance_r=0.85
+                                )
+                                if not room_ok:
+                                    logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {room_reason}")
                                 else:
-                                    raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
-                                from indicators import clamp_sl_to_asset_bounds
-                                entry = round_price(symbol, raw_entry)
-                                raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
-                                sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
-                                risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
-                                tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
-                                tp2 = tp1
+                                    ob_res = await fetch_orderbook_depth_async(session, symbol, entry, sl, rc_signal)
+                                    if ob_res.get("wall_blocking"):
+                                        logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {ob_res.get('reason')}")
+
+                            if rc_flow_ok and funding_rc_ok and room_ok and not ob_res.get("wall_blocking"):
                                 cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
 
                                 from telegram_bot import queue_alert
@@ -970,6 +1010,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     vol_ratio=vol_ratio_15,
                                     non_rsi_score=rc_non_rsi,
                                     analysis=rc_analysis,
+                                    delta_pct=rc_delta_pct,
+                                    has_taker_data=rc_has_taker,
+                                    cvd_aligned=cvd_rc_aligned,
+                                    absorption_flag=rc_abs_flag,
+                                    htf_room_ok=room_ok,
+                                    ob_wall_blocking=bool(ob_res.get("wall_blocking", False)),
                                     is_runaway_chase=True,
                                 )
                                 if rc_queued:
@@ -1006,6 +1052,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         "quality_score": rc_score,
                                         "analysis": rc_analysis,
                                         "funding_pct": funding_rc,
+                                        "delta_pct": rc_delta_pct,
+                                        "has_taker_data": rc_has_taker,
+                                        "cvd_aligned": cvd_rc_aligned,
+                                        "absorption_flag": rc_abs_flag,
+                                        "htf_room_ok": room_ok,
+                                        "htf_room_reason": room_reason,
+                                        "ob_wall_blocking": bool(ob_res.get("wall_blocking", False)),
+                                        "ob_wall_reason": ob_res.get("reason", ""),
                                         "tf_states": tf_states,
                                         "tf_label": "15M",
                                         "cross_type": cross_type_rc,
@@ -2156,9 +2210,17 @@ async def main_loop():
                                         adx_1h=float(c.get("adx")) if c.get("adx") is not None else None,
                                         analysis_score=rc_tot,
                                         non_rsi_score=rc_non_rsi,
+                                        delta_pct=c.get("delta_pct"),
+                                        has_taker_data=bool(c.get("has_taker_data", False)),
+                                        cvd_aligned=c.get("cvd_aligned"),
+                                        absorption_flag=bool(c.get("absorption_flag", False)),
                                     )
                                     if not rc_ok:
                                         return False, rc_reason
+                                    if c.get("htf_room_ok") is False:
+                                        return False, (c.get("htf_room_reason") or "Blocked by nearby 4H/1D swing wall.")
+                                    if c.get("ob_wall_blocking"):
+                                        return False, (c.get("ob_wall_reason") or "Blocked by opposing Futures orderbook wall.")
                                     from market_cache import is_commodity_symbol as _is_comm_rc_el
                                     if not _is_comm_rc_el(sym) and c.get("funding_pct") is not None:
                                         f_pct = float(c.get("funding_pct"))
