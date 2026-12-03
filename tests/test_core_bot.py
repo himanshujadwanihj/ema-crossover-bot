@@ -1619,7 +1619,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ok_bot_blocked, _ = mc.is_btc_safe_for_altcoins("BUY", "SOL/USDT", is_bottom_reversal=True)
         self.assertFalse(ok_bot_blocked, "Bottom reversal must still wait when BTC 15M is actively dumping")
 
-        # 4. End-to-end 1H Capitulation Bottom Bear-Trap sweep reclaim on SOL/USDT -> BUY candidate
+        # 4. End-to-end 1H Capitulation Bottom Bear-Trap sweep reclaim on Commodity (XAU/USDT) -> BUY candidate
         now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
         now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
         idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
@@ -1661,12 +1661,12 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
              patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
              patch("indicators.analyze_crossovers", return_value=[]):
             res_cands = await bot_main.process_symbol_async(
-                MagicMock(), "SOL/USDT", asyncio.Semaphore(2),
+                MagicMock(), "XAU/USDT", asyncio.Semaphore(2),
                 tf_data=tf_bundle, shock_ctx={"active": False},
                 tf_states={"15M": "bullish", "1H": "bearish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
             )
             trap_cands = [x for x in (res_cands or []) if x.get("is_trap_reversal")]
-            self.assertTrue(trap_cands, "Expected crypto bottom Bear Trap BUY candidate on sweep + reclaim + 15M CHoCH")
+            self.assertTrue(trap_cands, "Expected commodity 1H bottom Bear Trap BUY candidate on sweep + reclaim + 15M CHoCH")
             self.assertEqual(trap_cands[0]["signal"], "BUY")
 
         # 5. End-to-end 15M Runaway Chase SELL during active BTC Clean Cascade Shock (with RSI < 28)
@@ -1882,6 +1882,262 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(pass_cands)
             self.assertTrue(pass_cands[0]["has_taker_data"])
             self.assertAlmostEqual(pass_cands[0]["delta_pct"], -50.0)
+
+    async def test_t5_daily_bottom_long_strict_1h4h1d_chaser_and_daily_cache(self):
+        """
+        Verifies the 3-Engine Final Architecture:
+        1) MARKET_CACHE tracks daily_live_rsi, daily_closed_rsi, pdl, low_7d, and in_daily_bottom_zone.
+        2) T5 Daily-Oversold (<30) Bottom Reclaim Long triggers on Crypto with Sweep + 1H BullDiv + EMA9 Reclaim + BuyVol,
+           while rejecting seller-absorption delta (< -5%), non-oversold 1D RSI, and commodities (XAU/USDT).
+        3) process_symbol_async -> T5 BUY candidate + queue_alert (1H RSI 52 allowed up to 62) + Auto-Trade eligibility parity.
+        4) Runaway Chase strictly enforces 1H+4H+1D alignment (rejects 4H bullish lag trap) and BTC 1H alignment.
+        """
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import asyncio
+        from datetime import datetime, timezone, timedelta
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import telegram_bot as tb
+        import main as bot_main
+
+        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+        idx_1d = pd.date_range(end=idx_1h[-1].normalize(), periods=30, freq="1D", tz="UTC")
+
+        # Daily bars steadily downtrending so 1D RSI (live & closed) < 30 and PDL / 7D Low = 99.5
+        d_closes = np.linspace(140.0, 99.6, 30)
+        d_opens = d_closes + 1.0
+        d_highs = d_opens + 0.5
+        d_lows = np.minimum(d_closes - 0.1, 100.0)
+        d_lows[-3:] = [99.5, 99.5, 99.0]
+        d_opens[-1], d_highs[-1], d_lows[-1], d_closes[-1] = 100.0, 102.0, 99.0, 101.6
+        df_1d_bot = pd.DataFrame({
+            "open": d_opens, "high": d_highs, "low": d_lows,
+            "close": d_closes, "volume": np.full(30, 50000.0),
+        }, index=idx_1d)
+
+        # Rising non-oversold 1D control frame (1D RSI stays well above 30 across 48h)
+        d_bull = np.linspace(82.0, 102.0, 30)
+        df_1d_flat = pd.DataFrame({
+            "open": d_bull - 0.5, "high": d_bull + 1.0, "low": d_bull - 1.0,
+            "close": d_bull, "volume": np.full(30, 50000.0),
+        }, index=idx_1d)
+
+        # 1H bars (len=60, trigger bar i=58):
+        # 39..42 steep selloff to 99.5 (deeply oversold RSI), 43..50 bounce to 102.0 (EMA9 lifts),
+        # 51..57 mild drift down + bar 57 sweeps 99.1 (< PDL 99.5 & 12H_Low) with higher 1H RSI,
+        # bar 58 reclaims above EMA9 on 1.8x volume and +30% taker delta.
+        op = np.full(60, 110.1)
+        hi = np.full(60, 110.4)
+        lo = np.full(60, 109.7)
+        cl = np.full(60, 110.0)
+        vol = np.full(60, 1000.0)
+        tbv = np.full(60, 520.0)
+
+        dump_seq = [107.0, 104.0, 101.5, 99.8]
+        for k, val in enumerate(dump_seq, start=39):
+            cl[k] = val
+            op[k] = val + 1.5
+            hi[k] = op[k] + 0.2
+            lo[k] = val - 0.15
+        lo[42] = 99.5
+
+        bounce_seq = [100.4, 101.0, 101.4, 101.7, 101.9, 102.0, 101.8, 101.6]
+        for k, val in enumerate(bounce_seq, start=43):
+            cl[k] = val
+            op[k] = val - 0.2
+            hi[k] = val + 0.2
+            lo[k] = val - 0.4
+
+        drift_seq = [101.3, 101.0, 100.7, 100.4, 100.1, 99.9]
+        for k, val in enumerate(drift_seq, start=51):
+            cl[k] = val
+            op[k] = val + 0.15
+            hi[k] = op[k] + 0.1
+            lo[k] = val - 0.15
+
+        op[57], hi[57], lo[57], cl[57] = 99.9, 100.0, 99.1, 99.6
+        op[58], hi[58], lo[58], cl[58], vol[58], tbv[58] = 99.6, 101.8, 99.4, 101.6, 1800.0, 1170.0
+        op[59], hi[59], lo[59], cl[59], vol[59], tbv[59] = 101.6, 101.8, 101.3, 101.5, 600.0, 330.0
+
+        df_1h_t5 = pd.DataFrame({
+            "open": op, "high": hi, "low": lo, "close": cl, "volume": vol, "taker_buy_vol": tbv,
+        }, index=idx_1h)
+        idx_15m = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        df_15m_t5 = pd.DataFrame({
+            "open": np.full(40, 101.4), "high": np.full(40, 101.7),
+            "low": np.full(40, 101.2), "close": np.full(40, 101.5), "volume": np.full(40, 500.0),
+        }, index=idx_15m)
+
+        old_cache = dict(mc.MARKET_CACHE)
+        old_pulse = dict(mc._BTC_PULSE)
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        old_break = list(tb.BATCH_BREAKOUTS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
+        try:
+            mc.MARKET_CACHE.clear()
+            mc._BTC_PULSE = {
+                "btc_15m_dumping": False, "btc_15m_pumping": False,
+                "btc_1h_bullish": False, "btc_1h_bearish": True,
+                "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": False,
+                "btc_1h_rsi": 28.0, "btc_1h_live_rsi": 27.5,
+                "btc_2h_ret": -1.2, "btc_4h_ret": -1.8,
+            }
+
+            # 1. MARKET_CACHE daily bottom radar tracking
+            tf_t5 = {"15M": df_15m_t5, "1H": df_1h_t5, "4H": df_1h_t5, "1D": df_1d_bot}
+            mc.update_symbol_cache("SOL/USDT", tf_t5)
+            cached = mc.MARKET_CACHE["SOL/USDT"]
+            self.assertTrue(cached["in_daily_bottom_zone"])
+            self.assertLess(cached["daily_live_rsi"], 30.0)
+            self.assertGreater(cached["pdl"], 0.0)
+            self.assertGreater(cached["low_7d"], 0.0)
+            snap = mc.summarize_market_regime_snapshot()
+            self.assertEqual(snap["daily_oversold_count"], 1)
+            self.assertTrue(any("SOL/USDT" in item for item in snap["daily_bottom_coins"]))
+
+            # 2. detect_t5_daily_bottom_long unit verification
+            with patch("config.is_allowed_trading_asset", return_value=True):
+                sig_t5 = mc.detect_t5_daily_bottom_long("SOL/USDT", tf_t5)
+                self.assertIsNotNone(sig_t5, "Expected T5 BUY on 1D<30 + PDL/12H sweep + 1H BullDiv + EMA9 reclaim + BuyVol")
+                self.assertEqual(sig_t5["signal"], "BUY")
+                self.assertAlmostEqual(sig_t5["target_r"], 2.0)
+                self.assertLess(sig_t5["min_1d_rsi_48h"], 30.0)
+                self.assertGreater(sig_t5["delta_pct"], 0.0)
+
+                self.assertIsNone(
+                    mc.detect_t5_daily_bottom_long("SOL/USDT", tf_t5, delta_pct=-12.0, has_taker_data=True),
+                    "T5 must reject heavy seller absorption (< -5% taker delta)",
+                )
+                self.assertIsNone(
+                    mc.detect_t5_daily_bottom_long("SOL/USDT", {**tf_t5, "1D": df_1d_flat}),
+                    "T5 must reject when 48h minimum 1D RSI >= 30",
+                )
+                self.assertIsNone(
+                    mc.detect_t5_daily_bottom_long("XAU/USDT", tf_t5),
+                    "T5 must stay crypto-only (commodities keep 1H Bear/Bull Trap)",
+                )
+
+            # 3. E2E process_symbol_async -> T5 BUY candidate + queue_alert + auto-trade eligibility
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("config.is_allowed_trading_asset", return_value=True), \
+                 patch("state.is_already_sent", return_value=False), \
+                 patch("state.is_coin_on_cooldown", return_value=False), \
+                 patch("state.set_coin_cooldown"), \
+                 patch("state.mark_sent"), \
+                 patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                     "funding_pct": 0.0,
+                     "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": 25.0, "absorption_flag": False},
+                 })), \
+                 patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+                 patch("indicators.analyze_crossovers", return_value=[]):
+                t5_res = await bot_main.process_symbol_async(
+                    MagicMock(), "SOL/USDT", asyncio.Semaphore(2),
+                    tf_data={**tf_t5, "1W": df_1d_bot}, shock_ctx={"active": False},
+                    tf_states={"15M": "bullish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                t5_cands = [x for x in (t5_res or []) if x.get("is_t5_bottom_long")]
+                self.assertTrue(t5_cands, f"Expected T5 bottom BUY candidate in process_symbol_async, got {t5_res}")
+                self.assertEqual(t5_cands[0]["signal"], "BUY")
+                self.assertAlmostEqual(t5_cands[0]["target_r"], 2.0)
+
+            tb.BATCH_CROSSOVERS.clear()
+            tb.BATCH_BREAKOUTS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            states_all_bear = {"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"}
+            with patch("config.is_allowed_trading_asset", return_value=True), \
+                 patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "NY"}), \
+                 patch("fetcher.get_market_session_info", return_value="NY"):
+                q_t5 = await tb.queue_alert(
+                    "SOL/USDT", "1H", "BUY", 101.6, 99.0, 106.8,
+                    states_all_bear, "1H Bottom Reclaim", rsi=52.0, adx=22.0,
+                    volume=1800.0, volume_sma=1000.0, macd_line=-0.4, macd_signal_val=-0.6,
+                    body_ratio=0.78, is_t5_bottom_long=True, daily_rsi=26.5, sweep_tag="PDL/12H_Low",
+                )
+                self.assertTrue(q_t5, "queue_alert must allow T5 daily bottom reclaim even when 1H RSI=52 (<=62)")
+                queued = tb.BATCH_CROSSOVERS + tb.BATCH_BREAKOUTS
+                self.assertTrue(any(x.get("is_t5_bottom_long") for x in queued))
+
+            check_elig = _extract_eligibility_fn()
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("config.is_allowed_trading_asset", return_value=True):
+                ok_t5, r_t5 = await check_elig({
+                    "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 0, "rsi": 52.0,
+                    "adx": 22.0, "vol_ratio": 1.8, "body_ratio": 0.78,
+                    "has_taker_data": True, "delta_pct": 12.0,
+                    "daily_rsi": 26.5, "min_1d_rsi_48h": 24.0,
+                    "tf_label": "1H", "cross_type": "1H Bottom Reclaim", "is_t5_bottom_long": True,
+                    "tf_states": states_all_bear, "funding_pct": 0.0,
+                    "analysis": {"score": 68, "verdict": "MODERATE", "components": {"rsi": 10}},
+                    "non_rsi_score": 58,
+                })
+                self.assertTrue(ok_t5, r_t5)
+
+            # 4. Runaway Chase strict 1H+4H+1D alignment + BTC 1H alignment (no SH4 4H-bullish lag trap)
+            idx_1h_dn = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+            dn_1h = np.linspace(120.0, 96.0, 60)
+            df_1h_dn = pd.DataFrame({
+                "open": dn_1h + 0.3, "high": dn_1h + 0.6, "low": dn_1h - 0.5, "close": dn_1h, "volume": np.full(60, 1200.0),
+            }, index=idx_1h_dn)
+            idx_15_dn = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+            closes_rc = np.full(40, 100.0)
+            opens_rc = np.full(40, 100.1)
+            highs_rc = np.full(40, 100.5)
+            lows_rc = np.full(40, 99.6)
+            vols_rc = np.full(40, 500.0)
+            taker_rc = np.full(40, 220.0)
+            opens_rc[-2], highs_rc[-2], lows_rc[-2], closes_rc[-2], vols_rc[-2], taker_rc[-2] = 99.7, 99.8, 97.9, 98.0, 1400.0, 350.0
+            opens_rc[-1], highs_rc[-1], lows_rc[-1], closes_rc[-1], vols_rc[-1], taker_rc[-1] = 98.0, 98.1, 97.7, 97.8, 800.0, 300.0
+            df_15_dn = pd.DataFrame({
+                "open": opens_rc, "high": highs_rc, "low": lows_rc, "close": closes_rc,
+                "volume": vols_rc, "taker_buy_vol": taker_rc,
+            }, index=idx_15_dn)
+
+            mc._BTC_PULSE["btc_15m_dumping"] = True
+            mc._BTC_PULSE["btc_1h_bearish"] = True
+            mc._BTC_PULSE["btc_1h_bullish"] = False
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("state.is_already_sent", return_value=False), \
+                 patch("state.is_coin_on_cooldown", return_value=False), \
+                 patch("state.set_coin_cooldown"), \
+                 patch("state.mark_sent"), \
+                 patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                     "funding_pct": 0.0,
+                     "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": -50.0, "absorption_flag": False},
+                 })), \
+                 patch("fetcher.fetch_orderbook_depth_async", new=AsyncMock(return_value={"available": True, "wall_blocking": False, "reason": "Clear"})), \
+                 patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+                 patch("indicators.analyze_crossovers", return_value=[]):
+                # 4a) 4H lagging bullish must reject SELL Runaway Chase (SH4 lag exception removed)
+                res_4h_lag = await bot_main.process_symbol_async(
+                    MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bullish", "1D": "bearish", "1W": "bearish"},
+                )
+                self.assertFalse([x for x in (res_4h_lag or []) if x.get("is_runaway_chase")], "4H bullish must block SELL Runaway Chase")
+
+                # 4b) BTC 1H bullish must reject altcoin SELL Runaway Chase even when alt 1H+4H+1D bearish
+                mc._BTC_PULSE["btc_1h_bearish"] = False
+                mc._BTC_PULSE["btc_1h_bullish"] = True
+                res_btc_opp = await bot_main.process_symbol_async(
+                    MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                self.assertFalse([x for x in (res_btc_opp or []) if x.get("is_runaway_chase")], "BTC 1H bullish must block SELL Runaway Chase")
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(old_cache)
+            mc._BTC_PULSE = old_pulse
+            tb.BATCH_CROSSOVERS[:] = old_cross
+            tb.BATCH_BREAKOUTS[:] = old_break
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
 
 
 if __name__ == "__main__":

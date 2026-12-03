@@ -354,7 +354,8 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states and tf_states.get(t, "neutral").lower() == target_trend)
     is_15m = str(tf_label).upper() in ["15M", "15MIN"]
     is_5m = str(tf_label).upper() in ["5M", "5MIN"]
-    is_trap_type = ("Trap" in cross_type) or ("SFP" in cross_type) or kwargs.get("is_trap_reversal", False)
+    is_t5_bottom = bool(kwargs.get("is_t5_bottom_long", False) or ("Bottom Reclaim" in cross_type) or ("T5 " in cross_type))
+    is_trap_type = ("Trap" in cross_type) or ("SFP" in cross_type) or kwargs.get("is_trap_reversal", False) or is_t5_bottom
     is_squeeze_type = ("Squeeze" in cross_type) or ("Breakout" in cross_type) or ("Breakdown" in cross_type) or is_trap_type
     is_gold_scalp = (symbol in ALLOWED_15M_COINS or "XAU" in symbol.upper()) and (is_15m or is_5m)
 
@@ -405,12 +406,18 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
             f_rsi = float(rsi)
             rsi_blocked_reason = None
             if is_trap_type:
-                if signal == "BUY" and f_rsi > 45.0:
+                if is_t5_bottom:
+                    d_rsi_q = kwargs.get("daily_rsi")
+                    if f_rsi > 62.0:
+                        rsi_blocked_reason = f"T5 Bottom Long rejected — 1H RSI {f_rsi:.1f} overbought (> 62.0)."
+                    elif d_rsi_q is not None and float(d_rsi_q) > 35.0:
+                        rsi_blocked_reason = f"T5 Bottom Long rejected — Daily RSI {float(d_rsi_q):.1f} > 35.0."
+                elif signal == "BUY" and f_rsi > 45.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not oversold enough (> 45.0)."
                 elif signal == "SELL" and f_rsi < 55.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not overbought enough (< 55.0)."
             elif is_runaway_chase:
-                from market_cache import validate_runaway_chase, check_htf_room_to_move
+                from market_cache import validate_runaway_chase
                 if ai_check is None:
                     try:
                         ai_check = _compute_signal_ai_analysis(
@@ -471,11 +478,6 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 if not rc_ok:
                     logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {rc_reason}")
                     return False
-                if kwargs.get("htf_room_ok") is False or (kwargs.get("htf_room_ok") is None and isinstance(tf_data, dict) and entry and sl):
-                    room_ok_q, room_reason_q, _ = check_htf_room_to_move(signal, entry, sl, tf_data, min_clearance_r=0.85)
-                    if not room_ok_q:
-                        logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {room_reason_q}")
-                        return False
                 if kwargs.get("ob_wall_blocking"):
                     logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — Opposing orderbook wall.")
                     return False
@@ -615,6 +617,9 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "is_dedicated_squeeze": is_dedicated_sq,
         "is_runaway_chase": is_runaway_chase,
         "is_eth_tight_squeeze": is_eth_tight_sq,
+        "is_t5_bottom_long": is_t5_bottom,
+        "daily_rsi": kwargs.get("daily_rsi"),
+        "sweep_tag": kwargs.get("sweep_tag"),
         "is_1h_4h_bull_long": is_valid_2star_long,
         "analysis": ai_check if isinstance(ai_check, dict) else None,
     }
@@ -760,7 +765,8 @@ def _build_single_coin_block(data, index=None):
     is_dedicated_sq = bool(data.get("is_dedicated_squeeze", False))
     is_runaway_sq = bool(data.get("is_runaway_chase", False) or ("Runaway" in cross_type))
     is_eth_tight_sq = bool(data.get("is_eth_tight_squeeze", False) or ("Tight 12H Squeeze" in cross_type))
-    if is_dedicated_sq or is_runaway_sq or is_eth_tight_sq:
+    is_t5_bottom_sq = bool(data.get("is_t5_bottom_long", False) or ("Bottom Reclaim" in cross_type) or ("T5 " in cross_type))
+    if is_dedicated_sq or is_runaway_sq or is_eth_tight_sq or is_t5_bottom_sq:
         is_squeeze = True
         is_retest = False
         is_cross = False
@@ -789,6 +795,13 @@ def _build_single_coin_block(data, index=None):
                 squeeze_title = "🩸 15M RUNAWAY BEARISH BREAKDOWN"
                 action_desc = "🔴 SELL (SHORT) — 8H Box Trend Cascade"
                 market_dynamic = "⚡ <b>Runaway Dump:</b> 15M broke 8H Low on >=1.8x Vol aligned with 1H+4H+BTC (ADX>=22 & Wide 1H ATR SL)."
+        elif is_t5_bottom_sq or "Bottom Reclaim" in cross_type or "T5 " in cross_type:
+            sq_icon = "🎯"
+            squeeze_title = "1D<30 BOTTOM RECLAIM LONG (T5)"
+            action_desc = "🟢 BUY (LONG) — Macro Liquidity Sweep + EMA9 Reclaim"
+            d_rsi_tag = f"1D RSI: {data.get('daily_rsi'):.1f}" if data.get("daily_rsi") is not None else "1D RSI < 30"
+            sw_tag = data.get("sweep_tag") or "PDL/7D"
+            market_dynamic = f"🎯 <b>T5 Verified Bottom:</b> {d_rsi_tag} | Swept {sw_tag} + Bullish RSI Div + 1H Close > EMA9 with real Buying Volume & Delta ✅"
         elif "Bear Trap" in cross_type:
             sq_icon = "🚀"
             squeeze_title = "🚀 1H BEAR TRAP REVERSAL"
@@ -1094,6 +1107,8 @@ async def flush_alerts():
                     header = "⚡ <b>ETH 15M TIGHT SQUEEZE BREAKOUT TRIGGERED</b>\n" if sig == "BUY" else "⚡ <b>ETH 15M TIGHT SQUEEZE BREAKDOWN TRIGGERED</b>\n"
                 elif is_rc_b:
                     header = "⚡ <b>15M RUNAWAY CHASER TRIGGERED (BULLISH SURGE)</b>\n" if sig == "BUY" else "⚡ <b>15M RUNAWAY CHASER TRIGGERED (BEARISH DUMP)</b>\n"
+                elif "Bottom Reclaim" in ctype_b or "T5 " in ctype_b:
+                    header = "🎯 <b>1D&lt;30 BOTTOM RECLAIM LONG TRIGGERED (T5)</b>\n"
                 elif "Bear Trap" in ctype_b:
                     header = "🪤 <b>1H BEAR TRAP REVERSAL TRIGGERED</b>\n"
                 elif "Bull Trap" in ctype_b:
