@@ -464,7 +464,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
                         target_trend = "bullish" if sig_type == "BUY" else "bearish"
                         al_cnt = sum(1 for t, st in tf_states.items() if st.lower() == target_trend)
-                        is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
+                        is_2s_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label, symbol=symbol)
                         bypass_retest_rsi = False
                         if al_cnt >= 3 or is_2s_bull:
                             try:
@@ -541,7 +541,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 )
 
                 from market_cache import is_2star_1h_4h_bull_long
-                is_1h_4h_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label)
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(sig_type, tf_states, tf_label, symbol=symbol)
                 cand_dict = {
                     "symbol": symbol,
                     "signal": sig_type,
