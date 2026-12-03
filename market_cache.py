@@ -268,7 +268,13 @@ def is_stock_symbol(symbol: str) -> bool:
     return any(clean.startswith(p) for p in stock_prefixes)
 
 
-def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None) -> tuple:
+def is_btc_safe_for_altcoins(
+    signal: str,
+    symbol: str,
+    alt_tf_data: dict = None,
+    is_cascade_chaser: bool = False,
+    is_bottom_reversal: bool = False,
+) -> tuple:
     clean_sym = symbol.upper().replace("/", "").replace("-", "").replace(":", "").replace("_", "")
     
     # 1. BTC itself is exempt
@@ -296,30 +302,36 @@ def is_btc_safe_for_altcoins(signal: str, symbol: str, alt_tf_data: dict = None)
     if sig_clean in ["BUY", "LONG"]:
         if pulse.get("btc_15m_dumping", False):
             return False, "BTC currently dumping below 15M 9 EMA"
-        if pulse.get("btc_1h_bearish", False):
-            return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
-        if pulse.get("btc_1h_reclaimed_bear", False):
-            return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
-        if btc_2h_ret <= -1.8:
-            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% <= -1.8% — Altcoin Longs blocked"
-        if (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0):
+        if not is_bottom_reversal and not is_cascade_chaser:
+            if pulse.get("btc_1h_bearish", False):
+                return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
+            if pulse.get("btc_1h_reclaimed_bear", False):
+                return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
+        if btc_2h_ret <= (-3.0 if is_bottom_reversal else -1.8):
+            return False, f"BTC 2H drop {btc_2h_ret:+.2f}% — Altcoin Longs blocked"
+        if not is_cascade_chaser and (
+            (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0)
+        ):
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI exhausted overbought ({disp_rsi:.1f}) — Altcoin Longs blocked"
     elif sig_clean in ["SELL", "SHORT"]:
         if pulse.get("btc_15m_pumping", False):
             return False, "BTC currently pumping above 15M 9 EMA"
-        if pulse.get("btc_1h_bullish", False):
-            return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
-        if pulse.get("btc_1h_reclaimed_bull", False):
-            return False, "BTC closed 2 consecutive 1H bars above 26 EMA — Altcoin Shorts blocked"
+        if not is_cascade_chaser:
+            if pulse.get("btc_1h_bullish", False):
+                return False, "BTC 1H Macro is Bullish (Above 26 EMA) — Altcoin Shorts prohibited"
+            if pulse.get("btc_1h_reclaimed_bull", False):
+                return False, "BTC closed 2 consecutive 1H bars above 26 EMA — Altcoin Shorts blocked"
         if btc_2h_ret >= 1.8:
             return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +1.8% — Altcoin Shorts blocked"
-        if (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0):
+        if not is_cascade_chaser and (
+            (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0)
+        ):
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI extreme oversold ({disp_rsi:.1f}) — Altcoin Shorts blocked (Short Squeeze risk)"
 
-    # Rule 2: Altcoin Relative Strength (vs BTC 4H)
-    if sig_clean in ["BUY", "LONG"] and alt_tf_data:
+    # Rule 2: Altcoin Relative Strength (vs BTC 4H) — bottom sweeps already reclaim above swept support
+    if sig_clean in ["BUY", "LONG"] and alt_tf_data and not is_bottom_reversal:
         df_4h = alt_tf_data.get("4H") if alt_tf_data.get("4H") is not None else alt_tf_data.get("4h")
         if df_4h is not None and len(df_4h) >= 2:
             alt_4h_ret = float(((df_4h['close'].iloc[-1] - df_4h['close'].iloc[-2]) / df_4h['close'].iloc[-2]) * 100.0)
@@ -385,6 +397,54 @@ def validate_2star_quality(cand: dict, quality_score: int, is_commodity: bool = 
             pass
 
     return True, "2-Star Strict Quality Confirmed"
+
+
+def validate_runaway_chase(
+    signal: str,
+    rsi: float | None,
+    body_ratio: float | None = None,
+    upper_wick: float | None = None,
+    lower_wick: float | None = None,
+    vol_ratio: float | None = None,
+    adx_1h: float | None = None,
+    analysis_score: int = 0,
+    non_rsi_score: int = 0,
+    max_wick_ratio: float = 0.35,
+) -> tuple[bool, str]:
+    """
+    Symmetrical validator for 15M 8H-Breakout Runaway Chase signals (BUY pumps & SELL dumps).
+    Extended cascade momentum (SELL RSI < 28 or BUY RSI > 72) is permitted strictly when
+    multi-factor strength passes without an opposing exhaustion rejection wick.
+    """
+    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+    if adx_1h is not None and float(adx_1h) < 22.0:
+        return False, f"Runaway {sig_u} rejected — 1H ADX {float(adx_1h):.1f} < 22.0."
+    if vol_ratio is not None and float(vol_ratio) < 1.8:
+        return False, f"Runaway {sig_u} rejected — 15M Volume {float(vol_ratio):.2f}x < 1.80x."
+    if body_ratio is not None and float(body_ratio) < 0.50:
+        return False, f"Runaway {sig_u} rejected — 15M Body {float(body_ratio):.0%} < 50%."
+    if sig_u == "SELL" and lower_wick is not None and float(lower_wick) > max_wick_ratio:
+        return False, f"Runaway SELL rejected — lower rejection wick {float(lower_wick):.0%} > {max_wick_ratio:.0%} (bottom hammer risk)."
+    if sig_u == "BUY" and upper_wick is not None and float(upper_wick) > max_wick_ratio:
+        return False, f"Runaway BUY rejected — upper rejection wick {float(upper_wick):.0%} > {max_wick_ratio:.0%} (top shooting-star risk)."
+
+    if rsi is None:
+        return True, "Runaway metrics clean"
+
+    f_rsi = float(rsi)
+    in_standard = (f_rsi <= 72.0) if sig_u == "BUY" else (f_rsi >= 28.0)
+    if in_standard:
+        if analysis_score and int(analysis_score) < 62:
+            return False, f"Runaway {sig_u} AI Score {analysis_score}/100 < 62 required."
+        return True, f"Runaway {sig_u} passed (RSI {f_rsi:.1f})"
+
+    # Extended cascade momentum: verify multi-factor strength (trend/ADX/vol/MACD/body)
+    if int(non_rsi_score or 0) < 48 and int(analysis_score or 0) < 64:
+        return False, (
+            f"Runaway {sig_u} RSI {f_rsi:.1f} extended & multi-factor AI quality weak "
+            f"(non-RSI {non_rsi_score}/80, total {analysis_score}/100)."
+        )
+    return True, f"Runaway {sig_u} Cascade Verified (RSI {f_rsi:.1f}, non-RSI {non_rsi_score}/80, AI {analysis_score}/100)"
 
 
 def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = "standard") -> tuple[float, float]:

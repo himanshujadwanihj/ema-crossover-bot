@@ -1506,6 +1506,167 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         mc.update_symbol_cache("BTC/USDT", {"15M": df_ind})
         self.assertIn("15m", mc.MARKET_CACHE["BTC/USDT"]["timeframes"])
 
+    async def test_chaser_cascade_symmetry_and_bottom_reversal_longs(self):
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import main as bot_main
+        from signal_analyser import analyse_signal
+
+        # 1. Symmetrical Runaway Chaser validator: cascade momentum vs counter-wick traps
+        sell_ai = analyse_signal(
+            symbol="BTC/USDT", signal="SELL", rsi=5.6, adx=24.0,
+            volume=11000.0, volume_sma=1000.0, macd_line=-400.0, macd_signal_val=-200.0,
+            body_ratio=0.87, aligned_count=4, tf_label="15M",
+        )
+        sell_non_rsi = sell_ai["score"] - sell_ai["components"]["rsi"]
+        ok_dump, r_dump = mc.validate_runaway_chase(
+            "SELL", 5.6, body_ratio=0.87, upper_wick=0.03, lower_wick=0.10,
+            vol_ratio=10.9, adx_1h=24.0, analysis_score=sell_ai["score"], non_rsi_score=sell_non_rsi,
+        )
+        self.assertTrue(ok_dump, r_dump)
+
+        ok_hammer_trap, _ = mc.validate_runaway_chase(
+            "SELL", 18.0, body_ratio=0.52, upper_wick=0.03, lower_wick=0.45,
+            vol_ratio=4.0, adx_1h=25.0, analysis_score=sell_ai["score"], non_rsi_score=sell_non_rsi,
+        )
+        self.assertFalse(ok_hammer_trap, "Must block SELL chase when candle has >35% bottom rejection wick")
+
+        buy_ai = analyse_signal(
+            symbol="BTC/USDT", signal="BUY", rsi=84.0, adx=27.0,
+            volume=5000.0, volume_sma=1000.0, macd_line=400.0, macd_signal_val=200.0,
+            body_ratio=0.82, aligned_count=4, tf_label="15M",
+        )
+        buy_non_rsi = buy_ai["score"] - buy_ai["components"]["rsi"]
+        ok_pump, r_pump = mc.validate_runaway_chase(
+            "BUY", 84.0, body_ratio=0.82, upper_wick=0.10, lower_wick=0.08,
+            vol_ratio=5.0, adx_1h=27.0, analysis_score=buy_ai["score"], non_rsi_score=buy_non_rsi,
+        )
+        self.assertTrue(ok_pump, r_pump)
+
+        ok_shoot_trap, _ = mc.validate_runaway_chase(
+            "BUY", 84.0, body_ratio=0.52, upper_wick=0.46, lower_wick=0.02,
+            vol_ratio=4.0, adx_1h=27.0, analysis_score=buy_ai["score"], non_rsi_score=buy_non_rsi,
+        )
+        self.assertFalse(ok_shoot_trap, "Must block BUY chase when candle has >35% top shooting-star wick")
+
+        # 2. Eligibility parity check allows extended cascade Runaway Chaser after validation
+        check_elig = _extract_eligibility_fn()
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_el, r_el = await check_elig({
+                "symbol": "ETH/USDT", "signal": "SELL", "aligned_count": 3, "rsi": 5.9,
+                "adx": 26.6, "vol_ratio": 7.8, "body_ratio": 0.89,
+                "lower_wick_ratio": 0.08, "upper_wick_ratio": 0.03,
+                "non_rsi_score": sell_non_rsi, "analysis": sell_ai,
+                "funding_pct": 0.01, "tf_label": "15M", "is_runaway_chase": True,
+                "tf_states": {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"},
+            })
+            self.assertTrue(ok_el, r_el)
+
+        # 3. BTC Micro-Gate cascade bypass (oversold SELL / overbought BUY) + Bottom Reversal bypass once 15M stable
+        mc._BTC_PULSE = {
+            "btc_15m_dumping": False, "btc_15m_pumping": False,
+            "btc_1h_bullish": False, "btc_1h_bearish": True,
+            "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": True,
+            "btc_1h_rsi": 22.0, "btc_1h_live_rsi": 21.5,
+            "btc_2h_ret": -2.1, "btc_4h_ret": -1.5,
+        }
+        ok_cas_sell, r_cas = mc.is_btc_safe_for_altcoins("SELL", "ETH/USDT", is_cascade_chaser=True)
+        self.assertTrue(ok_cas_sell, r_cas)
+        ok_bot_buy, r_bot = mc.is_btc_safe_for_altcoins("BUY", "SOL/USDT", is_bottom_reversal=True)
+        self.assertTrue(ok_bot_buy, r_bot)
+
+        mc._BTC_PULSE["btc_15m_dumping"] = True
+        ok_bot_blocked, _ = mc.is_btc_safe_for_altcoins("BUY", "SOL/USDT", is_bottom_reversal=True)
+        self.assertFalse(ok_bot_blocked, "Bottom reversal must still wait when BTC 15M is actively dumping")
+
+        # 4. End-to-end 1H Capitulation Bottom Bear-Trap sweep reclaim on SOL/USDT -> BUY candidate
+        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+        closes_1h = np.full(60, 106.0)
+        opens_1h = np.full(60, 106.3)
+        highs_1h = np.full(60, 107.0)
+        lows_1h = np.full(60, 99.0)
+        vols_1h = np.full(60, 1000.0)
+        # Drop from 106 down to ~99.2 range bottom so 1H RSI enters oversold (<35) before sweeping 99.0
+        for j in range(44, 58):
+            closes_1h[j] = 106.0 - (j - 43) * 0.48
+            opens_1h[j] = closes_1h[j] + 0.25
+            lows_1h[j] = closes_1h[j] - 0.15
+        lows_1h[46:58] = 99.0
+        opens_1h[-2], lows_1h[-2], highs_1h[-2], closes_1h[-2], vols_1h[-2] = 98.6, 97.5, 99.7, 99.5, 2200.0
+        opens_1h[-1], lows_1h[-1], highs_1h[-1], closes_1h[-1], vols_1h[-1] = 99.5, 99.4, 100.1, 100.0, 900.0
+        df_1h = pd.DataFrame({
+            "open": opens_1h, "high": highs_1h, "low": lows_1h, "close": closes_1h, "volume": vols_1h,
+        }, index=idx_1h)
+
+        idx_15m = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        df_15m = pd.DataFrame({
+            "open": np.full(40, 99.0), "high": np.full(40, 99.4),
+            "low": np.full(40, 98.7), "close": np.full(40, 99.1), "volume": np.full(40, 500.0),
+        }, index=idx_15m)
+        df_15m.iloc[-3, df_15m.columns.get_loc("high")] = 99.4
+        df_15m.iloc[-2, df_15m.columns.get_loc("open")] = 99.1
+        df_15m.iloc[-2, df_15m.columns.get_loc("high")] = 99.9
+        df_15m.iloc[-2, df_15m.columns.get_loc("close")] = 99.7
+        df_15m.iloc[-1, df_15m.columns.get_loc("high")] = 100.0
+
+        mc._BTC_PULSE["btc_15m_dumping"] = False
+        mc._BTC_PULSE["btc_2h_ret"] = -1.0
+        tf_bundle = {"1H": df_1h, "15M": df_15m, "4H": df_1h, "1D": df_1h, "1W": df_1h}
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("state.is_already_sent", return_value=False), \
+             patch("state.mark_sent"), \
+             patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={"funding_pct": 0.0, "cvd_metrics": {"is_aligned": True}})), \
+             patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+             patch("indicators.analyze_crossovers", return_value=[]):
+            res_cands = await bot_main.process_symbol_async(
+                MagicMock(), "SOL/USDT", asyncio.Semaphore(2),
+                tf_data=tf_bundle, shock_ctx={"active": False},
+                tf_states={"15M": "bullish", "1H": "bearish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+            )
+            trap_cands = [x for x in (res_cands or []) if x.get("is_trap_reversal")]
+            self.assertTrue(trap_cands, "Expected crypto bottom Bear Trap BUY candidate on sweep + reclaim + 15M CHoCH")
+            self.assertEqual(trap_cands[0]["signal"], "BUY")
+
+        # 5. End-to-end 15M Runaway Chase SELL during active BTC Clean Cascade Shock (with RSI < 28)
+        idx_1h_dn = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+        dn_1h = np.linspace(120.0, 96.0, 60)
+        df_1h_dn = pd.DataFrame({
+            "open": dn_1h + 0.3, "high": dn_1h + 0.6, "low": dn_1h - 0.5, "close": dn_1h, "volume": np.full(60, 1200.0),
+        }, index=idx_1h_dn)
+        idx_15_dn = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        closes_rc = np.full(40, 100.0)
+        opens_rc = np.full(40, 100.1)
+        highs_rc = np.full(40, 100.5)
+        lows_rc = np.full(40, 99.6)
+        vols_rc = np.full(40, 500.0)
+        opens_rc[-2], highs_rc[-2], lows_rc[-2], closes_rc[-2], vols_rc[-2] = 99.7, 99.8, 97.9, 98.0, 3500.0
+        opens_rc[-1], highs_rc[-1], lows_rc[-1], closes_rc[-1], vols_rc[-1] = 98.0, 98.1, 97.7, 97.8, 800.0
+        df_15_dn = pd.DataFrame({
+            "open": opens_rc, "high": highs_rc, "low": lows_rc, "close": closes_rc, "volume": vols_rc,
+        }, index=idx_15_dn)
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("state.is_already_sent", return_value=False), \
+             patch("state.is_coin_on_cooldown", return_value=False), \
+             patch("state.set_coin_cooldown"), \
+             patch("state.mark_sent"), \
+             patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={"funding_pct": 0.0, "cvd_metrics": {"is_aligned": True}})), \
+             patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+             patch("indicators.analyze_crossovers", return_value=[]):
+            rc_res = await bot_main.process_symbol_async(
+                MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+            )
+            rc_cands = [x for x in (rc_res or []) if x.get("is_runaway_chase")]
+            self.assertTrue(rc_cands, "Expected 15M Runaway Chase SELL during BTC clean cascade shock")
+            self.assertEqual(rc_cands[0]["signal"], "SELL")
+
 
 if __name__ == "__main__":
     unittest.main()

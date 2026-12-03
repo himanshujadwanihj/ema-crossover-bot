@@ -410,10 +410,47 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 elif signal == "SELL" and f_rsi < 55.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not overbought enough (< 55.0)."
             elif is_runaway_chase:
-                if signal == "BUY" and f_rsi > 72.0:
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} > 72.0 (Runaway chase exhausted)."
-                elif signal == "SELL" and f_rsi < 28.0:
-                    rsi_blocked_reason = f"RSI {f_rsi:.1f} < 28.0 (Runaway chase exhausted)."
+                from market_cache import validate_runaway_chase
+                if ai_check is None:
+                    try:
+                        ai_check = _compute_signal_ai_analysis(
+                            symbol=symbol,
+                            signal=signal,
+                            rsi=f_rsi,
+                            adx=adx,
+                            tf_data=tf_data,
+                            tf_label=tf_label,
+                            aligned_count=aligned_count,
+                            cross_type=cross_type,
+                            volume=m_vol,
+                            volume_sma=m_vsma,
+                            macd_line=m_ml,
+                            macd_signal_val=m_ms,
+                            body_ratio=m_body,
+                        )
+                    except Exception:
+                        ai_check = None
+                ai_tot = int(ai_check.get("score", 0)) if isinstance(ai_check, dict) else 0
+                ai_non_rsi = int(
+                    kwargs.get("non_rsi_score")
+                    if kwargs.get("non_rsi_score") is not None
+                    else (ai_tot - int((ai_check.get("components") or {}).get("rsi", 0)) if isinstance(ai_check, dict) else 0)
+                )
+                rc_vol_ratio = (m_vol / m_vsma) if (m_vol is not None and m_vsma and m_vsma > 0) else kwargs.get("vol_ratio")
+                rc_ok, rc_reason = validate_runaway_chase(
+                    signal,
+                    f_rsi,
+                    body_ratio=m_body,
+                    upper_wick=kwargs.get("upper_wick_ratio"),
+                    lower_wick=kwargs.get("lower_wick_ratio"),
+                    vol_ratio=rc_vol_ratio,
+                    adx_1h=float(adx) if adx is not None else None,
+                    analysis_score=ai_tot,
+                    non_rsi_score=ai_non_rsi,
+                )
+                if not rc_ok:
+                    logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {rc_reason}")
+                    return False
             elif is_squeeze_type or kwargs.get("is_dedicated_squeeze", False):
                 from market_cache import get_healthy_rsi_bounds
                 sq_min, sq_max = get_healthy_rsi_bounds(signal, tf_label, setup_kind="squeeze")
