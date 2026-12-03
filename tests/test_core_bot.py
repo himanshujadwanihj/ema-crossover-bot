@@ -2417,6 +2417,91 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             fetcher._cached_fapi_crypto_symbols.update(old_exinfo)
             fetcher._last_fapi_exinfo_time = old_exinfo_ts
 
+    async def test_be_shield_preserves_target_tp_without_realign_shrink(self):
+        """Regression guard for 1000PEPEUSDT bug: BE shield moving SL to entry must never shrink 2.0R TP to BE noise."""
+        ex = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex.enabled = True
+        ex.leverage = 10
+        ex._tp_order_count_cache = {"1000PEPEUSDT": 1}
+        ex._known_live_positions = {"1000PEPEUSDT": {"symbol": "1000PEPEUSDT"}}
+        ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+
+        pos = {
+            "positionId": "pos_pepe_1",
+            "symbol": "1000PEPEUSDT", "contractName": "1000PEPEUSDT", "positionType": "LONG",
+            "quantity": "57559", "entryPrice": "0.00326", "markPrice": "0.00330", "liquidationPrice": "0.0029",
+        }
+        sl_ord = {
+            "symbol": "1000PEPEUSDT", "orderId": "sl1", "type": "STOP_MARKET",
+            "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True,
+            "stopPrice": "0.003203", "stopLossPrice": "0.003203", "qty": "57559",
+        }
+        tp_ord = {
+            "symbol": "1000PEPEUSDT", "orderId": "tp1", "type": "LIMIT",
+            "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True,
+            "price": "0.003374", "qty": "57559", "curMarketPrice": "0.00330",
+        }
+        state_entry = {
+            "symbol": "1000PEPEUSDT", "side": "BUY", "direction": "BUY",
+            "initial_sl": 0.003203, "cur_sl": 0.003203, "tp1": 0.003374,
+            "tp1_hit": False, "tp2_hit": False, "status": "OPEN", "target_r": 2.0,
+        }
+
+        ex.cancel_over_limit_pending_orders = AsyncMock()
+        ex.sweep_expired_entry_orders = AsyncMock()
+        ex.get_open_positions = AsyncMock(return_value=[pos])
+
+        async def _mock_orders(*args, **kwargs):
+            return [sl_ord, tp_ord]
+
+        async def _mock_mod_sl(session, sym, direction, sl_price, qty, is_trailed=False):
+            sl_ord["stopPrice"] = str(sl_price)
+            sl_ord["stopLossPrice"] = str(sl_price)
+            return True
+
+        ex.get_open_orders = AsyncMock(side_effect=_mock_orders)
+        ex.modify_stop_loss = AsyncMock(side_effect=_mock_mod_sl)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+
+        def _mock_upd(sym, upd):
+            state_entry.update(upd)
+            return True
+
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(state_entry)), \
+             patch("state.update_latest_shark_state", side_effect=_mock_upd), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 6)), \
+             patch("indicators.get_min_sl_percent", return_value=0.012), \
+             patch("indicators.get_btc_shock_context", return_value={"active": True, "direction": "SELL"}), \
+             patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.00330)):
+            # Tick 1: Anti-Shock BE triggers -> SL moves to BE 0.003262; TP1=0.003374 MUST stay untouched
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            self.assertEqual(ex.modify_stop_loss.call_count, 1)
+            self.assertAlmostEqual(float(sl_ord["stopLossPrice"]), 0.003262, places=6)
+            ex.place_tp_limits.assert_not_called()
+
+            # Tick 2 (5s later): SL already at BE 0.003262 -> MUST NOT re-trigger 2.0R realignment to 0.003264!
+            ex.modify_stop_loss.reset_mock()
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.modify_stop_loss.assert_not_called()
+            ex.place_tp_limits.assert_not_called()
+
+        # Verify place_tp_limits directly preserves SL=0.003262, initial_sl=0.003203, TP1=0.003374 when BE is armed
+        ex2 = SharkExchangeExecutor("TestAcc", "test_api_key_123456", "test_api_secret_123456", "http://127.0.0.1")
+        ex2.enabled = True
+        ex2.leverage = 10
+        ex2.get_open_orders = AsyncMock(return_value=[sl_ord])
+        ex2.get_open_position = AsyncMock(return_value=pos)
+        ex2.execute_fill_protection = AsyncMock(return_value=True)
+        state_be = dict(state_entry)
+        with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(state_be)), \
+             patch("state.update_latest_shark_state", side_effect=lambda s, u: (state_be.update(u), True)[1]), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 6)):
+            await ex2.place_tp_limits(MagicMock(), "1000PEPEUSDT", "BUY", 0.00326, 0.003374, 0.003374, initial_sl=0.003262)
+            kwargs_fp = ex2.execute_fill_protection.call_args.kwargs
+            self.assertAlmostEqual(kwargs_fp["sl"], 0.003262, places=6)
+            self.assertAlmostEqual(kwargs_fp["tp1"], 0.003374, places=6)
+            self.assertAlmostEqual(state_be["initial_sl"], 0.003203, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

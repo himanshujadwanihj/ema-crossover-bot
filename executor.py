@@ -1717,7 +1717,13 @@ class SharkExchangeExecutor:
                 from state import get_latest_symbol_state
                 st_entry_check = get_latest_symbol_state(clean_sym)
                 is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
-                is_already_be = self._is_sl_at_breakeven(pos_direction, actual_sl, fill_price) or bool(st_entry_check and st_entry_check.get("be_hit"))
+                is_already_be = self._is_sl_at_breakeven(pos_direction, actual_sl, fill_price) or bool(
+                    st_entry_check and (
+                        st_entry_check.get("be_hit")
+                        or st_entry_check.get("be_hit_time_shield")
+                        or st_entry_check.get("night_be_locked")
+                    )
+                )
 
                 if not is_cont_trailed and not is_already_be and fill_price > 0:
                     actual_sl = clamp_sl_to_asset_bounds(clean_sym, fill_price, actual_sl, pos_direction)
@@ -1738,20 +1744,30 @@ class SharkExchangeExecutor:
                     target_r = _resolve_target_r(st_entry_check)
 
                 trailed_tp_candidate = float((st_entry_check.get("tp1") if st_entry_check else 0) or tp1 or 0)
+                orig_st_sl_risk = float((st_entry_check.get("initial_sl") if st_entry_check else 0) or 0)
+                use_orig_risk_sl = (
+                    (is_cont_trailed or is_already_be)
+                    and orig_st_sl_risk > 0
+                    and (
+                        (pos_direction == "BUY" and orig_st_sl_risk < fill_price)
+                        or (pos_direction == "SELL" and orig_st_sl_risk > fill_price)
+                    )
+                )
+                sl_for_risk = orig_st_sl_risk if use_orig_risk_sl else actual_sl
 
                 # Validate & recalculate TPs if state TPs clash with live position direction (e.g. stale signal in state)
-                risk = abs(fill_price - actual_sl) if (actual_sl and actual_sl != fill_price) else (fill_price * 0.015)
+                risk = abs(fill_price - sl_for_risk) if (sl_for_risk and sl_for_risk != fill_price) else (fill_price * 0.015)
                 if pos_direction == "BUY":
-                    if actual_sl >= fill_price and not is_cont_trailed:
+                    if actual_sl >= fill_price and not is_cont_trailed and not is_already_be:
                         actual_sl = round_price(clean_sym, fill_price - risk)
-                    if is_cont_trailed and trailed_tp_candidate > fill_price:
+                    if (is_cont_trailed or is_already_be) and trailed_tp_candidate > fill_price:
                         tp1 = round_price(clean_sym, trailed_tp_candidate)
                     else:
                         tp1 = round_price(clean_sym, fill_price + target_r * risk)
                 else:  # SHORT
-                    if actual_sl <= fill_price and not is_cont_trailed:
+                    if actual_sl <= fill_price and not is_cont_trailed and not is_already_be:
                         actual_sl = round_price(clean_sym, fill_price + risk)
-                    if is_cont_trailed and 0 < trailed_tp_candidate < fill_price:
+                    if (is_cont_trailed or is_already_be) and 0 < trailed_tp_candidate < fill_price:
                         tp1 = round_price(clean_sym, trailed_tp_candidate)
                     else:
                         tp1 = round_price(clean_sym, fill_price - target_r * risk)
@@ -1761,7 +1777,7 @@ class SharkExchangeExecutor:
                 # Update state so downstream monitoring uses unified 100% TP1
                 from state import update_latest_shark_state
                 st_updates = {"tp1": tp1, "tp2": tp1, "tp3": tp1}
-                if not is_cont_trailed or not (st_entry_check and st_entry_check.get("initial_sl")):
+                if not (is_cont_trailed or is_already_be) or not (st_entry_check and st_entry_check.get("initial_sl")):
                     st_updates["initial_sl"] = actual_sl
                 update_latest_shark_state(clean_sym, st_updates)
 
@@ -2485,6 +2501,34 @@ class SharkExchangeExecutor:
             return sl_price >= entry_price * 0.9995
         return sl_price <= entry_price * 1.0005
 
+    def _has_trailed_or_be_sl(
+        self,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        live_sl_p: float,
+        st_entry: dict | None,
+    ) -> bool:
+        """True once SL has moved to breakeven or continuation-trail profit so TP1 never shrinks to BE noise."""
+        st_be_or_trailed = bool(
+            st_entry and (
+                st_entry.get("be_hit")
+                or st_entry.get("be_hit_time_shield")
+                or st_entry.get("night_be_locked")
+                or st_entry.get("continuation_trailed")
+                or st_entry.get("tp1_hit")
+                or (st_entry.get("trail_stage") or 0) > 0
+            )
+        )
+        return bool(
+            st_be_or_trailed
+            or self._is_sl_at_breakeven(direction, live_sl_p, entry_price)
+            or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
+            or self._tp_sl_heal_lock.get(sym + "_shock_be")
+            or self._tp_sl_heal_lock.get(sym + "_auto_be")
+            or self._tp_sl_heal_lock.get(sym + "_night_be")
+        )
+
     async def _apply_breakeven_shield(
         self,
         session: aiohttp.ClientSession,
@@ -2820,7 +2864,11 @@ class SharkExchangeExecutor:
 
                 live_sl_order_p = _order_sl_price(sl_orders[0]) if sl_orders else 0
                 orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
-                initial_sl_val = live_sl_order_p or orig_sl_stored
+                sl_already_protected = self._has_trailed_or_be_sl(sym, direction, entry_price, live_sl_order_p, state_entry)
+                if sl_already_protected and orig_sl_stored > 0 and orig_sl_stored != entry_price:
+                    initial_sl_val = orig_sl_stored
+                else:
+                    initial_sl_val = live_sl_order_p or orig_sl_stored
                 risk_step = abs(entry_price - initial_sl_val) if (initial_sl_val > 0 and initial_sl_val != entry_price) else (entry_price * 0.015)
                 orig_risk_step = abs(entry_price - orig_sl_stored) if (orig_sl_stored > 0 and orig_sl_stored != entry_price) else risk_step
                 be_risk_step = min(risk_step, orig_risk_step) if (risk_step > 0 and orig_risk_step > 0) else (risk_step or orig_risk_step)
@@ -3233,11 +3281,14 @@ class SharkExchangeExecutor:
                     (st_heal and st_heal.get("continuation_trailed"))
                     or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
                 )
+                is_sl_protected_or_be = self._has_trailed_or_be_sl(
+                    sym, direction, entry_price, live_sl_order_p, st_heal or state_entry
+                )
                 target_r = 1.5
                 if st_heal:
                     target_r = _resolve_target_r(st_heal)
 
-                if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_continuation_trailed and not self._tp_sl_heal_lock.get(realigned_key):
+                if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
                     valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
                     if valid_tp_prices:
                         if direction == "BUY":
@@ -3261,15 +3312,20 @@ class SharkExchangeExecutor:
                     never_healed = last_heal == 0  # Fresh fill — first time we see 0 TPs
                     if never_healed or (time.time() - last_heal > 60):
                         trailed_tp_val = float((st_heal.get("tp1") if st_heal else 0) or 0)
-                        if is_continuation_trailed and trailed_tp_val > 0:
+                        if (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
                             calc_tp1 = round_price(sym, trailed_tp_val)
                         else:
-                            calc_tp1 = round_price(sym, entry_price + target_r * risk_step if direction == "BUY" else entry_price - target_r * risk_step)
+                            tp_risk_step = orig_risk_step if (is_sl_protected_or_be and orig_risk_step > 0) else risk_step
+                            calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
                         reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal"))
                         logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
                         st_heal = get_latest_symbol_state(sym)
+                        orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
                         sl_from_order = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
-                        sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
+                        if is_sl_protected_or_be and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
+                            sl_val = orig_st_sl_heal
+                        else:
+                            sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
                         await self.place_tp_limits(
                             session, sym, direction, entry_price, calc_tp1, calc_tp1, calc_tp1, initial_sl=sl_val)
                         self._tp_sl_heal_lock[sym + "_tp"] = time.time()
