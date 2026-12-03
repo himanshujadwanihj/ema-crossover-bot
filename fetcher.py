@@ -88,34 +88,104 @@ def _get_binance_exchange():
 _cached_pairs = []
 _last_fetch_time = 0.0
 CACHE_DURATION_SECONDS = 3600.0  # Cache volume ranking for 1 hour
+_cached_fapi_crypto_symbols = set()
+_last_fapi_exinfo_time = 0.0
+_FAPI_EXINFO_TTL_SECONDS = 21600.0  # 6 hours
+
+_TRADFI_COMMODITY_BASES = {
+    "XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CL", "OIL", "WTI", "BRENT", "BZ",
+    "COPPER", "BRONZE", "HG", "XPD", "XPT", "PALLADIUM", "PLATINUM", "PAXG",
+}
+_TRADFI_EQUITY_EXTRA_BASES = {
+    "INTC", "AMD", "BABA", "DIS", "PYPL", "BA", "XOM", "SOXL", "SOXS",
+    "SNDK", "SKHY", "SKHYNIX", "KORU", "SPCX", "MU", "SNXX", "ANT", "CRCL",
+}
+_STABLE_PREFIXES = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
+_KNOWN_STABLES = {
+    "U", "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDD", "RLUSD", "RWUSD", "BFUSD", "LDUSD",
+    "AEUR", "PYUSD", "USDE", "USD1", "USD0", "USDS", "WBTC", "CBETH", "WBETH", "STETH", "SUSD", "XUSD",
+}
+
+
+def is_non_crypto_futures_symbol(symbol: str) -> bool:
+    """Return True for stablecoins, commodities, PAXG, and TradFi/US/KR equity tokens."""
+    if not symbol:
+        return True
+    clean = str(symbol).upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
+    base = clean[:-4] if clean.endswith("USDT") else (clean[:-3] if clean.endswith("USD") else clean)
+    if not base:
+        return True
+    if "PAXG" in clean or base in _KNOWN_STABLES or base.endswith("USD") or any(base.startswith(p) for p in _STABLE_PREFIXES):
+        return True
+    if base in _TRADFI_COMMODITY_BASES:
+        return True
+    from config import US_STOCK_TOKENS
+    us_stock_set = {s.upper() for s in US_STOCK_TOKENS} | _TRADFI_EQUITY_EXTRA_BASES
+    if base in us_stock_set or (len(base) > 3 and base.endswith("B") and base[:-1] in us_stock_set):
+        return True
+    return False
+
+
+def _get_fapi_crypto_symbols(now: float) -> set | None:
+    """Return active USDT PERPETUAL COIN symbols from Binance Futures exchangeInfo (6h cached)."""
+    global _cached_fapi_crypto_symbols, _last_fapi_exinfo_time
+    if _cached_fapi_crypto_symbols and (now - _last_fapi_exinfo_time < _FAPI_EXINFO_TTL_SECONDS):
+        return _cached_fapi_crypto_symbols
+    try:
+        import urllib.request
+        import json
+        req = urllib.request.Request(
+            "https://fapi.binance.com/fapi/v1/exchangeInfo",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        coins = {
+            s["symbol"].upper()
+            for s in info.get("symbols", [])
+            if s.get("status") == "TRADING"
+            and s.get("contractType") == "PERPETUAL"
+            and s.get("underlyingType") == "COIN"
+            and s.get("quoteAsset") == "USDT"
+            and s.get("symbol", "").endswith("USDT")
+        }
+        if coins:
+            _cached_fapi_crypto_symbols = coins
+            _last_fapi_exinfo_time = now
+            return coins
+    except Exception:
+        pass
+    return _cached_fapi_crypto_symbols or None
 
 
 def get_top_pairs_by_volume(top_n: int = 100) -> list:
-    """Return top N active USDT futures pairs ranked by 24H quote volume (cached for 1 hour)."""
+    """Return top N active USDT crypto perpetual pairs ranked by 24H quote volume (cached for 1 hour)."""
     global _cached_pairs, _last_fetch_time
     now = time.time()
 
     # Return cached list if valid
     if _cached_pairs and (now - _last_fetch_time < CACHE_DURATION_SECONDS):
-        return _cached_pairs[:top_n]
+        return _cached_pairs if (top_n is None or top_n <= 0) else _cached_pairs[:top_n]
 
     try:
-        # Fetch 24h ticker data directly from Binance Futures API for 100% accurate futures contract coverage
+        # Fetch 24h ticker data directly from Binance Futures API first so Spot/TradFi pairs never hijack Top 25
         import urllib.request
         import json
 
         ticker_urls = [
-            "https://data-api.binance.vision/api/v3/ticker/24hr",
-            "https://api.binance.me/api/v3/ticker/24hr",
-            "https://fapi.binance.com/fapi/v1/ticker/24hr"
+            ("https://fapi.binance.com/fapi/v1/ticker/24hr", True),
+            ("https://data-api.binance.vision/api/v3/ticker/24hr", False),
+            ("https://api.binance.me/api/v3/ticker/24hr", False),
         ]
         raw_data = None
-        for u in ticker_urls:
+        from_fapi = False
+        for u, is_fapi_url in ticker_urls:
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     raw_data = json.loads(resp.read().decode("utf-8"))
                     if raw_data and isinstance(raw_data, list):
+                        from_fapi = is_fapi_url
                         break
             except Exception:
                 continue
@@ -123,19 +193,20 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
         if not raw_data:
             raise RuntimeError("All ticker endpoints failed")
 
+        fapi_crypto_set = _get_fapi_crypto_symbols(now) if from_fapi else None
         pairs = []
-        stable_prefixes = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
-        known_stables = {"U", "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDD", "RLUSD", "AEUR", "PYUSD", "USDE", "USD1", "USD0", "USDS", "WBTC", "CBETH", "WBETH", "STETH"}
-
         for item in raw_data:
-            sym = item.get("symbol", "")
-            if sym.endswith("USDT"):
-                base_coin = sym[:-4].upper()
-                if base_coin not in known_stables and not any(base_coin.startswith(p) for p in stable_prefixes):
-                    quote_vol = float(item.get("quoteVolume") or 0.0)
-                    if quote_vol >= 5000000.0:  # Minimum $5M 24h quote volume
-                        formatted_symbol = f"{base_coin}/USDT"
-                        pairs.append((formatted_symbol, quote_vol))
+            sym = item.get("symbol", "").upper()
+            if not sym.endswith("USDT"):
+                continue
+            if fapi_crypto_set is not None and sym not in fapi_crypto_set:
+                continue
+            if is_non_crypto_futures_symbol(sym):
+                continue
+            quote_vol = float(item.get("quoteVolume") or 0.0)
+            if quote_vol >= 5000000.0:  # Minimum $5M 24h quote volume
+                base_coin = sym[:-4]
+                pairs.append((f"{base_coin}/USDT", quote_vol))
 
         pairs.sort(key=lambda x: x[1], reverse=True)
         top = [p[0] for p in pairs]
@@ -143,7 +214,7 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
         if top:
             _cached_pairs = top
             _last_fetch_time = now
-            logger.info(f"Refreshed top Futures pairs volume list from Binance (found {len(pairs)} pairs >= $5M USDT volume).")
+            logger.info(f"Refreshed top Futures pairs volume list from Binance (found {len(pairs)} pure crypto pairs >= $5M USDT volume).")
             return top if (top_n is None or top_n <= 0) else top[:top_n]
 
     except Exception as e:
@@ -155,16 +226,11 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
         tickers = ex.fetch_tickers()
 
         pairs = []
-        stable_prefixes = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
-        known_stables = {"U", "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDD", "RLUSD", "AEUR", "PYUSD", "USDE", "USD1", "USD0", "USDS", "WBTC", "CBETH", "WBETH", "STETH"}
-        
         for symbol, market in markets.items():
-            base_coin = symbol.split("/")[0].upper()
             if (market.get("quote") == "USDT"
                     and market.get("active", False)
                     and "/" in symbol
-                    and base_coin not in known_stables
-                    and not any(base_coin.startswith(p) for p in stable_prefixes)):
+                    and not is_non_crypto_futures_symbol(symbol)):
                 ticker = tickers.get(symbol, {})
                 quote_vol = float(ticker.get("quoteVolume") or 0.0)
                 if quote_vol >= 5000000.0:
@@ -172,24 +238,46 @@ def get_top_pairs_by_volume(top_n: int = 100) -> list:
 
         pairs.sort(key=lambda x: x[1], reverse=True)
         top = [p[0] for p in pairs]
-        
+
         if top:
             _cached_pairs = top
             _last_fetch_time = now
             logger.info(f"Refreshed top pairs volume list from Binance via ccxt (found {len(pairs)} pairs).")
-            return top[:top_n]
+            return top if (top_n is None or top_n <= 0) else top[:top_n]
 
     except Exception as e2:
         logger.error(f"ccxt fallback failed: {e2}")
         if _cached_pairs:
-            return _cached_pairs[:top_n]
+            return _cached_pairs if (top_n is None or top_n <= 0) else _cached_pairs[:top_n]
         return []
 
-    return _cached_pairs[:top_n]
+    return _cached_pairs if (top_n is None or top_n <= 0) else _cached_pairs[:top_n]
 
 
 _ohlcv_cache = {}
+_ohlcv_cache_limits = {}
 _inflight_ohlcv_locks = {}
+
+
+def _get_valid_cached_ohlcv(cache_key: str, limit: int, ttl: float, now: float):
+    """Return cached OHLCV DataFrame slice only when fresh and satisfying requested limit."""
+    if cache_key not in _ohlcv_cache:
+        return None
+    entry = _ohlcv_cache[cache_key]
+    cached_df, cached_time = entry[0], entry[1]
+    if now - cached_time >= ttl:
+        return None
+    meta = _ohlcv_cache_limits.get(cache_key)
+    req_lim = meta[0] if (meta and meta[1] == id(cached_df)) else len(cached_df)
+    if limit and len(cached_df) < limit and req_lim < limit:
+        return None
+    return cached_df.iloc[-limit:] if (limit and len(cached_df) > limit) else cached_df
+
+
+def _set_cached_ohlcv(cache_key: str, df: pd.DataFrame, limit: int) -> None:
+    """Store OHLCV DataFrame in 2-tuple cache and record its requested limit depth."""
+    _ohlcv_cache[cache_key] = (df, time.time())
+    _ohlcv_cache_limits[cache_key] = (int(limit) if limit else len(df), id(df))
 
 
 def _get_ohlcv_lock(cache_key: str) -> asyncio.Lock:
@@ -572,17 +660,15 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
     elif interval.lower() in ["1d", "1w"]:
         ttl = 300.0  # 5 minutes for 1D/1W
 
-    if cache_key in _ohlcv_cache:
-        cached_df, cached_time = _ohlcv_cache[cache_key]
-        if now - cached_time < ttl:
-            return cached_df
+    cached_fast = _get_valid_cached_ohlcv(cache_key, limit, ttl, now)
+    if cached_fast is not None:
+        return cached_fast
 
     async with _get_ohlcv_lock(cache_key):
         now = time.time()
-        if cache_key in _ohlcv_cache:
-            cached_df, cached_time = _ohlcv_cache[cache_key]
-            if now - cached_time < ttl:
-                return cached_df
+        cached_locked = _get_valid_cached_ohlcv(cache_key, limit, ttl, now)
+        if cached_locked is not None:
+            return cached_locked
 
         clean_gold_key = symbol.replace("/", "").replace("-", "").split(":")[0].upper()
 
@@ -592,7 +678,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                 await asyncio.sleep(0.05)
                 comm_fut_df = await _fetch_usdt_commodity_futures_ohlcv_async(session, clean_gold_key, interval, limit)
             if comm_fut_df is not None and len(comm_fut_df) >= 5:
-                _ohlcv_cache[cache_key] = (comm_fut_df, time.time())
+                _set_cached_ohlcv(cache_key, comm_fut_df, limit)
                 return comm_fut_df
             logger.warning(f"Futures {clean_gold_key} route returned no data for {symbol} {interval}")
             return None
@@ -602,7 +688,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
             loop = asyncio.get_running_loop()
             spot_df = await loop.run_in_executor(None, _fetch_spot_gold_sync, symbol, interval, limit)
             if spot_df is not None and len(spot_df) >= 5:
-                _ohlcv_cache[cache_key] = (spot_df, time.time())
+                _set_cached_ohlcv(cache_key, spot_df, limit)
                 return spot_df
             logger.warning(f"Spot gold route returned no data for {symbol} {interval}, falling back to Binance")
 
@@ -612,7 +698,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
             loop = asyncio.get_running_loop()
             comm_df = await loop.run_in_executor(None, _fetch_commodity_sync, symbol, interval, limit)
             if comm_df is not None and len(comm_df) >= 5:
-                _ohlcv_cache[cache_key] = (comm_df, time.time())
+                _set_cached_ohlcv(cache_key, comm_df, limit)
                 return comm_df
             logger.warning(f"Commodity route returned no data for {symbol} {interval}")
 
@@ -672,7 +758,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                                     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
                                     df = df.set_index("timestamp")
                                     res_df = df.astype(float)
-                                    _ohlcv_cache[cache_key] = (res_df, time.time())
+                                    _set_cached_ohlcv(cache_key, res_df, limit)
                                     return res_df
                     except Exception:
                         continue
@@ -683,7 +769,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                     loop = asyncio.get_running_loop()
                     yf_df = await loop.run_in_executor(None, _fetch_stock_yfinance_sync, yf_ticker, interval, limit)
                     if yf_df is not None and len(yf_df) >= 5:
-                        _ohlcv_cache[cache_key] = (yf_df, time.time())
+                        _set_cached_ohlcv(cache_key, yf_df, limit)
                         logger.info(f"Loaded US Stock {symbol} ({yf_ticker}) via yfinance fallback.")
                         return yf_df
 

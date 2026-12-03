@@ -723,7 +723,8 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
 
     try:
         from fetcher import fetch_ohlcv_async
-        df_btc = await fetch_ohlcv_async(session, "BTC/USDT", "15m", 10, semaphore)
+        from config import OHLCV_LIMIT
+        df_btc = await fetch_ohlcv_async(session, "BTC/USDT", "15m", OHLCV_LIMIT, semaphore)
         if df_btc is None or len(df_btc) < 2:
             return False, 0.0
 

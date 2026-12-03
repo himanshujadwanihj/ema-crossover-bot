@@ -2290,5 +2290,170 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             tb.BATCH_BREAKOUTS[:] = old_brk
 
 
+    async def test_btc_ohlcv_cache_depth_and_top25_crypto_hygiene(self):
+        import json
+        import time
+        import config as cfg
+        import fetcher
+        import indicators as ind
+
+        old_cache = dict(fetcher._ohlcv_cache)
+        old_limits = dict(fetcher._ohlcv_cache_limits)
+        old_pairs = list(fetcher._cached_pairs)
+        old_pairs_ts = fetcher._last_fetch_time
+        old_exinfo = set(fetcher._cached_fapi_crypto_symbols)
+        old_exinfo_ts = fetcher._last_fapi_exinfo_time
+        try:
+            # 1. Small-limit OHLCV cache entry (e.g. 10 rows) must NOT satisfy OHLCV_LIMIT=150 request
+            fetcher._ohlcv_cache.clear()
+            fetcher._ohlcv_cache_limits.clear()
+            idx_10 = pd.date_range("2026-12-03 08:00", periods=10, freq="15min", tz="UTC")
+            df_10 = pd.DataFrame({
+                "open": [100.0] * 10, "high": [101.0] * 10, "low": [99.0] * 10,
+                "close": [100.5] * 10, "volume": [500.0] * 10, "taker_buy_vol": [250.0] * 10,
+            }, index=idx_10)
+            fetcher._ohlcv_cache["BTC/USDT_15m"] = (df_10, time.time())  # Legacy 2-tuple (10 rows)
+
+            base_ms = int(datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            klines_150 = [
+                [base_ms + i * 900_000, "53000", "53100", "52900", "53050", "1200", 0, 0, 0, "650"]
+                for i in range(150)
+            ]
+
+            class _FakeResp:
+                status = 200
+                async def json(self):
+                    return klines_150
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    return False
+
+            mock_sess = MagicMock()
+            mock_sess.get.return_value = _FakeResp()
+            sem = asyncio.Semaphore(2)
+
+            res_150 = await fetcher.fetch_ohlcv_async(mock_sess, "BTC/USDT", "15m", cfg.OHLCV_LIMIT, sem)
+            self.assertIsNotNone(res_150)
+            self.assertEqual(len(res_150), 150)
+            self.assertEqual(mock_sess.get.call_count, 1)
+
+            # Requesting 10 rows while 150 rows cached serves sliced 10 without shrinking underlying cache
+            res_10 = await fetcher.fetch_ohlcv_async(mock_sess, "BTC/USDT", "15m", 10, sem)
+            self.assertEqual(len(res_10), 10)
+            self.assertEqual(mock_sess.get.call_count, 1)
+            res_150_again = await fetcher.fetch_ohlcv_async(mock_sess, "BTC/USDT", "15m", cfg.OHLCV_LIMIT, sem)
+            self.assertEqual(len(res_150_again), 150)
+            self.assertEqual(mock_sess.get.call_count, 1)
+
+            # 2. check_btc_volatility_shock requests full OHLCV_LIMIT (never limit=10)
+            ind._btc_shock_until = None
+            captured_limits = []
+            async def _spy_fetch(session, sym, itv, lim, semaphore):
+                captured_limits.append(lim)
+                return res_150
+            with patch("fetcher.fetch_ohlcv_async", new=_spy_fetch):
+                await ind.check_btc_volatility_shock(MagicMock(), sem)
+            self.assertEqual(captured_limits, [cfg.OHLCV_LIMIT])
+
+            # 3. Non-crypto / TradFi / Stablecoin hygiene & Cloud prefix safety
+            for bad in ["RWUSD/USDT", "SOXLB/USDT", "NVDAB/USDT", "SKHYNIX/USDT", "ANTB/USDT", "PAXG/USDT", "XAU/USDT", "CL/USDT"]:
+                self.assertTrue(fetcher.is_non_crypto_futures_symbol(bad), bad)
+            for good in ["BTC/USDT", "SOL/USDT", "AVAX/USDT", "1000PEPE/USDT", "CLOUD/USDT"]:
+                self.assertFalse(fetcher.is_non_crypto_futures_symbol(good), good)
+
+            # 4. Futures-first Top-25 + is_allowed_trading_asset parity (even if Vision/TradFi inject garbage)
+            fetcher._cached_pairs.clear()
+            fetcher._last_fetch_time = 0.0
+            fetcher._cached_fapi_crypto_symbols.clear()
+            fetcher._last_fapi_exinfo_time = 0.0
+
+            fapi_tickers = [
+                {"symbol": "SOXLUSDT", "quoteVolume": "900000000"},
+                {"symbol": "XAUUSDT", "quoteVolume": "850000000"},
+                {"symbol": "BTCUSDT", "quoteVolume": "800000000"},
+                {"symbol": "RWUSDUSDT", "quoteVolume": "750000000"},
+                {"symbol": "SKHYNIXUSDT", "quoteVolume": "700000000"},
+                {"symbol": "ANTUSDT", "quoteVolume": "650000000"},
+                {"symbol": "SOLUSDT", "quoteVolume": "600000000"},
+                {"symbol": "1000PEPEUSDT", "quoteVolume": "500000000"},
+                {"symbol": "AVAXUSDT", "quoteVolume": "400000000"},
+                {"symbol": "CLOUDUSDT", "quoteVolume": "300000000"},
+            ]
+            fapi_exinfo = {
+                "symbols": [
+                    {"symbol": "SOXLUSDT", "status": "TRADING", "contractType": "TRADIFI_PERPETUAL", "underlyingType": "EQUITY", "quoteAsset": "USDT"},
+                    {"symbol": "XAUUSDT", "status": "TRADING", "contractType": "TRADIFI_PERPETUAL", "underlyingType": "COMMODITY", "quoteAsset": "USDT"},
+                    {"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN", "quoteAsset": "USDT"},
+                    {"symbol": "SKHYNIXUSDT", "status": "TRADING", "contractType": "TRADIFI_PERPETUAL", "underlyingType": "KR_EQUITY", "quoteAsset": "USDT"},
+                    {"symbol": "ANTUSDT", "status": "TRADING", "contractType": "TRADIFI_PERPETUAL", "underlyingType": "EQUITY", "quoteAsset": "USDT"},
+                    {"symbol": "SOLUSDT", "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN", "quoteAsset": "USDT"},
+                    {"symbol": "1000PEPEUSDT", "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN", "quoteAsset": "USDT"},
+                    {"symbol": "AVAXUSDT", "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN", "quoteAsset": "USDT"},
+                    {"symbol": "CLOUDUSDT", "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN", "quoteAsset": "USDT"},
+                ]
+            }
+
+            class _FakeUrlResp:
+                def __init__(self, payload):
+                    self._raw = json.dumps(payload).encode("utf-8")
+                def read(self):
+                    return self._raw
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            def _fake_urlopen(req, timeout=5):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "fapi.binance.com/fapi/v1/ticker/24hr" in url:
+                    return _FakeUrlResp(fapi_tickers)
+                if "fapi.binance.com/fapi/v1/exchangeInfo" in url:
+                    return _FakeUrlResp(fapi_exinfo)
+                raise RuntimeError(f"Unexpected fallback URL {url}")
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                top_list = fetcher.get_top_pairs_by_volume(top_n=25)
+                self.assertEqual(top_list, ["BTC/USDT", "SOL/USDT", "1000PEPE/USDT", "AVAX/USDT", "CLOUD/USDT"])
+                self.assertTrue(cfg.is_allowed_trading_asset("AVAX/USDT"))
+                self.assertTrue(cfg.is_allowed_trading_asset("1000PEPE/USDT"))
+                self.assertTrue(cfg.is_allowed_trading_asset("PEPE/USDT"))
+                self.assertTrue(cfg.is_allowed_trading_asset("CLOUD/USDT"))
+                self.assertFalse(cfg.is_allowed_trading_asset("SOXLB/USDT"))
+                self.assertFalse(cfg.is_allowed_trading_asset("RWUSD/USDT"))
+                self.assertFalse(cfg.is_allowed_trading_asset("SKHYNIX/USDT"))
+
+            # Spot fallback still excludes RWUSD/SOXLB/ANTB when fapi is unreachable
+            fetcher._cached_pairs.clear()
+            fetcher._last_fetch_time = 0.0
+            vision_tickers = [
+                {"symbol": "RWUSDUSDT", "quoteVolume": "70000000"},
+                {"symbol": "SOXLBUSDT", "quoteVolume": "60000000"},
+                {"symbol": "ANTBUSDT", "quoteVolume": "50000000"},
+                {"symbol": "AVAXUSDT", "quoteVolume": "40000000"},
+            ]
+            def _fake_vision_urlopen(req, timeout=5):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "fapi.binance.com" in url:
+                    raise TimeoutError("fapi timeout")
+                if "data-api.binance.vision" in url:
+                    return _FakeUrlResp(vision_tickers)
+                raise RuntimeError(url)
+
+            with patch("urllib.request.urlopen", side_effect=_fake_vision_urlopen):
+                fb_list = fetcher.get_top_pairs_by_volume(top_n=25)
+                self.assertEqual(fb_list, ["AVAX/USDT"])
+        finally:
+            fetcher._ohlcv_cache.clear()
+            fetcher._ohlcv_cache.update(old_cache)
+            fetcher._ohlcv_cache_limits.clear()
+            fetcher._ohlcv_cache_limits.update(old_limits)
+            fetcher._cached_pairs[:] = old_pairs
+            fetcher._last_fetch_time = old_pairs_ts
+            fetcher._cached_fapi_crypto_symbols.clear()
+            fetcher._cached_fapi_crypto_symbols.update(old_exinfo)
+            fetcher._last_fapi_exinfo_time = old_exinfo_ts
+
+
 if __name__ == "__main__":
     unittest.main()
