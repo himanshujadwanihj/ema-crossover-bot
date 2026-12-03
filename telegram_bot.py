@@ -375,7 +375,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     #    - If timeframe is 5M/15M Gold Scalp: Allowed directly.
     #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (or Option B 2★ 1H+4H Bull Long).
     from market_cache import is_2star_1h_4h_bull_long
-    is_valid_2star_long = is_2star_1h_4h_bull_long(signal, tf_states, tf_label)
+    is_valid_2star_long = is_2star_1h_4h_bull_long(signal, tf_states, tf_label, symbol=symbol)
 
     if is_retest:
         if not is_gold_scalp and aligned_count < 3 and not is_valid_2star_long:
@@ -1009,6 +1009,22 @@ async def flush_alerts():
 
     EMA_CROSS_CHANNEL = "-1004463573705"
     EMA_SCANNER_CHANNEL = "-1004332146822"
+
+    # Resolve conflicting opposing directions (LONG vs SHORT) across engines before dispatching batch alerts
+    all_pending = list(BATCH_BREAKOUTS) + list(BATCH_CROSSOVERS) + list(BATCH_RETESTS)
+    if len(all_pending) > 1:
+        from market_cache import resolve_symbol_direction_conflicts, _canon_conflict_symbol
+        winners = resolve_symbol_direction_conflicts(all_pending, log_conflicts=True)
+        win_dir_by_sym = {
+            _canon_conflict_symbol(w.get("symbol", "")): str(w.get("signal", "")).upper()
+            for w in winners
+        }
+        def _matches_win_dir(it):
+            wd = win_dir_by_sym.get(_canon_conflict_symbol(it.get("symbol", "")))
+            return (not wd) or str(it.get("signal", "")).upper() == wd
+        BATCH_CROSSOVERS[:] = [x for x in BATCH_CROSSOVERS if _matches_win_dir(x)]
+        BATCH_RETESTS[:] = [x for x in BATCH_RETESTS if _matches_win_dir(x)]
+        BATCH_BREAKOUTS[:] = [x for x in BATCH_BREAKOUTS if _matches_win_dir(x)]
 
     # 1. EMA Cross Channel (-1004463573705):
     # Sends fresh crossovers across ALL scanned coins:

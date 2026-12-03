@@ -417,10 +417,11 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             from indicators import get_macro_structure
             macro_struct = get_macro_structure(tf_data["1D"])
             
-        # -- 0. DEDICATED SQUEEZE BREAKOUT ENGINE (Completely decoupled from EMA Crossovers) --
-        # Paused for crypto during active BTC Volatility Shock to avoid multi-coin whipsaw SLs.
+        # -- 0. DEDICATED SQUEEZE & T5 BOTTOM RECLAIM ENGINE (Completely decoupled from EMA Crossovers) --
+        # T5 Crypto Daily-Bottom Reclaim runs even during BTC Shock (self-gated by not btc_15m_dumping & Delta);
+        # Branch B (1H Squeeze) remains paused for crypto during active BTC Volatility Shock.
         df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-        if (not in_crypto_shock) and df_1h is not None and len(df_1h) >= 25:
+        if df_1h is not None and len(df_1h) >= 25:
             try:
                 # 1. STRICT CANDLE FRESHNESS GATE: Must be freshly completed 1H candle (within 1 hour)
                 candle_dt = _to_utc_dt(df_1h.index[-2])
@@ -486,7 +487,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     # ─────────────────────────────────────────────────────────────
                     from config import is_allowed_trading_asset
                     is_comm_trap = is_commodity_symbol(symbol)
-                    if is_comm_trap and is_valid_consolidation:
+                    if is_comm_trap and (not in_crypto_shock) and is_valid_consolidation:
                         # 1. BEAR TRAP REVERSAL (Bottom Support Sweep + Reclaim -> BUY, Commodities):
                         if c_low < range_low:
                             sweep_depth_pct = ((range_low - c_low) / range_low) * 100.0
@@ -609,7 +610,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     # ─────────────────────────────────────────────────────────────
                     # DUAL ENGINE: BRANCH B — PRE-SQUEEZE RADAR (V2: Candle-Close Inv, 6h Window, 1H+4H Align, Retest-Only 2.2R)
                     # ─────────────────────────────────────────────────────────────
-                    if not sq_signal and not sq_candidate:
+                    if (not in_crypto_shock) and (not sq_signal) and (not sq_candidate):
                         # MODE A: Dedicated Pre-Squeeze Radar (Continuous Lifecycle Tracking)
                         if has_radar:
                             radar_trigger = float(radar_entry.get('trigger_entry', 0.0))
@@ -1470,7 +1471,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 set_coin_cooldown(symbol, tf=label)
 
                 from market_cache import is_2star_1h_4h_bull_long
-                is_1h_4h_bull = is_2star_1h_4h_bull_long(signal, tf_states, label)
+                is_1h_4h_bull = is_2star_1h_4h_bull_long(signal, tf_states, label, symbol=symbol)
                 cand = {
                     "symbol": symbol,
                     "signal": signal,
@@ -2174,13 +2175,9 @@ async def main_loop():
                                     active_pairs.insert(0, major)
                         
                         if is_shock_active and not shock_ctx.get("is_clean_cascade"):
-                            from market_cache import is_commodity_symbol, is_stock_symbol
-                            active_pairs = [sym for sym in active_pairs if is_commodity_symbol(sym) or is_stock_symbol(sym)]
-                            if not active_pairs:
-                                record_quiet_scan_event("BTC Volatility Shock")
-                                await maybe_dispatch_inactivity_notice(session)
-                                await asyncio.sleep(15)
-                                continue
+                            # Engine-level in_crypto_shock pauses regular crossovers, 1H squeezes, pullbacks,
+                            # and non-cascade runaway chases while keeping T5 Daily-Bottom Reclaim live for crypto.
+                            logger.debug("BTC whipsaw shock active — crypto restricted to T5 Daily-Bottom Reclaim only.")
 
                         from market_cache import refresh_btc_pulse_async
                         await refresh_btc_pulse_async(session, semaphore)
@@ -2353,7 +2350,7 @@ async def main_loop():
                                 # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups,
                                 # plus Option B: verified 2-Star (2/4) 1H BUY strictly when 1H + 4H are Bullish!
                                 from market_cache import is_2star_1h_4h_bull_long
-                                is_2star_bull_long = is_2star_1h_4h_bull_long(sig, c.get("tf_states"), c.get("tf_label", "1H"), cand=c)
+                                is_2star_bull_long = is_2star_1h_4h_bull_long(sig, c.get("tf_states"), c.get("tf_label", "1H"), cand=c, symbol=sym)
                                 if stars < 3 and not is_2star_bull_long:
                                     return False, f"Confluence is only {stars}/4 stars (Minimum 3-Star HTF alignment required for execution)."
 
@@ -2493,6 +2490,10 @@ async def main_loop():
                                     else:
                                         await notify_signal_rejection(rej_sym, c.get("signal"), reason, cand=c)
 
+                            if eligible_candidates:
+                                from market_cache import resolve_symbol_direction_conflicts
+                                eligible_candidates = resolve_symbol_direction_conflicts(eligible_candidates, log_conflicts=True)
+
                             if eligible_candidates and not executor.is_configured():
                                 from config import PAPER_TRADING_ENABLED
                                 if not PAPER_TRADING_ENABLED:
@@ -2522,12 +2523,8 @@ async def main_loop():
                                     else:
                                         tier = 1
 
-                                    stars = c.get("aligned_count", 0)
-                                    early = 0.5 if c.get("is_30m_early") else 0.0
-                                    sq_boost = 1.0 if (c.get("is_dedicated_squeeze") or c.get("is_runaway_chase")) else 0.0
-                                    signal_score = stars + early + sq_boost
-                                    rr_score = c.get("rr3") or c.get("rr2") or 1.5
-                                    return (tier, signal_score, rr_score)
+                                    from market_cache import candidate_priority_score as _cand_prio
+                                    return (tier, *_cand_prio(c))
 
                                 eligible_candidates.sort(key=_coin_tier_rank, reverse=True)
                                 top_candidates = eligible_candidates

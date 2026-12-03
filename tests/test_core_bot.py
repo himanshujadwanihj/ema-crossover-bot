@@ -2139,6 +2139,156 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             tb._RECENT_ALERT_TIMESTAMPS.clear()
             tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
 
+    async def test_t5_shock_exempt_gold_2star_scalp_and_conflict_priority(self):
+        """
+        Verifies the 3 suffocation & conflict-priority fixes:
+        1) T5 Crypto Daily-Bottom Reclaim remains active during BTC Whipsaw Shock (even btc_2h_ret=-4.5% once not 15m dumping).
+        2) Gold (XAU/USDT) 5M/15M BUY scalps are eligible under 2-Star (1H+4H Bullish) with AI >= 72 & ADX >= 24;
+           Crypto 15M 2-Star stays strictly blocked.
+        3) resolve_symbol_direction_conflicts & flush_alerts pick single highest-priority/AI-score direction when engines disagree.
+        """
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import asyncio
+        from datetime import datetime, timezone, timedelta
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import telegram_bot as tb
+        import main as bot_main
+
+        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
+        idx_1d = pd.date_range(end=idx_1h[-1].normalize(), periods=30, freq="1D", tz="UTC")
+        d_closes = np.linspace(140.0, 99.6, 30)
+        d_lows = np.minimum(d_closes - 0.1, 100.0)
+        d_lows[-3:] = [99.5, 99.5, 99.0]
+        df_1d_bot = pd.DataFrame({
+            "open": d_closes + 1.0, "high": d_closes + 1.5, "low": d_lows,
+            "close": d_closes, "volume": np.full(30, 50000.0),
+        }, index=idx_1d)
+        df_1d_bot.iloc[-1] = [100.0, 102.0, 99.0, 101.6, 50000.0]
+
+        op = np.full(60, 110.1)
+        hi = np.full(60, 110.4)
+        lo = np.full(60, 109.7)
+        cl = np.full(60, 110.0)
+        vol = np.full(60, 1000.0)
+        tbv = np.full(60, 520.0)
+        for k, val in enumerate([107.0, 104.0, 101.5, 99.8], start=39):
+            cl[k], op[k], hi[k], lo[k] = val, val + 1.5, val + 1.7, val - 0.15
+        lo[42] = 99.5
+        for k, val in enumerate([100.4, 101.0, 101.4, 101.7, 101.9, 102.0, 101.8, 101.6], start=43):
+            cl[k], op[k], hi[k], lo[k] = val, val - 0.2, val + 0.2, val - 0.4
+        for k, val in enumerate([101.3, 101.0, 100.7, 100.4, 100.1, 99.9], start=51):
+            cl[k], op[k], hi[k], lo[k] = val, val + 0.15, val + 0.25, val - 0.15
+        op[57], hi[57], lo[57], cl[57] = 99.9, 100.0, 99.1, 99.6
+        op[58], hi[58], lo[58], cl[58], vol[58], tbv[58] = 99.6, 101.8, 99.4, 101.6, 1800.0, 1170.0
+        op[59], hi[59], lo[59], cl[59], vol[59], tbv[59] = 101.6, 101.8, 101.3, 101.5, 600.0, 330.0
+        df_1h_t5 = pd.DataFrame({
+            "open": op, "high": hi, "low": lo, "close": cl, "volume": vol, "taker_buy_vol": tbv,
+        }, index=idx_1h)
+        idx_15m = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        df_15m_t5 = pd.DataFrame({
+            "open": np.full(40, 101.4), "high": np.full(40, 101.7),
+            "low": np.full(40, 101.2), "close": np.full(40, 101.5), "volume": np.full(40, 500.0),
+        }, index=idx_15m)
+
+        old_pulse = dict(mc._BTC_PULSE)
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        old_ret = list(tb.BATCH_RETESTS)
+        old_brk = list(tb.BATCH_BREAKOUTS)
+        try:
+            mc._BTC_PULSE = {
+                "btc_15m_dumping": False, "btc_15m_pumping": False,
+                "btc_1h_bullish": False, "btc_1h_bearish": True,
+                "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": False,
+                "btc_1h_rsi": 16.0, "btc_1h_live_rsi": 19.0,
+                "btc_2h_ret": -4.5, "btc_4h_ret": -4.8,
+            }
+
+            # 1. T5 triggers cleanly even during Whipsaw Shock (Cascade=False, btc_2h_ret=-4.5%)
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("config.is_allowed_trading_asset", return_value=True), \
+                 patch("state.is_already_sent", return_value=False), \
+                 patch("state.is_coin_on_cooldown", return_value=False), \
+                 patch("state.set_coin_cooldown"), \
+                 patch("state.mark_sent"), \
+                 patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                     "funding_pct": 0.0,
+                     "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": 22.0, "absorption_flag": False},
+                 })), \
+                 patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+                 patch("indicators.analyze_crossovers", return_value=[]):
+                t5_shock_res = await bot_main.process_symbol_async(
+                    MagicMock(), "SOL/USDT", asyncio.Semaphore(2),
+                    tf_data={"15M": df_15m_t5, "1H": df_1h_t5, "4H": df_1h_t5, "1D": df_1d_bot, "1W": df_1d_bot},
+                    shock_ctx={"active": True, "is_clean_cascade": False, "direction": "SELL"},
+                    tf_states={"15M": "bullish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                self.assertTrue([x for x in (t5_shock_res or []) if x.get("is_t5_bottom_long")], "T5 must stay active during BTC whipsaw shock")
+
+            # 2. Gold 15M 2-Star BUY (1H+4H Bullish, 1D Bearish) passes; Crypto 15M 2-Star stays blocked
+            st_2s_bull = {"1H": "bullish", "4H": "bullish", "1D": "bearish", "1W": "bearish"}
+            self.assertTrue(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "15M", symbol="XAU/USDT"))
+            self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "15M", symbol="SOL/USDT"))
+            check_elig = _extract_eligibility_fn()
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("config.is_allowed_trading_asset", return_value=True), \
+                 patch("signal_analyser.analyse_signal", return_value={"score": 78, "verdict": "HIGH", "components": {}}):
+                ok_xau15, r_xau15 = await check_elig({
+                    "symbol": "XAU/USDT", "signal": "BUY", "aligned_count": 2, "rsi": 63.0,
+                    "adx": 28.9, "volume": 16300.0, "volume_sma": 7290.0,
+                    "macd_line": 1.7, "macd_signal_val": 0.7, "body_ratio": 0.72,
+                    "tf_label": "15M", "cross_type": "9/26 EMA Cross", "tf_states": st_2s_bull,
+                })
+                self.assertTrue(ok_xau15, r_xau15)
+                ok_sol15, _ = await check_elig({
+                    "symbol": "SOL/USDT", "signal": "BUY", "aligned_count": 2, "rsi": 55.0,
+                    "adx": 28.0, "volume": 1600.0, "volume_sma": 1000.0,
+                    "macd_line": 1.7, "macd_signal_val": 0.7, "body_ratio": 0.72,
+                    "tf_label": "15M", "cross_type": "9/26 EMA Cross", "tf_states": st_2s_bull,
+                })
+                self.assertFalse(ok_sol15)
+
+            # 3. Conflict resolver & flush_alerts priority resolution (LONG vs SHORT)
+            st_b = {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"}
+            st_s = {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"}
+            sol_t5_buy = {"symbol": "SOL/USDT", "signal": "BUY", "tf_label": "1H", "is_t5_bottom_long": True, "quality_score": 74, "aligned_count": 0, "target_r": 2.0, "tf_states": st_s, "entry": 100.0, "sl": 98.0, "tp": 104.0, "cross_type": "1H Bottom Reclaim"}
+            sol_pb_sell = {"symbol": "SOL/USDT", "signal": "SELL", "tf_label": "1H", "is_retest": True, "quality_score": 82, "aligned_count": 3, "target_r": 1.5, "tf_states": st_s, "entry": 100.0, "sl": 102.0, "tp": 97.0, "cross_type": "EMA 9 Resistance Retest"}
+            eth_buy = {"symbol": "ETH/USDT", "signal": "BUY", "tf_label": "1H", "quality_score": 84, "aligned_count": 3, "target_r": 1.5, "tf_states": st_b, "entry": 2000.0, "sl": 1970.0, "tp": 2045.0, "cross_type": "9/26 EMA Cross"}
+            eth_sell = {"symbol": "ETH/USDT", "signal": "SELL", "tf_label": "1H", "quality_score": 71, "aligned_count": 3, "target_r": 1.5, "tf_states": st_s, "entry": 2000.0, "sl": 2030.0, "tp": 1955.0, "cross_type": "9/26 EMA Cross"}
+            xau_a = {"symbol": "XAU/USDT", "signal": "BUY", "tf_label": "15M", "quality_score": 80, "aligned_count": 2, "target_r": 1.5, "tf_states": st_2s_bull, "entry": 3600.0, "sl": 3580.0, "tp": 3630.0, "cross_type": "9/26 EMA Cross"}
+            xau_b = {"symbol": "XAU/USD", "signal": "SELL", "tf_label": "1H", "is_trap_reversal": True, "quality_score": 76, "aligned_count": 1, "target_r": 1.5, "tf_states": st_s, "entry": 3600.0, "sl": 3620.0, "tp": 3570.0, "cross_type": "Bull Trap"}
+
+            winners = mc.resolve_symbol_direction_conflicts([sol_pb_sell, sol_t5_buy, eth_sell, eth_buy, xau_a, xau_b], log_conflicts=True)
+            win_map = {mc._canon_conflict_symbol(w["symbol"]): w["signal"] for w in winners}
+            self.assertEqual(win_map["SOLUSDT"], "BUY")
+            self.assertEqual(win_map["ETHUSDT"], "BUY")
+            self.assertEqual(win_map["XAUUSDT"], "SELL")
+
+            tb.BATCH_BREAKOUTS[:] = [sol_t5_buy]
+            tb.BATCH_CROSSOVERS[:] = [eth_buy, eth_sell]
+            tb.BATCH_RETESTS[:] = [sol_pb_sell]
+            mock_reg = AsyncMock()
+            with patch("config.PAPER_TRADING_ENABLED", True), \
+                 patch("telegram_bot.send_text_to_chat", new=AsyncMock()), \
+                 patch("telegram_bot._send_chunked_digest", new=AsyncMock()), \
+                 patch("filter_bot.dispatch_filtered_alert", new=AsyncMock()), \
+                 patch("paper_trader.register_paper_trade", new=mock_reg):
+                await tb.flush_alerts()
+                dispatched = [(c.args[0]["symbol"], c.args[0]["signal"]) for c in mock_reg.call_args_list]
+                self.assertEqual(sorted(dispatched), [("ETH/USDT", "BUY"), ("SOL/USDT", "BUY")])
+                self.assertEqual(tb.BATCH_CROSSOVERS, [])
+                self.assertEqual(tb.BATCH_RETESTS, [])
+                self.assertEqual(tb.BATCH_BREAKOUTS, [])
+        finally:
+            mc._BTC_PULSE = old_pulse
+            tb.BATCH_CROSSOVERS[:] = old_cross
+            tb.BATCH_RETESTS[:] = old_ret
+            tb.BATCH_BREAKOUTS[:] = old_brk
+
 
 if __name__ == "__main__":
     unittest.main()

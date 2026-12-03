@@ -4,9 +4,12 @@ Maintains latest EMA status across 1H, 4H, 8H, 1D, 1W for all scanned coins.
 Supports ANY single timeframe, any combination, and full confluence queries.
 """
 
+import logging
 import zoneinfo
 from datetime import datetime, timezone
 from indicators import _compute_indicators
+
+logger = logging.getLogger("market_cache")
 
 ist_tz = zoneinfo.ZoneInfo("Asia/Kolkata")
 TF_HOURS = {"15m": 0.25, "1H": 1, "4H": 4, "1D": 24, "1W": 168}
@@ -315,7 +318,7 @@ def is_btc_safe_for_altcoins(
                 return False, "BTC 1H Macro is Bearish (Below 26 EMA) — Altcoin Longs prohibited"
             if pulse.get("btc_1h_reclaimed_bear", False):
                 return False, "BTC closed 2 consecutive 1H bars below 26 EMA — Altcoin Longs blocked"
-        if btc_2h_ret <= (-3.0 if is_bottom_reversal else -1.8):
+        if btc_2h_ret <= (-8.0 if is_bottom_reversal else -1.8):
             return False, f"BTC 2H drop {btc_2h_ret:+.2f}% — Altcoin Longs blocked"
         if not is_cascade_chaser and (
             (btc_1h_rsi is not None and btc_1h_rsi >= 72.0) or (btc_live_rsi is not None and btc_live_rsi >= 75.0)
@@ -350,12 +353,14 @@ def is_btc_safe_for_altcoins(
     return True, "Safe"
 
 
-def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str = "1H", cand: dict = None) -> bool:
-    """Option B: Allow 2-Star BUY setups on 1H strictly when BOTH 1H and 4H are Bullish."""
+def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str = "1H", cand: dict = None, symbol: str = "") -> bool:
+    """Option B: Allow 2-Star BUY setups on 1H (and Gold 5M/15M scalps) strictly when BOTH 1H and 4H are Bullish."""
     if str(signal or "").upper() not in ("BUY", "LONG"):
         return False
     tf_u = str(tf_label or (cand or {}).get("tf_label", "")).upper().replace("MIN", "M")
-    if tf_u != "1H":
+    sym_eff = str(symbol or (cand or {}).get("symbol", "")).upper()
+    is_gold_scalp = bool(sym_eff and ("XAU" in sym_eff) and tf_u in ("5M", "15M"))
+    if tf_u != "1H" and not is_gold_scalp:
         return False
     states = tf_states or ((cand or {}).get("tf_states") if cand else None) or {}
     if states:
@@ -722,7 +727,7 @@ def detect_t5_daily_bottom_long(
       4. PDL / 7D Low / 12H Low liquidity sweep (0.05% - 4.0%) within last 6 closed 1H bars
       5. 1H Bullish RSI Divergence (recent 4-bar low <= prior 5..28-bar low * 1.002 & RSI > +2.5 pts)
       6. Buying Volume confirmation (vol >= 1.0x SMA20 & closed 1H taker delta >= -5.0% when available)
-      7. BTC 15M not actively dumping & 2H return > -3.0%
+      7. BTC 15M not actively dumping & 2H return > -8.0%
     """
     if not symbol or not isinstance(tf_data, dict):
         return None
@@ -925,3 +930,93 @@ def summarize_market_regime_snapshot() -> dict:
         "daily_bottom_coins": daily_bottom_coins,
         "choppy_adx_count": choppy_adx_count,
     }
+
+
+def _canon_conflict_symbol(symbol: str) -> str:
+    """Normalizes symbol aliases (e.g. XAU/USD, XAU/USDT, XAUUSDT -> XAUUSDT) for conflict checks."""
+    try:
+        from config import to_shark_symbol
+        return to_shark_symbol(symbol or "")
+    except Exception:
+        return str(symbol or "").upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
+
+
+def candidate_priority_score(cand: dict) -> tuple:
+    """
+    Ranks trade candidates across conflicting engines/directions by:
+      1) Engine Priority Tier (50: T5 / Runaway Chase / ETH-Tight -> 40: Trap / 1H Squeeze -> 30: HTF Cross -> 20: Retest -> 10: 30M/Scalp)
+      2) AI Quality Score (0-100)
+      3) HTF Aligned Star Count (0-4)
+      4) Risk-Reward Target
+      5) Volume Surge Ratio
+      6) Non-30M Early flag
+    """
+    if not isinstance(cand, dict):
+        return (0, 0, 0, 0.0, 0.0, 0)
+    tf_u = str(cand.get("tf_label", "")).upper().replace("MIN", "M")
+    if cand.get("is_t5_bottom_long") or cand.get("is_runaway_chase") or cand.get("is_eth_tight_squeeze"):
+        setup_tier = 50
+    elif cand.get("is_trap_reversal") or cand.get("is_dedicated_squeeze"):
+        setup_tier = 40
+    elif tf_u in ("1H", "4H", "1D", "1W") and not cand.get("is_retest") and not cand.get("is_30m_early"):
+        setup_tier = 30
+    elif cand.get("is_retest"):
+        setup_tier = 20
+    else:
+        setup_tier = 10
+
+    ai_raw = cand.get("quality_score")
+    if ai_raw is None and isinstance(cand.get("analysis"), dict):
+        ai_raw = cand["analysis"].get("score")
+    ai_score = int(ai_raw or 0)
+    stars = int(cand.get("aligned_count") or 0)
+    rr = float(cand.get("target_r") or cand.get("rr2") or cand.get("rr") or 1.5)
+    vol_r = cand.get("vol_ratio")
+    if vol_r is None and cand.get("volume") and cand.get("volume_sma"):
+        try:
+            vs = float(cand["volume_sma"])
+            vol_r = float(cand["volume"]) / vs if vs > 0 else 1.0
+        except (TypeError, ValueError):
+            vol_r = 1.0
+    vol_val = float(vol_r or 1.0)
+    non_early = 0 if cand.get("is_30m_early") else 1
+    return (setup_tier, ai_score, stars, round(rr, 2), round(vol_val, 3), non_early)
+
+
+def resolve_symbol_direction_conflicts(candidates: list, log_conflicts: bool = False) -> list:
+    """
+    Resolves same-symbol multi-engine / opposing-direction (LONG vs SHORT) conflicts by selecting
+    the single highest-priority & highest-AI-score candidate per canonical contract symbol.
+    """
+    if not candidates:
+        return []
+    best_by_sym = {}
+    ordered_keys = []
+    for idx, cand in enumerate(candidates):
+        if not isinstance(cand, dict):
+            continue
+        k = _canon_conflict_symbol(cand.get("symbol", ""))
+        rank = candidate_priority_score(cand)
+        prev = best_by_sym.get(k)
+        if prev is None:
+            best_by_sym[k] = (rank, idx, cand)
+            ordered_keys.append(k)
+            continue
+        prev_rank, _, prev_cand = prev
+        if rank > prev_rank:
+            loser, winner = prev_cand, cand
+            loser_rank, winner_rank = prev_rank, rank
+            best_by_sym[k] = (rank, idx, cand)
+        else:
+            winner, loser = prev_cand, cand
+            winner_rank, loser_rank = prev_rank, rank
+        if log_conflicts:
+            w_dir = str(winner.get("signal", "")).upper()
+            l_dir = str(loser.get("signal", "")).upper()
+            if w_dir and l_dir and w_dir != l_dir:
+                logger.info(
+                    f"⚔️ CONFLICT RESOLVED [{winner.get('symbol')}]: Selected {w_dir} "
+                    f"(Tier={winner_rank[0]}, AI={winner_rank[1]}, {winner.get('tf_label')}) "
+                    f"over {l_dir} (Tier={loser_rank[0]}, AI={loser_rank[1]}, {loser.get('tf_label')})."
+                )
+    return [best_by_sym[k][2] for k in ordered_keys]
