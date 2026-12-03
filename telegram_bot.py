@@ -410,7 +410,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 elif signal == "SELL" and f_rsi < 55.0:
                     rsi_blocked_reason = f"RSI {f_rsi:.1f} not overbought enough (< 55.0)."
             elif is_runaway_chase:
-                from market_cache import validate_runaway_chase
+                from market_cache import validate_runaway_chase, check_htf_room_to_move
                 if ai_check is None:
                     try:
                         ai_check = _compute_signal_ai_analysis(
@@ -437,6 +437,22 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                     else (ai_tot - int((ai_check.get("components") or {}).get("rsi", 0)) if isinstance(ai_check, dict) else 0)
                 )
                 rc_vol_ratio = (m_vol / m_vsma) if (m_vol is not None and m_vsma and m_vsma > 0) else kwargs.get("vol_ratio")
+                rc_has_taker = kwargs.get("has_taker_data")
+                rc_delta_pct = kwargs.get("delta_pct")
+                rc_cvd_aligned = kwargs.get("cvd_aligned")
+                rc_abs_flag = bool(kwargs.get("absorption_flag", False))
+                if rc_has_taker is None and isinstance(tf_data, dict):
+                    df_15_q = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
+                    if df_15_q is not None and len(df_15_q) >= 6:
+                        try:
+                            from fetcher import calculate_cvd_metrics
+                            cvd_q = calculate_cvd_metrics(df_15_q, signal=signal, closed_only=True)
+                            rc_has_taker = bool(cvd_q.get("has_taker_data", False))
+                            rc_delta_pct = cvd_q.get("delta_pct")
+                            rc_cvd_aligned = bool(cvd_q.get("is_aligned", True))
+                            rc_abs_flag = bool(cvd_q.get("absorption_flag", False))
+                        except Exception:
+                            rc_has_taker = False
                 rc_ok, rc_reason = validate_runaway_chase(
                     signal,
                     f_rsi,
@@ -447,9 +463,21 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                     adx_1h=float(adx) if adx is not None else None,
                     analysis_score=ai_tot,
                     non_rsi_score=ai_non_rsi,
+                    delta_pct=rc_delta_pct,
+                    has_taker_data=bool(rc_has_taker),
+                    cvd_aligned=rc_cvd_aligned,
+                    absorption_flag=rc_abs_flag,
                 )
                 if not rc_ok:
                     logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {rc_reason}")
+                    return False
+                if kwargs.get("htf_room_ok") is False or (kwargs.get("htf_room_ok") is None and isinstance(tf_data, dict) and entry and sl):
+                    room_ok_q, room_reason_q, _ = check_htf_room_to_move(signal, entry, sl, tf_data, min_clearance_r=0.85)
+                    if not room_ok_q:
+                        logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {room_reason_q}")
+                        return False
+                if kwargs.get("ob_wall_blocking"):
+                    logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — Opposing orderbook wall.")
                     return False
             elif is_squeeze_type or kwargs.get("is_dedicated_squeeze", False):
                 from market_cache import get_healthy_rsi_bounds

@@ -410,11 +410,16 @@ def validate_runaway_chase(
     analysis_score: int = 0,
     non_rsi_score: int = 0,
     max_wick_ratio: float = 0.35,
+    delta_pct: float | None = None,
+    has_taker_data: bool = False,
+    cvd_aligned: bool | None = None,
+    absorption_flag: bool = False,
 ) -> tuple[bool, str]:
     """
     Symmetrical validator for 15M 8H-Breakout Runaway Chase signals (BUY pumps & SELL dumps).
     Extended cascade momentum (SELL RSI < 28 or BUY RSI > 72) is permitted strictly when
-    multi-factor strength passes without an opposing exhaustion rejection wick.
+    multi-factor strength passes without opposing exhaustion wicks, climax absorption, or
+    unaligned trigger-candle taker delta.
     """
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
     if adx_1h is not None and float(adx_1h) < 22.0:
@@ -427,6 +432,35 @@ def validate_runaway_chase(
         return False, f"Runaway SELL rejected — lower rejection wick {float(lower_wick):.0%} > {max_wick_ratio:.0%} (bottom hammer risk)."
     if sig_u == "BUY" and upper_wick is not None and float(upper_wick) > max_wick_ratio:
         return False, f"Runaway BUY rejected — upper rejection wick {float(upper_wick):.0%} > {max_wick_ratio:.0%} (top shooting-star risk)."
+
+    # Upgrade 2A: Extreme climax volume failing strong body close -> absorption/exhaustion guard
+    if vol_ratio is not None and float(vol_ratio) >= 4.5 and body_ratio is not None and float(body_ratio) < 0.62:
+        return False, (
+            f"Runaway {sig_u} rejected — climax volume {float(vol_ratio):.2f}x with weak body "
+            f"{float(body_ratio):.0%} < 62% (exhaustion/absorption risk)."
+        )
+
+    # Upgrade 1 + Upgrade 2B: Trigger-candle taker delta dominance & climax delta check (when taker feed exists)
+    if has_taker_data:
+        if cvd_aligned is False:
+            return False, f"Runaway {sig_u} rejected — 15M CVD divergence (orderflow unaligned)."
+        if delta_pct is not None:
+            d_pct = float(delta_pct)
+            if sig_u == "SELL" and d_pct > -8.0:
+                return False, (
+                    f"Runaway SELL rejected — trigger candle seller delta weak ({d_pct:+.1f}% > -8.0%, "
+                    f"Cautious/Buyer absorption risk)."
+                )
+            if sig_u == "BUY" and d_pct < 8.0:
+                return False, (
+                    f"Runaway BUY rejected — trigger candle buyer delta weak ({d_pct:+.1f}% < +8.0%, "
+                    f"Cautious/Seller absorption risk)."
+                )
+            if vol_ratio is not None and float(vol_ratio) >= 3.5 and abs(d_pct) < 15.0:
+                return False, (
+                    f"Runaway {sig_u} rejected — climax spike {float(vol_ratio):.2f}x absorbed "
+                    f"(|delta| {abs(d_pct):.1f}% < 15%)."
+                )
 
     if rsi is None:
         return True, "Runaway metrics clean"
@@ -445,6 +479,72 @@ def validate_runaway_chase(
             f"(non-RSI {non_rsi_score}/80, total {analysis_score}/100)."
         )
     return True, f"Runaway {sig_u} Cascade Verified (RSI {f_rsi:.1f}, non-RSI {non_rsi_score}/80, AI {analysis_score}/100)"
+
+
+def check_htf_room_to_move(
+    signal: str,
+    entry_price: float,
+    sl_price: float | None,
+    tf_data: dict | None,
+    min_clearance_r: float = 0.85,
+) -> tuple[bool, str, dict]:
+    """
+    Upgrade 3A: Verifies sufficient structural room before the nearest un-broken 4H / 1D
+    established pivot support (for SELL) or pivot resistance (for BUY).
+    Allows clean breakouts once the level is already surpassed, while blocking entries
+    firing straight into a nearby HTF wall (< min_clearance_r * SL risk).
+    """
+    if not isinstance(tf_data, dict) or not entry_price or float(entry_price) <= 0:
+        return True, "HTF clearance N/A", {}
+    ep = float(entry_price)
+    sp = float(sl_price or 0.0)
+    risk = abs(ep - sp) if (sp > 0 and abs(ep - sp) > 1e-12) else (ep * 0.012)
+    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+
+    nearest_hit = None
+    for tf_name, lookback in (("4H", 60), ("1D", 30)):
+        df_htf = tf_data.get(tf_name) if tf_data.get(tf_name) is not None else tf_data.get(tf_name.lower())
+        if df_htf is None or len(df_htf) < 10:
+            continue
+        df_c = df_htf.iloc[:-1]
+        if len(df_c) < 7:
+            continue
+        start_i = max(2, len(df_c) - lookback)
+        end_i = len(df_c) - 2
+        if sig_u == "SELL":
+            lows = df_c["low"].astype(float).tolist()
+            pivots = [
+                lows[i] for i in range(start_i, end_i)
+                if lows[i] <= min(lows[i - 2:i + 3]) and lows[i] < (ep * 0.9985)
+            ]
+            if pivots:
+                lvl = max(pivots)
+                room_r = (ep - lvl) / risk
+                if room_r < min_clearance_r:
+                    if nearest_hit is None or room_r < nearest_hit["room_r"]:
+                        nearest_hit = {"tf": tf_name, "level": lvl, "room_r": room_r}
+        else:
+            highs = df_c["high"].astype(float).tolist()
+            pivots = [
+                highs[i] for i in range(start_i, end_i)
+                if highs[i] >= max(highs[i - 2:i + 3]) and highs[i] > (ep * 1.0015)
+            ]
+            if pivots:
+                lvl = min(pivots)
+                room_r = (lvl - ep) / risk
+                if room_r < min_clearance_r:
+                    if nearest_hit is None or room_r < nearest_hit["room_r"]:
+                        nearest_hit = {"tf": tf_name, "level": lvl, "room_r": room_r}
+
+    if nearest_hit is not None:
+        wall_kind = "resistance" if sig_u == "BUY" else "support"
+        reason = (
+            f"Runaway {sig_u} blocked — {nearest_hit['tf']} swing {wall_kind} @ "
+            f"{nearest_hit['level']:.4g} only {nearest_hit['room_r']:.2f}R ahead (< {min_clearance_r:.2f}R room)."
+        )
+        return False, reason, nearest_hit
+
+    return True, "HTF room clear", {}
 
 
 def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = "standard") -> tuple[float, float]:

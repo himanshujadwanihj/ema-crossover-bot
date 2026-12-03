@@ -728,6 +728,7 @@ async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str
 
 # ── FUTURES MICROSTRUCTURE INTEL (FUNDING RATE, OPEN INTEREST & SESSION) ──
 _microstructure_cache = {}
+_orderbook_cache = {}
 
 def get_market_session_info() -> dict:
     """Returns current institutional trading session info based on IST / UTC."""
@@ -761,6 +762,8 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
             "cvd_display": "N/A (Standard Vol)",
             "cvd_chg": 0.0,
             "delta_pct": 0.0,
+            "latest_delta": 0.0,
+            "has_taker_data": False,
             "is_aligned": True,
             "absorption_flag": False,
             "absorption_tag": ""
@@ -773,12 +776,14 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
                 "cvd_display": "Neutral Delta Flow (Spot/Equity)",
                 "cvd_chg": 0.0,
                 "delta_pct": 0.0,
+                "latest_delta": 0.0,
+                "has_taker_data": False,
                 "is_aligned": True,
                 "absorption_flag": False,
                 "absorption_tag": ""
             }
-        vol = df_eval["volume"]
-        buy_vol = df_eval["taker_buy_vol"]
+        vol = df_eval["volume"].astype(float)
+        buy_vol = df_eval["taker_buy_vol"].astype(float)
         sell_vol = vol - buy_vol
         delta = buy_vol - sell_vol
         cvd = delta.cumsum()
@@ -788,6 +793,7 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
         px_chg = float(df_eval["close"].iloc[-1] - df_eval["close"].iloc[-n])
         latest_delta = float(delta.iloc[-1])
         latest_vol = float(vol.iloc[-1])
+        has_taker_data = bool(has_taker_col and latest_vol > 0 and buy_vol.notna().iloc[-1])
         delta_pct = (latest_delta / latest_vol * 100.0) if latest_vol > 0 else 0.0
 
         absorption_flag = False
@@ -823,6 +829,8 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
             "cvd_display": flow_status,
             "cvd_chg": cvd_chg,
             "delta_pct": delta_pct,
+            "latest_delta": latest_delta,
+            "has_taker_data": has_taker_data,
             "is_aligned": is_aligned,
             "absorption_flag": absorption_flag,
             "absorption_tag": absorption_tag
@@ -833,6 +841,8 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
             "cvd_display": "N/A (Standard Vol)",
             "cvd_chg": 0.0,
             "delta_pct": 0.0,
+            "latest_delta": 0.0,
+            "has_taker_data": False,
             "is_aligned": True,
             "absorption_flag": False,
             "absorption_tag": ""
@@ -944,6 +954,8 @@ async def fetch_futures_microstructure_async(session: aiohttp.ClientSession, sym
         "cvd_display": "Active Delta Flow 🟢" if is_buy else "Active Delta Flow 🔴",
         "cvd_chg": 0.0,
         "delta_pct": 0.0,
+        "latest_delta": 0.0,
+        "has_taker_data": False,
         "is_aligned": True,
         "absorption_flag": False,
         "absorption_tag": ""
@@ -962,3 +974,142 @@ async def fetch_futures_microstructure_async(session: aiohttp.ClientSession, sym
     
     _microstructure_cache[cache_key] = (result, now)
     return result
+
+
+def evaluate_orderbook_wall(
+    bids: list,
+    asks: list,
+    entry_price: float,
+    sl_price: float | None,
+    signal: str = "BUY",
+) -> dict:
+    """
+    Inspects Binance Futures L2 orderbook levels ahead of entry (up to ~1.15R / >=0.8%).
+    Detects concentrated standing resting Bid walls (for SELL) or Ask walls (for BUY)
+    that heavily outweigh opposing depth within < 0.90R of entry.
+    """
+    import statistics
+    try:
+        ep = float(entry_price or 0.0)
+        if not bids or not asks or ep <= 0:
+            return {"available": False, "wall_blocking": False, "reason": "No depth levels"}
+
+        bid_lvls = []
+        for row in bids:
+            p, q = float(row[0]), float(row[1])
+            if p > 0 and q > 0:
+                bid_lvls.append((p, q, p * q))
+        ask_lvls = []
+        for row in asks:
+            p, q = float(row[0]), float(row[1])
+            if p > 0 and q > 0:
+                ask_lvls.append((p, q, p * q))
+
+        if len(bid_lvls) < 5 or len(ask_lvls) < 5:
+            return {"available": False, "wall_blocking": False, "reason": "Insufficient book levels"}
+
+        sp = float(sl_price or 0.0)
+        risk_dist = abs(ep - sp) if (sp > 0 and abs(ep - sp) > 1e-12) else (ep * 0.012)
+        zone_dist = max(risk_dist * 1.15, ep * 0.008)
+        sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+
+        near_bids = [lvl for lvl in bid_lvls if (ep - zone_dist) <= lvl[0] <= ep * 0.9995]
+        near_asks = [lvl for lvl in ask_lvls if ep * 1.0005 <= lvl[0] <= (ep + zone_dist)]
+        bid_zone_notional = sum(l[2] for l in near_bids)
+        ask_zone_notional = sum(l[2] for l in near_asks)
+
+        if sig_u == "SELL":
+            if not near_bids:
+                return {"available": True, "wall_blocking": False, "reason": "No blocking bid wall ahead"}
+            med_lvl = max(statistics.median([l[2] for l in bid_lvls]), 1.0)
+            top_wall = max(near_bids, key=lambda x: x[2])
+            wall_ratio = top_wall[2] / med_lvl
+            imbalance = bid_zone_notional / max(ask_zone_notional, 1.0)
+            dist_r = (ep - top_wall[0]) / risk_dist
+            blocking = bool(dist_r <= 0.90 and ((wall_ratio >= 8.0 and imbalance >= 1.8) or (wall_ratio >= 15.0 and imbalance >= 1.5)))
+            reason = (
+                f"Orderbook Bid Support Wall @ {top_wall[0]:.4g} only {dist_r:.2f}R below "
+                f"({wall_ratio:.1f}x median book, {imbalance:.1f}x bid/ask imbalance)."
+                if blocking else "Orderbook path clear"
+            )
+        else:
+            if not near_asks:
+                return {"available": True, "wall_blocking": False, "reason": "No blocking ask wall ahead"}
+            med_lvl = max(statistics.median([l[2] for l in ask_lvls]), 1.0)
+            top_wall = max(near_asks, key=lambda x: x[2])
+            wall_ratio = top_wall[2] / med_lvl
+            imbalance = ask_zone_notional / max(bid_zone_notional, 1.0)
+            dist_r = (top_wall[0] - ep) / risk_dist
+            blocking = bool(dist_r <= 0.90 and ((wall_ratio >= 8.0 and imbalance >= 1.8) or (wall_ratio >= 15.0 and imbalance >= 1.5)))
+            reason = (
+                f"Orderbook Ask Resistance Wall @ {top_wall[0]:.4g} only {dist_r:.2f}R above "
+                f"({wall_ratio:.1f}x median book, {imbalance:.1f}x ask/bid imbalance)."
+                if blocking else "Orderbook path clear"
+            )
+
+        return {
+            "available": True,
+            "wall_blocking": blocking,
+            "wall_price": top_wall[0],
+            "wall_notional": top_wall[2],
+            "wall_ratio": wall_ratio,
+            "imbalance_ratio": imbalance,
+            "wall_dist_r": dist_r,
+            "reason": reason,
+        }
+    except Exception as e:
+        return {"available": False, "wall_blocking": False, "reason": f"Orderbook eval error: {e}"}
+
+
+async def fetch_orderbook_depth_async(
+    session: aiohttp.ClientSession,
+    symbol: str,
+    entry_price: float,
+    sl_price: float | None,
+    signal: str = "BUY",
+    limit: int = 100,
+) -> dict:
+    """Fetches Binance USD-M Futures L2 orderbook depth (cached 15s, fail-open on non-crypto or timeout)."""
+    try:
+        from market_cache import is_commodity_symbol, is_stock_symbol
+        if is_commodity_symbol(symbol) or is_stock_symbol(symbol):
+            return {"available": False, "wall_blocking": False, "reason": "Non-crypto feed"}
+    except Exception:
+        pass
+
+    clean_sym = symbol.replace("/", "").replace("-", "").upper()
+    if ":" in clean_sym:
+        clean_sym = clean_sym.split(":")[0]
+
+    now = time.time()
+    cache_key = (clean_sym, limit)
+    cached = _orderbook_cache.get(cache_key)
+    if cached and (now - cached[2]) < 15.0:
+        return evaluate_orderbook_wall(cached[0], cached[1], entry_price, sl_price, signal=signal)
+
+    own_session = False
+    bids, asks = [], []
+    try:
+        if session is None:
+            session = aiohttp.ClientSession()
+            own_session = True
+        url = f"https://fapi.binance.com/fapi/v1/depth?symbol={clean_sym}&limit={int(limit)}"
+        async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4) as resp:
+            if resp.status == 200:
+                payload = await resp.json()
+                bids = payload.get("bids") or []
+                asks = payload.get("asks") or []
+                if bids and asks:
+                    if len(_orderbook_cache) > 400:
+                        _orderbook_cache.clear()
+                    _orderbook_cache[cache_key] = (bids, asks, now)
+    except Exception:
+        pass
+    finally:
+        if own_session and session:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    return evaluate_orderbook_wall(bids, asks, entry_price, sl_price, signal=signal)
