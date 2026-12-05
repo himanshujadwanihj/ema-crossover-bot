@@ -2191,6 +2191,29 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                     tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bullish", "1W": "bullish"},
                 )
                 self.assertTrue([x for x in (res_strong_solo or []) if x.get("is_runaway_chase")], "Strong 1H ADX>=28 / 2.8x vol breakout aligned with 1H+4H+BTC 1H must not wait on 1D EMA")
+
+                # 4e) Adaptive 4H breakout after >4H flash-crash wick (>=1.0R open room passes; <1.0R double-bottom wall blocks)
+                df_15_4h_flash = df_15_dn.copy()
+                df_15_4h_flash.iloc[10, df_15_4h_flash.columns.get_loc("low")] = 88.0
+                res_4h_open = await bot_main.process_symbol_async(
+                    MagicMock(), "LINK/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_4h_flash, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": False},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                c_4h_open = [x for x in (res_4h_open or []) if x.get("is_runaway_chase")]
+                self.assertTrue(c_4h_open, "4H breakdown with >=1.0R room above stale 8H flash wick must trigger 4H Runaway Chaser")
+                self.assertEqual(c_4h_open[0]["breakout_window"], "4H")
+
+                df_15_4h_wall = df_15_dn.copy()
+                df_15_4h_wall.iloc[10, df_15_4h_wall.columns.get_loc("low")] = 97.6
+                res_4h_wall = await bot_main.process_symbol_async(
+                    MagicMock(), "NEAR/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_4h_wall, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": False},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                self.assertFalse([x for x in (res_4h_wall or []) if x.get("is_runaway_chase")], "4H breakdown <1.0R above 8H double-bottom floor must block")
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(old_cache)

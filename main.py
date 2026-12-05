@@ -884,8 +884,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             except Exception as e_sq_eng:
                 logger.warning(f"Squeeze engine error for {symbol}: {e_sq_eng}", exc_info=True)
 
-        # -- 0B. 15M 8H-BREAKOUT RUNAWAY CHASE ENGINE (Wide 1H ATR SL, 2.2R) --
-        # Catches fast 1-way runaway pumps/dumps on 15M aligned with 1H+4H+BTC (1H+4H+1D outside cascades).
+        # -- 0B. 15M 8H/4H-BREAKOUT RUNAWAY CHASE ENGINE (Wide 1H ATR SL, 2.2R) --
+        # Catches fast 1-way runaway pumps/dumps on 15M aligned with 1H+4H+BTC (1H+4H+1D outside cascades),
+        # with adaptive 4H (16-bar) breakout when a stale >4H flash wick leaves >=1.0R open room.
         rc_candidate = None
         df_15m_rc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
         if df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
@@ -900,6 +901,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
 
                     d15_hi = float(df_15m_rc['high'].iloc[-34:-2].max())
                     d15_lo = float(df_15m_rc['low'].iloc[-34:-2].min())
+                    d4h_hi = float(df_15m_rc['high'].iloc[-18:-2].max())
+                    d4h_lo = float(df_15m_rc['low'].iloc[-18:-2].min())
                     c15_open = float(df_15m_rc['open'].iloc[-2])
                     c15_high = float(df_15m_rc['high'].iloc[-2])
                     c15_low = float(df_15m_rc['low'].iloc[-2])
@@ -932,19 +935,40 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     # Strong individual coin breakouts (1H ADX>=28, Vol>=2.0x, Body>=55%) aligned with 1H+4H+BTC 1H
                     # or active clean cascades must not wait days for lagging 1D EMA flip.
                     is_strong_coin_runaway = bool(adx_1h_rc >= 28.0 and vol_ratio_15 >= 2.0 and body_15 >= 0.55)
+                    est_risk_rc = max(1.2 * atr_1h_rc, c15_close * 0.012)
+
+                    buy_8h_brk = (c15_close > (d15_hi * 1.001))
+                    buy_4h_brk = (
+                        (not buy_8h_brk)
+                        and (c15_close > (d4h_hi * 1.001))
+                        and (d15_hi > d4h_hi * 1.005)
+                        and ((d15_hi - c15_close) >= est_risk_rc)
+                        and (body_15 >= 0.55)
+                    )
+                    sell_8h_brk = (c15_close < (d15_lo * 0.999))
+                    sell_4h_brk = (
+                        (not sell_8h_brk)
+                        and (c15_close < (d4h_lo * 0.999))
+                        and (d4h_lo > d15_lo * 1.005)
+                        and ((c15_close - d15_lo) >= est_risk_rc)
+                        and (body_15 >= 0.55)
+                    )
 
                     rc_signal = None
+                    rc_brk_mode = "8H"
                     if body_15 >= 0.50:
-                        if c15_close > (d15_hi * 1.001):
+                        if buy_8h_brk or buy_4h_brk:
                             trend_vol_buy = ((adx_1h_rc >= 15.0 or adx_15m_rc >= 22.0) and vol_ratio_15 >= 1.5) if cascade_buy_ok else (adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8)
                             buy_htf_ok = (h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and btc_1h_ok_buy and (True if (cascade_buy_ok or is_strong_coin_runaway) else (d1_tr_rc == "bullish")))
                             if trend_vol_buy and buy_htf_ok:
                                 rc_signal = "BUY"
-                        elif c15_close < (d15_lo * 0.999):
+                                rc_brk_mode = "8H" if buy_8h_brk else "4H"
+                        elif sell_8h_brk or sell_4h_brk:
                             trend_vol_sell = ((adx_1h_rc >= 15.0 or adx_15m_rc >= 22.0) and vol_ratio_15 >= 1.5) if cascade_sell_ok else (adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8)
                             sell_htf_ok = (h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and btc_1h_ok_sell and (True if (cascade_sell_ok or is_strong_coin_runaway) else (d1_tr_rc == "bearish")))
                             if trend_vol_sell and sell_htf_ok:
                                 rc_signal = "SELL"
+                                rc_brk_mode = "8H" if sell_8h_brk else "4H"
 
                     if rc_signal and in_crypto_shock:
                         if not is_clean_cascade_shock:
@@ -1074,7 +1098,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {ob_res.get('reason')}")
 
                             if rc_flow_ok and funding_rc_ok and room_ok and not ob_res.get("wall_blocking"):
-                                cross_type_rc = "⚡ 15M Runaway Chase (8H Breakout + Wide 1H ATR SL ✅)"
+                                cross_type_rc = f"⚡ 15M Runaway Chase ({rc_brk_mode} Breakout + Wide 1H ATR SL ✅)"
 
                                 from telegram_bot import queue_alert
                                 rc_queued = await queue_alert(
@@ -1163,9 +1187,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         "ob_wall_reason": ob_res.get("reason", ""),
                                         "tf_states": tf_states,
                                         "tf_label": "15M",
+                                        "breakout_window": rc_brk_mode,
                                         "cross_type": cross_type_rc,
                                     }
-                                    logger.info(f"⚡ 15M 8H-BREAKOUT RUNAWAY CHASE TRIGGERED: {symbol} [{rc_signal}] @ {entry} SL={sl} TP={tp1} (ADX={adx_1h_rc:.1f}, Vol={vol_ratio_15:.1f}x, AI={rc_score})")
+                                    logger.info(f"⚡ 15M {rc_brk_mode}-BREAKOUT RUNAWAY CHASE TRIGGERED: {symbol} [{rc_signal}] @ {entry} SL={sl} TP={tp1} (ADX={adx_1h_rc:.1f}, Vol={vol_ratio_15:.1f}x, AI={rc_score})")
                         elif not is_btc_ok:
                             logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {btc_rc_reason}")
             except Exception as e_rc:
