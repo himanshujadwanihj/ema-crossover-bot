@@ -2417,17 +2417,34 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 await ind.check_btc_volatility_shock(MagicMock(), sem)
             self.assertEqual(captured_limits, [cfg.OHLCV_LIMIT])
 
-            # 2b. Dead-cat bounce (+1.06% green 15m bar, 1.99% range) inside -2.5% 2H crash must NOT mark Dir=BUY Clean Cascade
+            # 2b. Dead-cat bounce (+1.1% green 15m bar, 2.3% range) inside -3.5% 2H crash must NOT mark Dir=BUY Clean Cascade
+            #     AND a mild normal volatile bar (0.2% body, 1.6% range, +1.5% 2H drift) must NOT trigger a 30m shock freeze!
+            df_normal = res_150.copy()
+            for k in range(len(df_normal) - 10, len(df_normal) - 2):
+                df_normal.iloc[k, df_normal.columns.get_loc("open")] = 44100.0
+                df_normal.iloc[k, df_normal.columns.get_loc("close")] = 44600.0
+                df_normal.iloc[k, df_normal.columns.get_loc("high")] = 44700.0
+                df_normal.iloc[k, df_normal.columns.get_loc("low")] = 44000.0
+            df_normal.iloc[-2, df_normal.columns.get_loc("open")] = 44700.0
+            df_normal.iloc[-2, df_normal.columns.get_loc("close")] = 44780.0   # 0.18% move
+            df_normal.iloc[-2, df_normal.columns.get_loc("high")] = 45050.0
+            df_normal.iloc[-2, df_normal.columns.get_loc("low")] = 44330.0    # 1.61% range (<2.2%)
+            ind._btc_shock_until = None
+            ind._btc_shock_state.clear()
+            with patch("fetcher.fetch_ohlcv_async", new=AsyncMock(return_value=df_normal)):
+                is_sh_norm, _ = await ind.check_btc_volatility_shock(MagicMock(), sem)
+            self.assertFalse(is_sh_norm, "Normal 1.6% range / 1.5% 2H drift must not lock scanner in shock freeze")
+
             df_bounce = res_150.copy()
             for k in range(len(df_bounce) - 10, len(df_bounce) - 2):
-                df_bounce.iloc[k, df_bounce.columns.get_loc("open")] = 46000.0
+                df_bounce.iloc[k, df_bounce.columns.get_loc("open")] = 46500.0
                 df_bounce.iloc[k, df_bounce.columns.get_loc("close")] = 44740.0
-                df_bounce.iloc[k, df_bounce.columns.get_loc("high")] = 46100.0
+                df_bounce.iloc[k, df_bounce.columns.get_loc("high")] = 46600.0
                 df_bounce.iloc[k, df_bounce.columns.get_loc("low")] = 44700.0
             df_bounce.iloc[-2, df_bounce.columns.get_loc("open")] = 44742.0
-            df_bounce.iloc[-2, df_bounce.columns.get_loc("close")] = 45214.0  # +1.05% bounce (< 2.7% rolling drop)
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("close")] = 45214.0  # +1.05% bounce (< 3.8% rolling drop)
             df_bounce.iloc[-2, df_bounce.columns.get_loc("high")] = 45450.0
-            df_bounce.iloc[-2, df_bounce.columns.get_loc("low")] = 44560.0    # 1.99% range
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("low")] = 44420.0    # 2.30% range
             ind._btc_shock_until = None
             ind._btc_shock_state.clear()
             with patch("fetcher.fetch_ohlcv_async", new=AsyncMock(return_value=df_bounce)):
