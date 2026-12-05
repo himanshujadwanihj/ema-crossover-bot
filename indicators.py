@@ -422,9 +422,9 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
     sma_200_bullish = True if pd.isna(sma_200) else (row['close'] > sma_200)
     sma_200_bearish = True if pd.isna(sma_200) else (row['close'] < sma_200)
 
-    # 2.5% EMA 26 Proximity Filter (reject buying/selling overextended vertical spikes)
+    # 3.5% EMA 26 Proximity Filter (reject extreme vertical spikes while allowing fast trend crosses)
     ema_26 = row.get('ema_26')
-    proximity_valid = True if pd.isna(ema_26) else (abs(row['close'] - ema_26) / row['close'] <= 0.025)
+    proximity_valid = True if pd.isna(ema_26) else (abs(row['close'] - ema_26) / row['close'] <= 0.035)
 
     # Anti-Chop Filter: Adaptive EMA 9 & EMA 26 spread check by timeframe
     ema_9 = row.get('ema_9')

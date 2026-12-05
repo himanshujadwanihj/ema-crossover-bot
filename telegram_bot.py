@@ -917,7 +917,7 @@ def _build_single_coin_block(data, index=None):
     try:
         from config import is_btc_or_eth_symbol, is_weekend_trading_blocked
         if is_btc_or_eth_symbol(symbol) and is_weekend_trading_blocked(symbol):
-            block += "📊 <b>Mode:</b> <i>Weekend Analysis Only (BTC/ETH live trading Mon–Fri)</i>\n"
+            block += "📊 <b>Mode:</b> <i>Weekend Quiet Mode (BTC/ETH live Mon–Fri or Wild Moves)</i>\n"
     except Exception:
         pass
         

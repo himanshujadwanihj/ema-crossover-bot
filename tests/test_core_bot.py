@@ -453,14 +453,14 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             ok_buy_71, _ = await check_elig(dict(base_cand, rsi=71.0, is_retest=True, cross_type="1H 9 EMA RETEST"))
             self.assertFalse(ok_buy_71)
 
-            ok_buy_66, _ = await check_elig(dict(base_cand, rsi=66.0, is_retest=True, cross_type="1H 9 EMA RETEST"))
-            self.assertTrue(ok_buy_66)
+            ok_buy_69, _ = await check_elig(dict(base_cand, rsi=69.0, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertTrue(ok_buy_69)
+
+            ok_sell_23, _ = await check_elig(dict(base_cand, signal="SELL", rsi=23.0, macd_line=-1.0, macd_signal_val=-0.5, is_retest=True, cross_type="1H 9 EMA RETEST"))
+            self.assertFalse(ok_sell_23)
 
             ok_sell_29, _ = await check_elig(dict(base_cand, signal="SELL", rsi=29.0, macd_line=-1.0, macd_signal_val=-0.5, is_retest=True, cross_type="1H 9 EMA RETEST"))
-            self.assertFalse(ok_sell_29)
-
-            ok_sell_33, _ = await check_elig(dict(base_cand, signal="SELL", rsi=33.0, macd_line=-1.0, macd_signal_val=-0.5, is_retest=True, cross_type="1H 9 EMA RETEST"))
-            self.assertTrue(ok_sell_33)
+            self.assertTrue(ok_sell_29)
 
     async def test_pullback_late_candle_pace_and_rsi(self):
         log_msgs = []
@@ -2847,6 +2847,144 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             tb._RECENT_ALERT_TIMESTAMPS.clear()
             tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
             tb.BATCH_RETESTS[:] = old_retests
+
+    async def test_points_1_2_4_pullback_rsi_weekend_wild_and_cross_proximity(self):
+        import config as cfg
+        import indicators as ind
+        import market_cache as mc
+
+        # ── Point 1 & 2: Pullback bounce exemptions & relaxed oversold continuation bounds ──
+        old_pulse = dict(mc._BTC_PULSE)
+        old_shock = dict(ind._btc_shock_state)
+        old_until = ind._btc_shock_until
+        try:
+            mc._BTC_PULSE = {
+                "btc_15m_dumping": False, "btc_15m_pumping": True,
+                "btc_1h_bullish": False, "btc_1h_bearish": True,
+                "btc_1h_reclaimed_bull": False, "btc_1h_reclaimed_bear": True,
+                "btc_1h_rsi": 25.0, "btc_1h_live_rsi": 25.0,
+                "btc_2h_ret": -0.6, "btc_4h_ret": -0.8,
+                "btc_1h_range_pct": 0.7, "btc_4h_range_pct": 1.1,
+            }
+            ind._btc_shock_until = None
+            ind._btc_shock_state.update({"until": None, "active": False, "is_clean_cascade": False})
+
+            # Crossovers remain guarded by 15M BTC pump/dump; Pullback retests are exempt from 1-bar 15M bounce
+            ok_cross_pump, _ = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT", is_pullback_retest=False)
+            self.assertFalse(ok_cross_pump)
+            ok_pb_pump, _ = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT", is_pullback_retest=True)
+            self.assertTrue(ok_pb_pump)
+
+            # BTC 2H velocity >= +1.8% still blocks even pullback SELLs
+            mc._BTC_PULSE["btc_2h_ret"] = 1.9
+            ok_pb_vel, _ = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT", is_pullback_retest=True)
+            self.assertFalse(ok_pb_vel)
+            mc._BTC_PULSE["btc_2h_ret"] = -0.6
+
+            # BTC oversold short block moved from 32 -> 22: RSI 25 allowed, RSI 21 blocked
+            mc._BTC_PULSE["btc_15m_pumping"] = False
+            ok_rsi25, _ = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT", is_pullback_retest=False)
+            self.assertTrue(ok_rsi25)
+            mc._BTC_PULSE["btc_1h_rsi"] = 21.0
+            ok_rsi21, _ = mc.is_btc_safe_for_altcoins("SELL", "SOL/USDT", is_pullback_retest=False)
+            self.assertFalse(ok_rsi21)
+            self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "1H"), (34.0, 58.0))
+
+            # Full pullback_tracker SELL with btc_15m_pumping=True + 15M consecutive higher lows passes,
+            # while Point 3 bars_ago=25 stays blocked.
+            mc._BTC_PULSE["btc_15m_pumping"] = True
+            mc._BTC_PULSE["btc_1h_rsi"] = 28.0
+            now_u = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            idx_1h = pd.DatetimeIndex([now_u - timedelta(minutes=45) - timedelta(minutes=60 * i) for i in range(49, -1, -1)])
+            rows_1h = [{
+                "open": 100.0, "high": 101.0, "low": 98.5, "close": 99.0,
+                "volume": 1000.0, "ema_9": 99.5, "ema_26": 101.0, "rsi": 45.0,
+                "adx": 28.0, "atr": 1.5, "vol_sma": 800.0, "macd_line": -0.5, "macd_signal": -0.2,
+            } for _ in range(50)]
+            rows_1h[-2].update({"open": 98.5, "close": 99.3})
+            rows_1h[-1].update({"open": 99.2, "high": 99.9, "low": 98.8, "close": 99.1, "volume": 900.0})
+            df_sell_1h = pd.DataFrame(rows_1h, index=idx_1h)
+            df_sell_30m = df_sell_1h.iloc[-10:].copy()
+            idx_15m = pd.date_range(now_u - timedelta(minutes=15 * 19), periods=20, freq="15min", tz="UTC")
+            df_sell_15m_hl = pd.DataFrame({
+                "open": [98.0 + 0.1 * i for i in range(20)],
+                "high": [98.5 + 0.1 * i for i in range(20)],
+                "low": [97.5 + 0.15 * i for i in range(20)],
+                "close": [98.2 + 0.1 * i for i in range(20)],
+                "volume": [400.0] * 20,
+            }, index=idx_15m)
+            tfs_pb = {"1H": df_sell_1h, "4H": df_sell_1h, "30M": df_sell_30m, "15M": df_sell_15m_hl}
+
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("state.is_trading_paused", return_value=(False, 0, "")), \
+                 patch("pullback_tracker._compute_indicators", side_effect=lambda d: d), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("pullback_tracker.get_macro_structure", return_value="LH"), \
+                 patch("pullback_tracker.get_trend_state", return_value="bearish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.is_coin_on_cooldown", return_value=False), \
+                 patch("pullback_tracker.has_executed_recent_signal", return_value=False), \
+                 patch("pullback_tracker.find_liquidity_pool_targets", return_value=(100.2, (97.0, 95.0), (1.5, 2.5), ("1.5R", "2.5R"))), \
+                 patch("signal_analyser.analyse_signal", return_value={"score": 82}), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=True) as mq_sell:
+                with patch("pullback_tracker.get_crossover_context", return_value=(8, 101.0, "10:00")):
+                    res_ok = await pt.check_symbol_pullbacks("SOL/USDT", tfs_pb)
+                self.assertTrue(bool(res_ok))
+                mq_sell.assert_awaited_once()
+
+                mq_sell.reset_mock()
+                with patch("pullback_tracker.get_crossover_context", return_value=(25, 101.0, "10:00")):
+                    res_stale = await pt.check_symbol_pullbacks("SOL/USDT", tfs_pb)
+                self.assertFalse(res_stale)
+                mq_sell.assert_not_awaited()
+
+            # ── Point 4A: Quiet weekends skip BTC/ETH; wild BTC moves unlock BTC/ETH only ──
+            mc._BTC_PULSE.update({"btc_2h_ret": 0.4, "btc_4h_ret": -0.6, "btc_1h_range_pct": 0.6, "btc_4h_range_pct": 1.1})
+            ind._btc_shock_until = None
+            ind._btc_shock_state.update({"until": None, "active": False})
+            with patch("config._is_sat_or_sun_utc_or_ist", return_value=True):
+                self.assertFalse(mc.is_btc_weekend_wild_move())
+                self.assertTrue(cfg.is_weekend_trading_blocked("BTC/USDT"))
+                self.assertTrue(cfg.is_weekend_trading_blocked("ETH/USDT"))
+                self.assertTrue(cfg.is_weekend_trading_blocked("XAU/USDT"))
+                self.assertFalse(cfg.is_weekend_trading_blocked("SOL/USDT"))
+
+                # Trigger wild BTC move via 2H velocity >= 1.8%
+                mc._BTC_PULSE["btc_2h_ret"] = -2.1
+                self.assertTrue(mc.is_btc_weekend_wild_move())
+                self.assertFalse(cfg.is_weekend_trading_blocked("BTC/USDT"))
+                self.assertFalse(cfg.is_weekend_trading_blocked("ETH/USDT"))
+                self.assertTrue(cfg.is_weekend_trading_blocked("XAU/USDT"))
+                self.assertTrue(cfg.is_weekend_trading_blocked("NVDA/USDT"))
+
+                # Trigger wild BTC move via active 15M BTC shock even if 2H ret small
+                mc._BTC_PULSE["btc_2h_ret"] = 0.2
+                ind._btc_shock_until = datetime.now(timezone.utc) + timedelta(minutes=20)
+                ind._btc_shock_state["until"] = ind._btc_shock_until
+                self.assertTrue(mc.is_btc_weekend_wild_move())
+                self.assertFalse(cfg.is_weekend_trading_blocked("BTC/USDT"))
+                self.assertFalse(cfg.is_weekend_trading_blocked("ETH/USDT"))
+
+            # ── Point 4B: Crossover 3.5% EMA 26 proximity (accepts 3.1%, rejects 4.2%) ──
+            idx_c = pd.date_range("2026-12-01 00:00", periods=55, freq="1h", tz="UTC")
+            df_c31 = pd.DataFrame({
+                "open": [100.0] * 55, "high": [103.5] * 55, "low": [99.5] * 55,
+                "close": [100.0] * 53 + [103.2, 103.2], "volume": [2000.0] * 55, "vol_sma_20": [1000.0] * 55,
+                "ema_9": [99.5] * 53 + [100.8, 101.0], "ema_26": [100.0] * 55,
+                "rsi": [54.0] * 55, "adx": [24.0] * 55, "macd_line": [0.4] * 55, "macd_signal": [0.1] * 55,
+            }, index=idx_c)
+            df_c42 = df_c31.copy()
+            df_c42["close"] = [100.0] * 53 + [104.4, 104.4]
+            with patch("indicators.get_dyn_config", return_value={"ADX_THRESHOLD": 20.0, "VOLUME_MULTIPLIER": 1.2, "BODY_RATIO": 0.25}):
+                self.assertEqual(len(ind.analyze_crossovers(df_c31, symbol="SOL/USDT")), 1)
+                self.assertEqual(ind.analyze_crossovers(df_c42, symbol="SOL/USDT"), [])
+        finally:
+            mc._BTC_PULSE = old_pulse
+            ind._btc_shock_state.clear()
+            ind._btc_shock_state.update(old_shock)
+            ind._btc_shock_until = old_until
 
 
 if __name__ == "__main__":

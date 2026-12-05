@@ -126,6 +126,22 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
 
 _BTC_PULSE = {}
 
+def _max_recent_candle_range_pct(df) -> float:
+    """Returns max (high - low) / open * 100 across latest closed and forming bars."""
+    if df is None or len(df) < 1:
+        return 0.0
+    max_rng = 0.0
+    for idx in (-2, -1):
+        if abs(idx) <= len(df):
+            bar = df.iloc[idx]
+            o = float(bar.get("open", 0.0) or 0.0)
+            h = float(bar.get("high", 0.0) or 0.0)
+            l = float(bar.get("low", 0.0) or 0.0)
+            if o > 0 and h >= l:
+                max_rng = max(max_rng, ((h - l) / o) * 100.0)
+    return max_rng
+
+
 def update_btc_pulse(tf_data: dict) -> None:
     global _BTC_PULSE
     try:
@@ -199,6 +215,9 @@ def update_btc_pulse(tf_data: dict) -> None:
         if df_4h is not None and len(df_4h) >= 2:
             btc_4h_ret = float(((df_4h['close'].iloc[-1] - df_4h['close'].iloc[-2]) / df_4h['close'].iloc[-2]) * 100.0)
 
+        btc_1h_range_pct = _max_recent_candle_range_pct(df_1h)
+        btc_4h_range_pct = _max_recent_candle_range_pct(df_4h)
+
         _BTC_PULSE = {
             "btc_15m_dumping": dumping_15m,
             "btc_15m_pumping": pumping_15m,
@@ -210,10 +229,36 @@ def update_btc_pulse(tf_data: dict) -> None:
             "btc_1h_live_rsi": btc_1h_live_rsi,
             "btc_2h_ret": btc_2h_ret,
             "btc_4h_ret": btc_4h_ret,
+            "btc_1h_range_pct": btc_1h_range_pct,
+            "btc_4h_range_pct": btc_4h_range_pct,
             "updated_at": datetime.now(timezone.utc)
         }
     except Exception:
         pass
+
+
+def is_btc_weekend_wild_move() -> bool:
+    """
+    Returns True when BTC shows active wild volatility/momentum (15M shock/cascade
+    or sharp multi-hour move/range expansion), unlocking BTC/ETH weekend trading
+    while keeping quiet/choppy weekends skipped.
+    """
+    try:
+        from indicators import get_btc_shock_context
+        if get_btc_shock_context().get("active"):
+            return True
+    except Exception:
+        pass
+
+    pulse = _BTC_PULSE
+    if not pulse:
+        return False
+    return bool(
+        abs(float(pulse.get("btc_2h_ret") or 0.0)) >= 1.8
+        or abs(float(pulse.get("btc_4h_ret") or 0.0)) >= 2.5
+        or float(pulse.get("btc_1h_range_pct") or 0.0) >= 2.0
+        or float(pulse.get("btc_4h_range_pct") or 0.0) >= 2.8
+    )
 
 
 async def refresh_btc_pulse_async(session, semaphore) -> None:
@@ -285,6 +330,7 @@ def is_btc_safe_for_altcoins(
     alt_tf_data: dict = None,
     is_cascade_chaser: bool = False,
     is_bottom_reversal: bool = False,
+    is_pullback_retest: bool = False,
 ) -> tuple:
     clean_sym = symbol.upper().replace("/", "").replace("-", "").replace(":", "").replace("_", "")
     
@@ -311,7 +357,7 @@ def is_btc_safe_for_altcoins(
     btc_1h_rsi = pulse.get("btc_1h_rsi")
     btc_live_rsi = pulse.get("btc_1h_live_rsi")
     if sig_clean in ["BUY", "LONG"]:
-        if pulse.get("btc_15m_dumping", False):
+        if not is_pullback_retest and pulse.get("btc_15m_dumping", False):
             return False, "BTC currently dumping below 15M 9 EMA"
         if not is_bottom_reversal and not is_cascade_chaser:
             if pulse.get("btc_1h_bearish", False):
@@ -326,7 +372,7 @@ def is_btc_safe_for_altcoins(
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI exhausted overbought ({disp_rsi:.1f}) — Altcoin Longs blocked"
     elif sig_clean in ["SELL", "SHORT"]:
-        if pulse.get("btc_15m_pumping", False):
+        if not is_pullback_retest and pulse.get("btc_15m_pumping", False):
             return False, "BTC currently pumping above 15M 9 EMA"
         if not is_cascade_chaser:
             if pulse.get("btc_1h_bullish", False):
@@ -336,7 +382,7 @@ def is_btc_safe_for_altcoins(
         if btc_2h_ret >= 1.8:
             return False, f"BTC 2H bounce {btc_2h_ret:+.2f}% >= +1.8% — Altcoin Shorts blocked"
         if not is_cascade_chaser and (
-            (btc_1h_rsi is not None and btc_1h_rsi <= 32.0) or (btc_live_rsi is not None and btc_live_rsi <= 30.0)
+            (btc_1h_rsi is not None and btc_1h_rsi <= 22.0) or (btc_live_rsi is not None and btc_live_rsi <= 20.0)
         ):
             disp_rsi = btc_1h_rsi if btc_1h_rsi is not None else btc_live_rsi
             return False, f"BTC 1H RSI extreme oversold ({disp_rsi:.1f}) — Altcoin Shorts blocked (Short Squeeze risk)"
@@ -583,7 +629,7 @@ def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = 
     is_scalp_tf = tf_u in ("5M", "15M")
     if is_buy:
         return (40.0, 65.0) if is_scalp_tf else (42.0, 62.0)
-    return (35.0, 60.0) if is_scalp_tf else (38.0, 58.0)
+    return (35.0, 60.0) if is_scalp_tf else (34.0, 58.0)
 
 
 def normalize_timeframe_tokens(tokens: list) -> list:
