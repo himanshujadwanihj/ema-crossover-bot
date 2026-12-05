@@ -359,38 +359,55 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             st.record_trade_result(True, "BTC/USDT")  # duplicate from Account 2
             st.record_trade_result(True, "ETH/USDT")  # duplicate from Account 2
             self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
 
-            # A win in between resets consecutive_sl_count, NOT total_sl_today (strict 5 SLs/day cap!)
+            # A win in between resets consecutive_sl_count to 0 so 5 non-consecutive daily SLs do NOT pause!
             st.record_trade_result(False, "LINK/USDT")
             self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
             self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
 
-            # Complete 3rd, 4th, and 5th SL of the day -> triggers daily 5-SL pause until next IST midnight
+            # 3 more SLs in a row after the win = 5 total daily SLs, but streak is 3 -> NO PAUSE
             st.record_trade_result(True, "SOL/USDT")
             st.record_trade_result(True, "XRP/USDT")
-            trig5, cb5 = st.record_trade_result(True, "DOGE/USDT", max_daily_sl=5)
-            self.assertTrue(trig5)
-            self.assertEqual(cb5["total_sl_today"], 5)
-            self.assertEqual(cb5["consecutive_sl_count"], 3)
-            self.assertGreater(cb5["paused_until"], _t_cb.time() + 60)
+            trig3, cb3 = st.record_trade_result(True, "DOGE/USDT", pause_minutes=60, max_consecutive_sl=5)
+            self.assertFalse(trig3)
+            self.assertEqual(cb3["total_sl_today"], 5)
+            self.assertEqual(cb3["consecutive_sl_count"], 3)
+            self.assertEqual(float(cb3.get("paused_until") or 0.0), 0.0)
 
-            # Verify alert formatting mentions daily 5-SL cap and next IST midnight resume (frozen at 5th SL)
+            # 4th and 5th continuous (consecutive) SLs -> triggers 1-hour (60m) pause
+            trig4, _ = st.record_trade_result(True, "AVAX/USDT", pause_minutes=60, max_consecutive_sl=5)
+            self.assertFalse(trig4)
+            trig5, cb5 = st.record_trade_result(True, "TON/USDT", pause_minutes=60, max_consecutive_sl=5)
+            self.assertTrue(trig5)
+            self.assertEqual(cb5["consecutive_sl_count"], 5)
+            self.assertEqual(cb5["total_sl_today"], 7)
+            now_chk = _t_cb.time()
+            self.assertGreaterEqual(cb5["paused_until"], now_chk + 3500)
+            self.assertLessEqual(cb5["paused_until"], now_chk + 3660)
+
+            # Verify alert formatting mentions 5 Consecutive SLs and 1 Hour (60 min) pause
             with patch("telegram_bot.send_text_alert", new_callable=AsyncMock) as m_send:
-                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["total_sl_today"], "DOGEUSDT")
+                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "TONUSDT")
                 sent_msg = m_send.call_args[0][0]
-                self.assertIn("5 Stop Losses Hit Today (Daily Max 5 SL Reached)!", sent_msg)
-                self.assertIn("12:00 AM IST", sent_msg)
-                self.assertNotIn("10 Consecutive", sent_msg)
+                self.assertIn("5 Consecutive Stop Losses Hit!", sent_msg)
+                self.assertIn("1 HOUR (60 MIN)", sent_msg)
+                self.assertNotIn("REST OF TODAY", sent_msg)
+                self.assertNotIn("12:00 AM IST", sent_msg)
 
             # 6th SL while already paused must NOT re-trigger duplicate alert or raise consecutive streak
-            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", max_daily_sl=5)
+            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", pause_minutes=60, max_consecutive_sl=5)
             self.assertFalse(trig6)
-            self.assertEqual(cb6["consecutive_sl_count"], 3)
+            self.assertEqual(cb6["consecutive_sl_count"], 5)
+
+            # Once 1-hour pause expires, trading automatically resumes with consecutive streak reset to 0
+            mem_state["_CIRCUIT_BREAKER_STATE"]["paused_until"] = _t_cb.time() - 1.0
+            paused_now, _, _ = st.is_trading_paused()
+            self.assertFalse(paused_now)
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
 
             # Day rollover -> resets daily counters back to 0 cleanly
             mem_state["_CIRCUIT_BREAKER_STATE"]["date"] = "1999-01-01"
-            paused_now, _, _ = st.is_trading_paused()
-            self.assertFalse(paused_now)
             self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 0)
             self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
 
@@ -595,7 +612,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         old_l2 = pt.logger.level
         pt.logger.setLevel(logging.INFO)
         try:
-            with patch("pullback_tracker._compute_indicators", return_value=df_cl_pb), \
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("pullback_tracker._compute_indicators", return_value=df_cl_pb), \
                  patch("market_cache.is_commodity_symbol", return_value=True), \
                  patch("market_cache.is_stock_symbol", return_value=False), \
                  patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
@@ -612,7 +630,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             # Gold 1H retest skips lagging 4H block when ADX >= 20 and elapsed >= 40m
             df_gold_pb = df_cl_pb.copy()
             df_gold_pb["adx"] = 28.0
-            with patch("pullback_tracker._compute_indicators", return_value=df_gold_pb), \
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("pullback_tracker._compute_indicators", return_value=df_gold_pb), \
                  patch("market_cache.is_commodity_symbol", return_value=True), \
                  patch("market_cache.is_stock_symbol", return_value=False), \
                  patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
@@ -814,7 +833,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         tb.BATCH_CROSSOVERS.clear()
         tb._RECENT_ALERT_TIMESTAMPS.clear()
         try:
-            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
                  patch("fetcher.get_market_session_info", return_value="London"):
                 q_ok = await tb.queue_alert(
                     "SOL/USDT", "1H", "BUY", 100.0, 98.5, 102.25,
@@ -881,7 +901,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         tb._RECENT_ALERT_TIMESTAMPS.clear()
         try:
             states_bull = {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"}
-            with patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
                  patch("fetcher.get_market_session_info", return_value="London"):
                 # Gold 15M BUY at RSI 64.0 allowed by synced bounds [40, 65]
                 q_gold_15m = await tb.queue_alert(
@@ -2093,6 +2114,83 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                     tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
                 )
                 self.assertFalse([x for x in (res_btc_opp or []) if x.get("is_runaway_chase")], "BTC 1H bullish must block SELL Runaway Chase")
+
+                # 4c) Clean Cascade Shock unblocks lagging-1H-ADX/lagging-1D/1.65x-vol/-6.5%-delta cascade while still blocking hammers & calm-market weak setups
+                ok_cas_val, r_cas_val = mc.validate_runaway_chase(
+                    "SELL", rsi=24.0, body_ratio=0.72, upper_wick=0.05, lower_wick=0.10,
+                    vol_ratio=1.65, adx_1h=16.5, adx_15m=24.5, analysis_score=70, non_rsi_score=56,
+                    delta_pct=-6.5, has_taker_data=True, cvd_aligned=True, is_clean_cascade=True,
+                )
+                self.assertTrue(ok_cas_val, r_cas_val)
+                ok_calm_blk, _ = mc.validate_runaway_chase(
+                    "SELL", rsi=24.0, body_ratio=0.72, upper_wick=0.05, lower_wick=0.10,
+                    vol_ratio=1.65, adx_1h=16.5, adx_15m=24.5, analysis_score=70, non_rsi_score=56,
+                    delta_pct=-6.5, has_taker_data=True, cvd_aligned=True, is_clean_cascade=False,
+                )
+                self.assertFalse(ok_calm_blk, "Outside clean cascade, 1.65x vol & 1H ADX 16.5 & -6.5% delta must remain strict")
+                ok_cas_ham, _ = mc.validate_runaway_chase(
+                    "SELL", rsi=24.0, body_ratio=0.52, upper_wick=0.03, lower_wick=0.45,
+                    vol_ratio=2.2, adx_1h=18.0, adx_15m=25.0, analysis_score=70, non_rsi_score=56,
+                    delta_pct=-12.0, has_taker_data=True, cvd_aligned=True, is_clean_cascade=True,
+                )
+                self.assertFalse(ok_cas_ham, "Bottom hammer (>35% lower wick) must stay blocked even during clean cascade")
+
+                mc._BTC_PULSE["btc_1h_bearish"] = True
+                mc._BTC_PULSE["btc_1h_bullish"] = False
+                # Create 15M clean cascade frame (Vol=1.65x, 15M ADX>=22) + lagging 1H alternating chop-then-drop (1H ADX < 22) + bullish 1D
+                closes_1h_lag = np.array([100.0 + (0.9 if (k % 2 == 0) else -0.9) for k in range(60)], dtype=float)
+                closes_1h_lag[-4:] = [100.5, 99.8, 99.0, 98.7]
+                df_1h_lag = pd.DataFrame({
+                    "open": closes_1h_lag + 0.3, "high": closes_1h_lag + 0.6,
+                    "low": closes_1h_lag - 0.6, "close": closes_1h_lag, "volume": np.full(60, 1200.0),
+                }, index=idx_1h_dn)
+
+                closes_cas = np.full(40, 100.0)
+                opens_cas = np.full(40, 100.05)
+                highs_cas = np.full(40, 100.4)
+                lows_cas = np.full(40, 99.6)
+                for k in range(28, 38):
+                    closes_cas[k] = 100.0 - (k - 27) * 0.15
+                    opens_cas[k] = closes_cas[k] + 0.10
+                    highs_cas[k] = opens_cas[k] + 0.08
+                    lows_cas[k] = closes_cas[k] - 0.08
+                vols_cas = np.full(40, 500.0)
+                taker_cas = np.full(40, 225.0)
+                opens_cas[-2], highs_cas[-2], lows_cas[-2], closes_cas[-2], vols_cas[-2], taker_cas[-2] = 98.4, 98.5, 96.4, 96.6, 825.0, 385.0
+                opens_cas[-1], highs_cas[-1], lows_cas[-1], closes_cas[-1], vols_cas[-1], taker_cas[-1] = 96.6, 96.7, 96.2, 96.4, 700.0, 320.0
+                df_15_cas = pd.DataFrame({
+                    "open": opens_cas, "high": highs_cas, "low": lows_cas, "close": closes_cas,
+                    "volume": vols_cas, "taker_buy_vol": taker_cas,
+                }, index=idx_15_dn)
+
+                with patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                    "funding_pct": 0.0,
+                    "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": -6.5, "absorption_flag": False},
+                })):
+                    res_cas_1d_lag = await bot_main.process_symbol_async(
+                        MagicMock(), "SOL/USDT", asyncio.Semaphore(2),
+                        tf_data={"1H": df_1h_lag, "15M": df_15_cas, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                        shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                        tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bullish", "1W": "bullish"},
+                    )
+                cas_cands = [x for x in (res_cas_1d_lag or []) if x.get("is_runaway_chase")]
+                self.assertTrue(cas_cands, "Clean cascade (1H+4H+BTC 1H aligned, 1H ADX<22 with 15M ADX>=22, 1.65x vol, -6.5% delta) must trigger even when 1D is still bullish")
+                self.assertEqual(cas_cands[0]["signal"], "SELL")
+                self.assertTrue(cas_cands[0]["is_clean_cascade"])
+                self.assertLess(cas_cands[0]["adx_1h"], 22.0)
+                self.assertGreaterEqual(cas_cands[0]["adx_15m"], 22.0)
+
+                ok_cas_elig, r_cas_elig = await check_elig(cas_cands[0])
+                self.assertTrue(ok_cas_elig, r_cas_elig)
+
+                # 4d) Strong individual runaway outside shock (1H ADX>=28, Vol>=2.0x, Body>=55%) also bypasses lagging 1D when 1H+4H+BTC 1H align
+                res_strong_solo = await bot_main.process_symbol_async(
+                    MagicMock(), "AVAX/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": False},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bullish", "1W": "bullish"},
+                )
+                self.assertTrue([x for x in (res_strong_solo or []) if x.get("is_runaway_chase")], "Strong 1H ADX>=28 / 2.8x vol breakout aligned with 1H+4H+BTC 1H must not wait on 1D EMA")
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(old_cache)
@@ -2320,7 +2418,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured_limits, [cfg.OHLCV_LIMIT])
 
             # 3. Non-crypto / TradFi / Stablecoin hygiene & Cloud prefix safety
-            for bad in ["RWUSD/USDT", "SOXLB/USDT", "NVDAB/USDT", "SKHYNIX/USDT", "ANTB/USDT", "PAXG/USDT", "XAU/USDT", "CL/USDT"]:
+            for bad in ["RWUSD/USDT", "SOXLB/USDT", "NVDAB/USDT", "SKHYNIX/USDT", "ANTB/USDT", "EWY/USDT", "TQQQ/USDT", "SAMSUNG/USDT", "PAXG/USDT", "XAU/USDT", "CL/USDT"]:
                 self.assertTrue(fetcher.is_non_crypto_futures_symbol(bad), bad)
             for good in ["BTC/USDT", "SOL/USDT", "AVAX/USDT", "1000PEPE/USDT", "CLOUD/USDT"]:
                 self.assertFalse(fetcher.is_non_crypto_futures_symbol(good), good)

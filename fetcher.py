@@ -99,6 +99,7 @@ _TRADFI_COMMODITY_BASES = {
 _TRADFI_EQUITY_EXTRA_BASES = {
     "INTC", "AMD", "BABA", "DIS", "PYPL", "BA", "XOM", "SOXL", "SOXS",
     "SNDK", "SKHY", "SKHYNIX", "KORU", "SPCX", "MU", "SNXX", "ANT", "CRCL",
+    "EWY", "TQQQ", "SAMSUNG",
 }
 _STABLE_PREFIXES = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
 _KNOWN_STABLES = {

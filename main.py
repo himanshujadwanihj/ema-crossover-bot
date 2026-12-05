@@ -371,16 +371,16 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 if outcome == "CANCELLED_UNFILLED":
                     from state import release_unfilled_cooldowns
                     release_unfilled_cooldowns(symbol)
-                # DAILY RISK CIRCUIT BREAKER: Only track if live auto-trading is NOT active.
+                # RISK CIRCUIT BREAKER: Only track if live auto-trading is NOT active.
                 # (When live trading is active, executor.py is the 100% authoritative real broker source).
                 from config import AUTO_TRADING_ENABLED
                 if not AUTO_TRADING_ENABLED:
                     if outcome in ("SL", "LOSS"):
                         from state import record_trade_result
-                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=60, max_consecutive_sl=5, max_daily_sl=5)
+                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=60, max_consecutive_sl=5)
                         if cb_trig:
                             from telegram_bot import send_circuit_breaker_alert
-                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st.get("total_sl_today", cb_st["consecutive_sl_count"]), symbol)
+                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st["consecutive_sl_count"], symbol)
                     elif outcome in ("WIN", "TP1", "TP2", "TP3"):
                         from state import record_trade_result
                         record_trade_result(is_sl=False, symbol=symbol)
@@ -885,7 +885,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 logger.warning(f"Squeeze engine error for {symbol}: {e_sq_eng}", exc_info=True)
 
         # -- 0B. 15M 8H-BREAKOUT RUNAWAY CHASE ENGINE (Wide 1H ATR SL, 2.2R) --
-        # Catches fast 1-way runaway pumps/dumps on 15M aligned with 1H+4H+BTC (1H ADX>=22, >=1.8x Vol, >=50% Body).
+        # Catches fast 1-way runaway pumps/dumps on 15M aligned with 1H+4H+BTC (1H+4H+1D outside cascades).
         rc_candidate = None
         df_15m_rc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
         if df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
@@ -908,6 +908,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     vol_sma_15 = float(df_15m_rc['volume'].iloc[-22:-2].mean()) if len(df_15m_rc) >= 22 else c15_vol
                     body_15 = abs(c15_close - c15_open) / max(c15_high - c15_low, 1e-8)
                     rsi_15_rc = float(df_15m_ind['rsi'].iloc[-2]) if 'rsi' in df_15m_ind and not pd.isna(df_15m_ind['rsi'].iloc[-2]) else 50.0
+                    adx_15m_rc = float(df_15m_ind['adx'].iloc[-2]) if 'adx' in df_15m_ind and not pd.isna(df_15m_ind['adx'].iloc[-2]) else 0.0
                     adx_1h_rc = float(df_1h_ind_rc['adx'].iloc[-2]) if 'adx' in df_1h_ind_rc and not pd.isna(df_1h_ind_rc['adx'].iloc[-2]) else 0.0
                     atr_1h_rc = float(df_1h_ind_rc['atr'].iloc[-2]) if 'atr' in df_1h_ind_rc and not pd.isna(df_1h_ind_rc['atr'].iloc[-2]) else (c15_close * 0.01)
 
@@ -926,14 +927,24 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     btc_1h_ok_buy = True if (_is_comm_rc_pre(symbol) or not btc_pulse_has_1h) else bool(_BTC_PULSE.get("btc_1h_bullish"))
                     btc_1h_ok_sell = True if (_is_comm_rc_pre(symbol) or not btc_pulse_has_1h) else bool(_BTC_PULSE.get("btc_1h_bearish"))
 
+                    cascade_buy_ok = bool(is_clean_cascade_shock and (not shock_dir_rc or shock_dir_rc == "BUY"))
+                    cascade_sell_ok = bool(is_clean_cascade_shock and (not shock_dir_rc or shock_dir_rc == "SELL"))
+                    # Strong individual coin breakouts (1H ADX>=28, Vol>=2.0x, Body>=55%) aligned with 1H+4H+BTC 1H
+                    # or active clean cascades must not wait days for lagging 1D EMA flip.
+                    is_strong_coin_runaway = bool(adx_1h_rc >= 28.0 and vol_ratio_15 >= 2.0 and body_15 >= 0.55)
+
                     rc_signal = None
-                    if adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8 and body_15 >= 0.50:
-                        buy_htf_ok = (h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and d1_tr_rc == "bullish" and btc_1h_ok_buy)
-                        sell_htf_ok = (h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and d1_tr_rc == "bearish" and btc_1h_ok_sell)
-                        if c15_close > (d15_hi * 1.001) and buy_htf_ok:
-                            rc_signal = "BUY"
-                        elif c15_close < (d15_lo * 0.999) and sell_htf_ok:
-                            rc_signal = "SELL"
+                    if body_15 >= 0.50:
+                        if c15_close > (d15_hi * 1.001):
+                            trend_vol_buy = ((adx_1h_rc >= 15.0 or adx_15m_rc >= 22.0) and vol_ratio_15 >= 1.5) if cascade_buy_ok else (adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8)
+                            buy_htf_ok = (h1_tr_rc == "bullish" and h4_tr_rc == "bullish" and btc_1h_ok_buy and (True if (cascade_buy_ok or is_strong_coin_runaway) else (d1_tr_rc == "bullish")))
+                            if trend_vol_buy and buy_htf_ok:
+                                rc_signal = "BUY"
+                        elif c15_close < (d15_lo * 0.999):
+                            trend_vol_sell = ((adx_1h_rc >= 15.0 or adx_15m_rc >= 22.0) and vol_ratio_15 >= 1.5) if cascade_sell_ok else (adx_1h_rc >= 22.0 and vol_ratio_15 >= 1.8)
+                            sell_htf_ok = (h1_tr_rc == "bearish" and h4_tr_rc == "bearish" and btc_1h_ok_sell and (True if (cascade_sell_ok or is_strong_coin_runaway) else (d1_tr_rc == "bearish")))
+                            if trend_vol_sell and sell_htf_ok:
+                                rc_signal = "SELL"
 
                     if rc_signal and in_crypto_shock:
                         if not is_clean_cascade_shock:
@@ -952,6 +963,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                         )
                         from fetcher import fetch_futures_microstructure_async, fetch_orderbook_depth_async
 
+                        is_rc_cascade_aligned = bool(is_clean_cascade_shock and (not shock_dir_rc or rc_signal == shock_dir_rc))
+                        adx_rc_eval = max(adx_1h_rc, adx_15m_rc) if (is_rc_cascade_aligned and adx_15m_rc >= 22.0) else adx_1h_rc
                         aligned_rc = sum(
                             1 for t in ["1H", "4H", "1D", "1W"]
                             if tf_states.get(t, "neutral").lower() == ("bullish" if rc_signal == "BUY" else "bearish")
@@ -962,7 +975,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             symbol=symbol,
                             signal=rc_signal,
                             rsi=rsi_15_rc,
-                            adx=adx_1h_rc,
+                            adx=adx_rc_eval,
                             volume=c15_vol,
                             volume_sma=vol_sma_15,
                             macd_line=macd_line_rc,
@@ -984,6 +997,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             adx_1h=adx_1h_rc,
                             analysis_score=rc_score,
                             non_rsi_score=rc_non_rsi,
+                            adx_15m=adx_15m_rc,
+                            is_clean_cascade=is_rc_cascade_aligned,
                         )
                         if not rc_ok:
                             logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {rc_reason}")
@@ -1035,6 +1050,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 has_taker_data=rc_has_taker,
                                 cvd_aligned=cvd_rc_aligned,
                                 absorption_flag=rc_abs_flag,
+                                adx_15m=adx_15m_rc,
+                                is_clean_cascade=is_rc_cascade_aligned,
                             )
                             if not rc_flow_ok:
                                 logger.info(f"FILTERED 15M RUNAWAY {symbol} {rc_signal} — {rc_flow_reason}")
@@ -1077,7 +1094,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     tf_data=tf_data,
                                     is_special_list=(symbol in SPECIAL_LIST),
                                     rsi=rsi_15_rc,
-                                    adx=adx_1h_rc,
+                                    adx=adx_rc_eval,
+                                    adx_1h=adx_1h_rc,
+                                    adx_15m=adx_15m_rc,
+                                    is_clean_cascade=is_rc_cascade_aligned,
                                     volume=c15_vol,
                                     volume_sma=vol_sma_15,
                                     macd_line=macd_line_rc,
@@ -1117,7 +1137,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         "candle_ts": candle_15_ts,
                                         "rr2": target_r,
                                         "rsi": rsi_15_rc,
-                                        "adx": adx_1h_rc,
+                                        "adx": adx_rc_eval,
+                                        "adx_1h": adx_1h_rc,
+                                        "adx_15m": adx_15m_rc,
+                                        "is_clean_cascade": is_rc_cascade_aligned,
                                         "volume": c15_vol,
                                         "volume_sma": vol_sma_15,
                                         "macd_line": macd_line_rc,
@@ -2075,7 +2098,7 @@ async def main_loop():
                             else:
                                 logger.warning(f"🛑 BTC WHIPSAW SHOCK ({shock_rem:.1f}m rem). Altcoins paused; commodities/stocks scanning normally...")
 
-                        # DAILY RISK CIRCUIT BREAKER: 5 daily SLs -> Pause until next 12:00 AM IST
+                        # RISK CIRCUIT BREAKER: 5 consecutive SLs -> Pause for 1 hour (60m)
                         from state import is_trading_paused
                         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
                         if is_cb_paused:
@@ -2299,13 +2322,15 @@ async def main_loop():
                                         upper_wick=c.get("upper_wick_ratio"),
                                         lower_wick=c.get("lower_wick_ratio"),
                                         vol_ratio=c.get("vol_ratio"),
-                                        adx_1h=float(c.get("adx")) if c.get("adx") is not None else None,
+                                        adx_1h=float(c.get("adx_1h")) if c.get("adx_1h") is not None else (float(c.get("adx")) if c.get("adx") is not None else None),
                                         analysis_score=rc_tot,
                                         non_rsi_score=rc_non_rsi,
                                         delta_pct=c.get("delta_pct"),
                                         has_taker_data=bool(c.get("has_taker_data", False)),
                                         cvd_aligned=c.get("cvd_aligned"),
                                         absorption_flag=bool(c.get("absorption_flag", False)),
+                                        adx_15m=float(c.get("adx_15m")) if c.get("adx_15m") is not None else None,
+                                        is_clean_cascade=bool(c.get("is_clean_cascade", False)),
                                     )
                                     if not rc_ok:
                                         return False, rc_reason
@@ -2537,10 +2562,12 @@ async def main_loop():
                                             if pos_dir == sig_dir:
                                                 is_same_dir_continuation = True
 
-                                    # BTC Shock Basket Cap: max 1 new crypto chase per cycle & max 2 concurrent at-risk positions during shock
+                                    # BTC Shock Basket Cap: max 2 crypto chases per cycle during clean cascade (matching 2-slot cap), 1 otherwise
                                     if is_shock_active and not is_cand_exempt_shock and not is_same_dir_continuation:
-                                        if shock_crypto_executed >= 1:
-                                            cap_reason = "BTC Volatility Shock Cap: max 1 crypto chase per cycle to prevent simultaneous SLs."
+                                        is_clean_cascade_cycle = bool(shock_ctx and shock_ctx.get("is_clean_cascade"))
+                                        shock_cycle_cap = 2 if is_clean_cascade_cycle else 1
+                                        if shock_crypto_executed >= shock_cycle_cap:
+                                            cap_reason = f"BTC Volatility Shock Cap: max {shock_cycle_cap} crypto chase(s) per cycle to prevent simultaneous SLs."
                                             logger.info(f"Skipping {sym} — {cap_reason}")
                                             await notify_signal_rejection(sym, sig, cap_reason, cand=cand)
                                             continue
