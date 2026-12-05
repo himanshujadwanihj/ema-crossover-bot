@@ -2454,6 +2454,27 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 await ind.check_btc_volatility_shock(MagicMock(), sem)
             self.assertEqual(captured_limits, [cfg.OHLCV_LIMIT])
 
+            # 2b. Dead-cat bounce (+1.06% green 15m bar, 1.99% range) inside -2.5% 2H crash must NOT mark Dir=BUY Clean Cascade
+            df_bounce = res_150.copy()
+            for k in range(len(df_bounce) - 10, len(df_bounce) - 2):
+                df_bounce.iloc[k, df_bounce.columns.get_loc("open")] = 46000.0
+                df_bounce.iloc[k, df_bounce.columns.get_loc("close")] = 44740.0
+                df_bounce.iloc[k, df_bounce.columns.get_loc("high")] = 46100.0
+                df_bounce.iloc[k, df_bounce.columns.get_loc("low")] = 44700.0
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("open")] = 44742.0
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("close")] = 45214.0  # +1.05% bounce (< 2.7% rolling drop)
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("high")] = 45450.0
+            df_bounce.iloc[-2, df_bounce.columns.get_loc("low")] = 44560.0    # 1.99% range
+            ind._btc_shock_until = None
+            ind._btc_shock_state.clear()
+            with patch("fetcher.fetch_ohlcv_async", new=AsyncMock(return_value=df_bounce)):
+                await ind.check_btc_volatility_shock(MagicMock(), sem)
+            s_ctx = ind.get_btc_shock_context()
+            ind._btc_shock_until = None
+            ind._btc_shock_state.clear()
+            self.assertEqual(s_ctx["direction"], "SELL")
+            self.assertFalse(s_ctx["is_clean_cascade"])
+
             # 3. Non-crypto / TradFi / Stablecoin hygiene & Cloud prefix safety
             for bad in ["RWUSD/USDT", "SOXLB/USDT", "NVDAB/USDT", "SKHYNIX/USDT", "ANTB/USDT", "EWY/USDT", "TQQQ/USDT", "SAMSUNG/USDT", "PAXG/USDT", "XAU/USDT", "CL/USDT"]:
                 self.assertTrue(fetcher.is_non_crypto_futures_symbol(bad), bad)

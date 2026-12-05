@@ -748,12 +748,24 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
 
             if single_bar_shock or rolling_shock:
                 new_until = now_utc + timedelta(minutes=30)
-                if single_bar_shock:
-                    shock_dir = "BUY" if c > o else "SELL"
+                dom_ret = ret_1h if abs(ret_1h) >= 1.2 else ret_2h
+                bar_dir = "BUY" if c > o else "SELL"
+                rolling_dir = "BUY" if dom_ret > 0 else "SELL"
+                if (
+                    single_bar_shock
+                    and rolling_shock
+                    and bar_dir != rolling_dir
+                    and abs(dom_ret) >= 1.5
+                    and body_move_pct < abs(dom_ret)
+                ):
+                    # Counter-trend bounce/snapback smaller than rolling shock is two-sided whipsaw, never clean cascade
+                    shock_dir = rolling_dir
+                    is_clean_cascade = False
+                elif single_bar_shock:
+                    shock_dir = bar_dir
                     is_clean_cascade = bool(body_ratio >= 0.45)
                 else:
-                    dom_ret = ret_1h if abs(ret_1h) >= 1.2 else ret_2h
-                    shock_dir = "BUY" if dom_ret > 0 else "SELL"
+                    shock_dir = rolling_dir
                     is_clean_cascade = True
                     body_move_pct = max(body_move_pct, abs(dom_ret))
                     candle_range_pct = max(candle_range_pct, abs(dom_ret))
