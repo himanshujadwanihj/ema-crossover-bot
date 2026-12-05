@@ -743,19 +743,19 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
             ret_1h = ((c - float(df_btc.iloc[-6]['open'])) / float(df_btc.iloc[-6]['open'])) * 100.0 if len(df_btc) >= 6 and float(df_btc.iloc[-6]['open']) > 0 else 0.0
             ret_2h = ((c - float(df_btc.iloc[-10]['open'])) / float(df_btc.iloc[-10]['open'])) * 100.0 if len(df_btc) >= 10 and float(df_btc.iloc[-10]['open']) > 0 else 0.0
 
-            single_bar_shock = (body_move_pct >= 1.2 or candle_range_pct >= 1.5)
-            rolling_shock = (abs(ret_1h) >= 1.2 or abs(ret_2h) >= 1.5)
+            single_bar_shock = (body_move_pct >= 1.5 or candle_range_pct >= 2.2)
+            rolling_shock = (abs(ret_1h) >= 2.2 or abs(ret_2h) >= 3.0)
 
             if single_bar_shock or rolling_shock:
                 new_until = now_utc + timedelta(minutes=30)
-                dom_ret = ret_1h if abs(ret_1h) >= 1.2 else ret_2h
+                dom_ret = ret_1h if abs(ret_1h) >= 2.2 else ret_2h
                 bar_dir = "BUY" if c > o else "SELL"
                 rolling_dir = "BUY" if dom_ret > 0 else "SELL"
                 if (
                     single_bar_shock
                     and rolling_shock
                     and bar_dir != rolling_dir
-                    and abs(dom_ret) >= 1.5
+                    and abs(dom_ret) >= 2.2
                     and body_move_pct < abs(dom_ret)
                 ):
                     # Counter-trend bounce/snapback smaller than rolling shock is two-sided whipsaw, never clean cascade
@@ -766,7 +766,7 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
                     is_clean_cascade = bool(body_ratio >= 0.45)
                 else:
                     shock_dir = rolling_dir
-                    is_clean_cascade = True
+                    is_clean_cascade = bool(body_ratio >= 0.35 or abs(dom_ret) >= 3.5)
                     body_move_pct = max(body_move_pct, abs(dom_ret))
                     candle_range_pct = max(candle_range_pct, abs(dom_ret))
 
