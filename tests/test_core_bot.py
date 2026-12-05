@@ -2853,8 +2853,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ok_rsi21)
             self.assertEqual(mc.get_healthy_rsi_bounds("SELL", "1H"), (34.0, 58.0))
 
-            # Full pullback_tracker SELL with btc_15m_pumping=True + 15M consecutive higher lows passes,
-            # while Point 3 bars_ago=25 stays blocked.
+            # Full pullback_tracker SELL with btc_15m_pumping=True + 15M consecutive higher lows passes up to bars_ago=48,
+            # while bars_ago=49 (> 48) stays blocked.
             mc._BTC_PULSE["btc_15m_pumping"] = True
             mc._BTC_PULSE["btc_1h_rsi"] = 28.0
             now_u = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -2892,13 +2892,13 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                  patch("pullback_tracker.find_liquidity_pool_targets", return_value=(100.2, (97.0, 95.0), (1.5, 2.5), ("1.5R", "2.5R"))), \
                  patch("signal_analyser.analyse_signal", return_value={"score": 82}), \
                  patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=True) as mq_sell:
-                with patch("pullback_tracker.get_crossover_context", return_value=(8, 101.0, "10:00")):
+                with patch("pullback_tracker.get_crossover_context", return_value=(36, 101.0, "10:00")):
                     res_ok = await pt.check_symbol_pullbacks("SOL/USDT", tfs_pb)
                 self.assertTrue(bool(res_ok))
                 mq_sell.assert_awaited_once()
 
                 mq_sell.reset_mock()
-                with patch("pullback_tracker.get_crossover_context", return_value=(25, 101.0, "10:00")):
+                with patch("pullback_tracker.get_crossover_context", return_value=(49, 101.0, "10:00")):
                     res_stale = await pt.check_symbol_pullbacks("SOL/USDT", tfs_pb)
                 self.assertFalse(res_stale)
                 mq_sell.assert_not_awaited()
