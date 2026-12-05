@@ -254,10 +254,12 @@ async def dispatch_candidate_batch(
                 if pos_dir == cand_dir:
                     is_same_dir_continuation = True
 
-        # BTC Shock Basket Cap: max 1 new crypto chase per cycle & max 2 concurrent at-risk positions during shock/Chaser
+        # BTC Shock Basket Cap: max 2 crypto chases per cycle during clean cascade (matching 2-slot cap), 1 otherwise
         if is_shock_active and not is_cand_exempt_shock and not is_same_dir_continuation:
-            if shock_crypto_executed >= 1:
-                cap_reason = "BTC Volatility Shock Cap: max 1 crypto chase per cycle to prevent simultaneous SLs."
+            is_clean_cascade_cycle = bool(shock_ctx and shock_ctx.get("is_clean_cascade"))
+            shock_cycle_cap = 2 if is_clean_cascade_cycle else 1
+            if shock_crypto_executed >= shock_cycle_cap:
+                cap_reason = f"BTC Volatility Shock Cap: max {shock_cycle_cap} crypto chase(s) per cycle to prevent simultaneous SLs."
                 logger.info(f"Skipping {sym} — {cap_reason}")
                 if notify_rejection_cb:
                     await notify_rejection_cb(sym, sig, cap_reason, cand=cand)

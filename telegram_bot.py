@@ -500,13 +500,15 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                     upper_wick=kwargs.get("upper_wick_ratio"),
                     lower_wick=kwargs.get("lower_wick_ratio"),
                     vol_ratio=rc_vol_ratio,
-                    adx_1h=float(adx) if adx is not None else None,
+                    adx_1h=float(kwargs["adx_1h"]) if kwargs.get("adx_1h") is not None else (float(adx) if adx is not None else None),
                     analysis_score=ai_tot,
                     non_rsi_score=ai_non_rsi,
                     delta_pct=rc_delta_pct,
                     has_taker_data=bool(rc_has_taker),
                     cvd_aligned=rc_cvd_aligned,
                     absorption_flag=rc_abs_flag,
+                    adx_15m=float(kwargs["adx_15m"]) if kwargs.get("adx_15m") is not None else None,
+                    is_clean_cascade=bool(kwargs.get("is_clean_cascade", False)),
                 )
                 if not rc_ok:
                     logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {rc_reason}")
@@ -3035,8 +3037,8 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
 
 async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "") -> None:
     """
-    Sends high-priority Telegram alert when max daily SLs (default 5 in an IST day) occur,
-    pausing trading until 12:00 AM IST the next day.
+    Sends high-priority Telegram alert when max consecutive SLs (default 5 in a row) occur,
+    pausing trading for 1 hour (60 minutes).
     """
     try:
         import zoneinfo
@@ -3050,12 +3052,12 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
     sym_txt = f"🪙 Trigger Coin: <b>{trigger_symbol}</b>\n" if trigger_symbol else ""
     msg = (
         f"🚨 <b>RISK CIRCUIT BREAKER TRIGGERED</b> 🚨\n\n"
-        f"⚠️ <b>{int(streak_count)} Stop Losses Hit Today (Daily Max 5 SL Reached)!</b>\n"
+        f"⚠️ <b>{int(streak_count)} Consecutive Stop Losses Hit!</b>\n"
         f"{sym_txt}"
-        f"🛑 Daily SL Count: <b>{int(streak_count)}/5 Trades</b>\n\n"
-        f"⏸️ <b>TRADING IS PAUSED FOR REST OF TODAY</b>\n"
+        f"🛑 Consecutive SL Streak: <b>{int(streak_count)}/5 Trades</b>\n\n"
+        f"⏸️ <b>TRADING IS PAUSED FOR 1 HOUR (60 MIN)</b>\n"
         f"⏰ Trading Resumes At: <code>{resume_str}</code>\n\n"
-        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are paused until tomorrow (12:00 AM IST). Active positions remain protected by exchange TP/SL brackets.</i>"
+        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are paused for 60 minutes to wait out choppy/adverse volatility. Active positions remain protected by exchange TP/SL brackets.</i>"
     )
     try:
         await send_text_alert(msg)
@@ -3064,7 +3066,7 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
 
 
 async def send_circuit_breaker_resumed_alert() -> None:
-    """Sends notification when daily circuit breaker cooldown completes at IST midnight."""
+    """Sends notification when circuit breaker 1-hour cooldown completes."""
     msg = (
         f"✅ <b>CIRCUIT BREAKER COOLDOWN COMPLETE</b>\n\n"
         f"▶️ <b>Trading and scanning have officially RESUMED.</b>\n"
@@ -3107,8 +3109,8 @@ def build_market_inactivity_message(diag: dict = None) -> str:
     reasons = []
     if is_cb_paused:
         reasons.append(
-            f"<b>Risk Circuit Breaker Pause:</b> {int(cb_state.get('total_sl_today', 5))} SLs hit today (Daily Max 5) — "
-            f"capital shield active ({cb_rem_secs / 60:.0f}m left until reset)."
+            f"<b>Risk Circuit Breaker Pause:</b> {int(cb_state.get('consecutive_sl_count', 5))} consecutive SLs hit — "
+            f"1-hour capital shield active ({cb_rem_secs / 60:.0f}m left until resume)."
         )
 
     if shock_ctx.get("active"):

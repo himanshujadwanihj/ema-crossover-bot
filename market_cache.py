@@ -427,18 +427,31 @@ def validate_runaway_chase(
     has_taker_data: bool = False,
     cvd_aligned: bool | None = None,
     absorption_flag: bool = False,
+    adx_15m: float | None = None,
+    is_clean_cascade: bool = False,
 ) -> tuple[bool, str]:
     """
     Symmetrical validator for 15M 8H-Breakout Runaway Chase signals (BUY pumps & SELL dumps).
     Extended cascade momentum (SELL RSI < 28 or BUY RSI > 72) is permitted strictly when
     multi-factor strength passes without opposing exhaustion wicks, climax absorption, or
-    unaligned trigger-candle taker delta.
+    unaligned trigger-candle taker delta. During a confirmed clean cascade, uses responsive
+    15M trend/volume/delta thresholds so early cascades are not blocked by lagging 1H ADX(14).
     """
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
-    if adx_1h is not None and float(adx_1h) < 22.0:
+    if is_clean_cascade:
+        adx_1h_ok = (adx_1h is None or float(adx_1h) >= 15.0)
+        adx_15m_ok = (adx_15m is not None and float(adx_15m) >= 22.0)
+        if not (adx_1h_ok or adx_15m_ok):
+            return False, (
+                f"Runaway {sig_u} rejected — 1H ADX {float(adx_1h or 0.0):.1f} < 15.0 "
+                f"& 15M ADX {float(adx_15m or 0.0):.1f} < 22.0."
+            )
+    elif adx_1h is not None and float(adx_1h) < 22.0:
         return False, f"Runaway {sig_u} rejected — 1H ADX {float(adx_1h):.1f} < 22.0."
-    if vol_ratio is not None and float(vol_ratio) < 1.8:
-        return False, f"Runaway {sig_u} rejected — 15M Volume {float(vol_ratio):.2f}x < 1.80x."
+
+    min_vol = 1.5 if is_clean_cascade else 1.8
+    if vol_ratio is not None and float(vol_ratio) < min_vol:
+        return False, f"Runaway {sig_u} rejected — 15M Volume {float(vol_ratio):.2f}x < {min_vol:.2f}x."
     if body_ratio is not None and float(body_ratio) < 0.50:
         return False, f"Runaway {sig_u} rejected — 15M Body {float(body_ratio):.0%} < 50%."
     if sig_u == "SELL" and lower_wick is not None and float(lower_wick) > max_wick_ratio:
@@ -454,19 +467,20 @@ def validate_runaway_chase(
         )
 
     # Upgrade 1 + Upgrade 2B: Trigger-candle taker delta dominance & climax delta check (when taker feed exists)
+    min_delta = 5.0 if is_clean_cascade else 8.0
     if has_taker_data:
         if cvd_aligned is False:
             return False, f"Runaway {sig_u} rejected — 15M CVD divergence (orderflow unaligned)."
         if delta_pct is not None:
             d_pct = float(delta_pct)
-            if sig_u == "SELL" and d_pct > -8.0:
+            if sig_u == "SELL" and d_pct > -min_delta:
                 return False, (
-                    f"Runaway SELL rejected — trigger candle seller delta weak ({d_pct:+.1f}% > -8.0%, "
+                    f"Runaway SELL rejected — trigger candle seller delta weak ({d_pct:+.1f}% > -{min_delta:.1f}%, "
                     f"Cautious/Buyer absorption risk)."
                 )
-            if sig_u == "BUY" and d_pct < 8.0:
+            if sig_u == "BUY" and d_pct < min_delta:
                 return False, (
-                    f"Runaway BUY rejected — trigger candle buyer delta weak ({d_pct:+.1f}% < +8.0%, "
+                    f"Runaway BUY rejected — trigger candle buyer delta weak ({d_pct:+.1f}% < +{min_delta:.1f}%, "
                     f"Cautious/Seller absorption risk)."
                 )
             if vol_ratio is not None and float(vol_ratio) >= 3.5 and abs(d_pct) < 15.0:

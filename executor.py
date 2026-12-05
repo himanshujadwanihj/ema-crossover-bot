@@ -2829,17 +2829,17 @@ class SharkExchangeExecutor:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
                                 is_sl_outcome = True
 
-                            # DAILY 5-SL CIRCUIT BREAKER: 5 SLs in an IST day -> pause until next midnight IST
+                            # RISK CIRCUIT BREAKER: 5 consecutive SLs -> pause for 1 hour (60m)
                             from state import record_trade_result
                             cb_triggered, cb_state = record_trade_result(
                                 is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
-                                pause_minutes=60, max_consecutive_sl=5, max_daily_sl=5,
+                                pause_minutes=60, max_consecutive_sl=5,
                             )
                             if cb_triggered:
                                 from telegram_bot import send_circuit_breaker_alert
                                 await send_circuit_breaker_alert(
                                     cb_state["paused_until"],
-                                    cb_state.get("total_sl_today", cb_state["consecutive_sl_count"]),
+                                    cb_state["consecutive_sl_count"],
                                     c_sym,
                                 )
 
