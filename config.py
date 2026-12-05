@@ -430,13 +430,21 @@ def is_weekend_analysis_blocked(symbol: str) -> bool:
 def is_weekend_trading_blocked(symbol: str) -> bool:
     """
     WEEKEND LIVE EXECUTION RULE:
-    - Commodities, US Stock Tokens, BTC, and ETH: strictly weekday-only (Mon-Fri) auto-trading;
+    - Commodities & US Stock Tokens: strictly weekday-only (Mon-Fri) auto-trading;
       blocked from live trade execution on Saturday and Sunday.
+    - BTC & ETH: blocked on quiet weekends (Sat/Sun) EXCEPT during active BTC wild moves
+      (volatility shock or sharp multi-hour range/velocity expansion).
     """
     if not _is_sat_or_sun_utc_or_ist():
         return False
     clean, base = _extract_symbol_clean_base(symbol)
     if base in ("BTC", "ETH"):
+        try:
+            from market_cache import is_btc_weekend_wild_move
+            if is_btc_weekend_wild_move():
+                return False
+        except Exception:
+            pass
         return True
     return _is_weekend_non_crypto_asset(clean, base)
 

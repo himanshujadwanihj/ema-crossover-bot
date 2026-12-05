@@ -2432,14 +2432,14 @@ async def main_loop():
                                 # "If AI score above 77 and RSI sign not there, still execute the trade!
                                 # 3-Star or 4-Star trade RSI sign not there but score above 77 -> execute the trade!"
                                 # Hard RSI Exhaustion Guardrails even on AI Score > 77 bypass:
-                                # Never chase overbought tops (BUY RSI > 68) or short oversold crash bottoms (SELL RSI < 32).
+                                # Never chase overbought tops (BUY RSI > 70) or short capitulation bottoms (SELL RSI < 24).
                                 is_commodity_sym = any(x in sym_clean for x in ["XAU", "GOLD", "XAUT", "XAG", "CL", "OIL", "NATGAS"])
                                 is_strict_2star = (stars < 3 and is_2star_bull_long)
 
                                 if not is_rsi_valid:
                                     rsi_within_extreme_bounds = (
                                         f_rsi_val is not None
-                                        and ((sig == "BUY" and f_rsi_val <= 68.0) or (sig == "SELL" and f_rsi_val >= 32.0))
+                                        and ((sig == "BUY" and f_rsi_val <= 70.0) or (sig == "SELL" and f_rsi_val >= 24.0))
                                     )
                                     if quality_score > 77 and rsi_within_extreme_bounds:
                                         logger.info(

@@ -382,36 +382,10 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         logger.info(f"FILTERED 1H RETEST: {symbol} SELL rejected - 30M closed above 1H EMA ({last_30m['close']:.4f} > {target_ema:.4f}).")
                         continue
 
-                # C. CANDLE REACTION & LOWER LOW PROTECTION:
-                # Level adherence is rigorously enforced by 30M close (above), 1H EMA tap & rejection wick (lines 244-253),
-                # and 15M micro-structure shift (below). No inverted prior-candle high/low comparison that blocks pullbacks.
-
-                # D. SOLUTION 1 - RULE 1: MICRO STRUCTURE SHIFT (CHoCH / BREAK OF STRUCTURE ON 15M)
-                # Prevents buying into dying bounces that continuously make lower highs (e.g. BNB $758 -> $752.5 -> breakdown)
-                df_15m = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
-                if df_15m is not None and len(df_15m) >= 6:
-                    if sig_type == "BUY":
-                        recent_highs = df_15m['high'].iloc[-7:-1]
-                        local_swing_high = float(recent_highs.max())
-                        cur_15m_high = float(df_15m['high'].iloc[-1])
-                        is_consecutive_lower_highs = (
-                            df_15m['high'].iloc[-2] < df_15m['high'].iloc[-3] and
-                            df_15m['high'].iloc[-3] < df_15m['high'].iloc[-4]
-                        )
-                        if is_consecutive_lower_highs and cur_15m_high < (local_swing_high * 0.998):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected — Micro Structure Failed (Consecutive Lower Highs on 15M, no CHoCH/local high break).")
-                            continue
-                    elif sig_type == "SELL":
-                        recent_lows = df_15m['low'].iloc[-7:-1]
-                        local_swing_low = float(recent_lows.min())
-                        cur_15m_low = float(df_15m['low'].iloc[-1])
-                        is_consecutive_higher_lows = (
-                            df_15m['low'].iloc[-2] > df_15m['low'].iloc[-3] and
-                            df_15m['low'].iloc[-3] > df_15m['low'].iloc[-4]
-                        )
-                        if is_consecutive_higher_lows and cur_15m_low > (local_swing_low * 1.002):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected — Micro Structure Failed (Consecutive Higher Lows on 15M, no CHoCH/local low break).")
-                            continue
+                # C & D. CANDLE REACTION & MICRO-STRUCTURE:
+                # Level adherence and bounce/rejection turn are verified directly via 30M close (Section B),
+                # EMA tap + 55% rejection wick (lines 240-286), and 4H alignment (Section A), without
+                # blocking normal 15M pullback swings (lower highs into support / higher lows into resistance).
 
                 # E. SOLUTION 1 - RULE 2: BOUNCE VOLUME COMPARISON
                 # Bounce candle volume must show buyer conviction, not a low-volume drift into support
@@ -431,7 +405,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
 
                 # F. SOLUTION 2: BTC REAL-TIME MICRO-GATE & RELATIVE STRENGTH
                 from market_cache import is_btc_safe_for_altcoins
-                is_safe, btc_reason = is_btc_safe_for_altcoins(sig_type, symbol, tf_data)
+                is_safe, btc_reason = is_btc_safe_for_altcoins(sig_type, symbol, tf_data, is_pullback_retest=True)
                 if not is_safe:
                     logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected by BTC Micro-Gate ({btc_reason}).")
                     continue
@@ -525,8 +499,8 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         bypass_retest_rsi = False
                         if (al_cnt >= 3 or is_2s_bull) and isinstance(pb_ai, dict):
                             rsi_within_extreme_bounds = (
-                                (sig_type == "BUY" and cur_rsi <= 68.0) or
-                                (sig_type == "SELL" and cur_rsi >= 32.0)
+                                (sig_type == "BUY" and cur_rsi <= 70.0) or
+                                (sig_type == "SELL" and cur_rsi >= 24.0)
                             )
                             if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
                                 bypass_retest_rsi = True
