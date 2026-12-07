@@ -795,7 +795,7 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
                         if is_clean_cascade:
                             action_txt = (
                                 f"Standard Altcoins PAUSED 30m; Clean {shock_dir} Cascade ({body_ratio:.0%} body) — "
-                                f"aligned 15M Runaway Chaser ONLY (max 1/cycle, max 2 risk)."
+                                f"aligned 15M Runaway Chaser ONLY (max 2/cycle, max 2 risk)."
                             )
                         else:
                             action_txt = (

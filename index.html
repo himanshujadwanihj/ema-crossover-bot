@@ -193,53 +193,54 @@
 
       <!-- 4 TOP REAL-TIME KPI CARDS -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <!-- Card 1: Net Realized Profit -->
+        <!-- Card 1: Total Net Profit Apart From Base Capital -->
         <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-emerald-500">
           <div class="flex items-center justify-between mb-1">
-            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Net Realized Profit</span>
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">SHARK NATIVE</span>
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Profit (Above Base)</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">REAL LEDGER</span>
           </div>
           <div class="text-3xl font-extrabold text-emerald-400 flex items-baseline gap-2">
-            <span id="live-net-profit">+₹3,328.00</span>
+            <span id="live-net-profit">₹0.00</span>
           </div>
-          <div class="text-xs font-semibold text-emerald-300 mt-1 flex items-center justify-between">
-            <span id="live-swept-bank">💰 Verified Net Profit</span>
-            <span class="text-[10px] text-emerald-400/80 font-bold" id="live-trade-roi">+6.66% ROI</span>
+          <div class="text-xs font-semibold text-emerald-300 mt-1 flex items-center justify-between gap-2">
+            <span id="live-swept-bank">🏦 Bank Withdrawn: ₹0.00</span>
+            <span class="text-[10px] text-emerald-400/90 font-bold whitespace-nowrap" id="live-trade-roi">0.00% ROI</span>
           </div>
-          <div class="text-[11px] text-slate-400 mt-2">
-            Realized net profit on Shark Exchange (Total Equity: ₹53,328.95)
+          <div class="text-[11px] text-slate-400 mt-2" id="live-profit-formula">
+            (Futures + Funding + Bank Withdrawn) − Initial Base
           </div>
         </div>
 
-        <!-- Card 2: Active Working Margin -->
+        <!-- Card 2: Futures Working Margin & Base Variance -->
         <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-sky-500">
           <div class="flex items-center justify-between mb-1">
-            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Active Working Margin</span>
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30">FUTURES WALLET</span>
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Futures Working Margin</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30">SHARK FUTURES</span>
           </div>
           <div class="text-3xl font-extrabold text-sky-400 flex items-baseline gap-2">
-            <span id="live-wallet-balance">₹50,001</span>
+            <span id="live-wallet-balance">₹0.00</span>
           </div>
-          <div class="text-xs font-semibold text-slate-300 mt-1" id="live-wallet-status">
-            ₹50,000 Base Trading Capital
+          <div class="text-xs font-semibold text-amber-300 mt-1" id="live-capital-variance">
+            Loading variance vs Base Capital...
           </div>
-          <div class="text-[11px] text-slate-400 mt-2">
-            Maintained operating margin; profits separated in funding wallet
+          <div class="text-[11px] text-slate-400 mt-2" id="live-wallet-status">
+            Initial: ₹50,000 | Funding Wallet: ₹0.00
           </div>
         </div>
 
-        <!-- Card 3: Executed Win Rate -->
+        <!-- Card 3: All-Time Executed Trades -->
         <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-amber-500">
           <div class="flex items-center justify-between mb-1">
-            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Executed Win Rate</span>
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30" id="live-profit-factor">2.51 PF</span>
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">All-Time Closed Trades</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30" id="live-profit-factor">0.00 PF</span>
           </div>
           <div class="text-3xl font-extrabold text-white flex items-baseline gap-2">
-            <span id="live-win-rate">60.0%</span>
-            <span class="text-xs font-medium text-emerald-400" id="live-score-counts">39W - 26L (35 CTC)</span>
+            <span id="live-win-rate">0.0%</span>
+            <span class="text-xs font-medium text-emerald-400" id="live-score-counts">0W - 0L (0 BE)</span>
           </div>
-          <div class="text-xs text-slate-400 mt-2">
-            Total Executed: <span class="text-white font-semibold" id="live-total-exec">100 Trades</span>
+          <div class="text-xs text-slate-400 mt-2 flex items-center justify-between gap-2">
+            <span>Executed: <span class="text-white font-semibold" id="live-total-exec">0 Trades</span></span>
+            <span class="text-[11px] font-mono font-semibold text-emerald-300" id="live-alltime-closed-pnl">Closed: ₹0.00</span>
           </div>
         </div>
 
@@ -253,31 +254,57 @@
             <span id="live-active-count">0</span>
             <span class="text-xs font-normal text-slate-400">In-Trade</span>
           </div>
-          <div class="text-[11px] text-slate-400 mt-2">
-            30m Cancelled (0 Risk): <span id="live-cancelled-count" class="text-purple-300 font-semibold">0</span>
+          <div class="text-[11px] text-slate-400 mt-2 flex items-center justify-between">
+            <span>Resting Limits: <span id="live-resting-count" class="text-amber-300 font-semibold">0 Waiting</span></span>
+            <span class="hidden" id="live-cancelled-count">0</span>
           </div>
         </div>
       </div>
 
-      <!-- PROFIT SWEEP & MARGIN ACCOUNTING CALLOUT -->
-      <div class="glass-card rounded-xl p-4 border border-emerald-500/30 bg-emerald-950/20 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs">
-        <div class="flex items-start md:items-center gap-3">
-          <span class="text-2xl">🦈</span>
-          <div>
-            <div class="flex items-center gap-2">
-              <span class="text-white font-bold">Shark Exchange Verified Balance & Profit Accounting:</span>
-              <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">₹3,328 NET PROFIT</span>
-            </div>
-            <p class="text-slate-300 mt-0.5">
-              Active Futures Margin: <strong class="text-sky-400">₹50,000.95 INR</strong> | Net Realized Profit: <strong class="text-emerald-400" id="banner-net-profit">+₹3,328.00 INR</strong> | Total Account Equity: <strong class="text-white">₹53,328.95 INR</strong>.
-            </p>
+      <!-- TRANSPARENT CAPITAL, FUNDING & BANK WITHDRAWAL RECONCILIATION PANEL -->
+      <div class="glass-card rounded-xl p-4 border border-emerald-500/30 bg-emerald-950/15 space-y-3 text-xs">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-lg">🏦</span>
+            <span class="text-white font-bold">Transparent Profit &amp; Bank Withdrawal Accounting (Real Broker Data)</span>
+            <span id="banner-profit-badge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">SYNCING...</span>
           </div>
-        </div>
-        <div class="shrink-0 flex items-center gap-2">
-          <span class="px-3 py-1.5 rounded-lg text-xs font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30 font-mono whitespace-nowrap">
-            🎯 100% Single Target (No Retracement)
+          <span class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap" id="recon-total-value">
+            Total Account Value: ₹0.00
           </span>
         </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base Capital</div>
+            <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="recon-initial-capital">₹50,000.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Deployed Capital</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Futures Wallet (Live)</div>
+            <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures-balance">₹0.00</div>
+            <div class="text-[10px] font-semibold mt-0.5" id="recon-futures-variance">— vs Base</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Funding Wallet (Ready)</div>
+            <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="recon-funding-balance">₹0.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Booked Profit Unwithdrawn</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Withdrawn to Bank</div>
+            <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="recon-bank-withdrawn">₹0.00</div>
+            <div class="text-[10px] text-slate-400 mt-0.5 truncate" id="recon-withdrawal-events">No withdrawals logged</div>
+          </div>
+          <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
+            <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Real Profit Above Base</div>
+            <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="recon-net-profit">₹0.00</div>
+            <div class="text-[10px] text-slate-400 mt-0.5" id="recon-booked-profit">Total Booked: ₹0.00</div>
+          </div>
+        </div>
+
+        <p class="text-[11px] text-slate-300 leading-relaxed" id="recon-explanation">
+          Syncing live Futures Margin, Funding Wallet balance, and Bank withdrawal history from Shark Exchange...
+        </p>
       </div>
 
       <!-- ACTIVE POSITIONS & RESTING LIMITS SIDE-BY-SIDE -->
@@ -287,7 +314,7 @@
           <div class="flex items-center justify-between mb-4">
             <h3 class="text-base font-bold text-white flex items-center gap-2">
               <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-              Live Open Positions (<span id="live-active-badge">5</span>)
+              Live Open Positions (<span id="live-active-badge">0</span>)
             </h3>
             <span class="text-xs text-emerald-400 font-semibold">100% Target Execution (1.5R / 2.2R)</span>
           </div>
@@ -305,60 +332,8 @@
                 </tr>
               </thead>
               <tbody id="table-active-positions" class="divide-y divide-slate-800 text-slate-300">
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2.5 px-2 font-bold text-white">DOTUSDT</td>
-                  <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400">SELL</span></td>
-                  <td class="py-2.5 px-2 font-mono text-slate-200">0.65</td>
-                  <td class="py-2.5 px-2 font-mono font-bold text-sky-400">0.644</td>
-                  <td class="py-2.5 px-2 font-mono font-bold">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">+₹80.17 (+9.23%)</span>
-                  </td>
-                  <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">0.62</td>
-                  <td class="py-2.5 px-2 font-mono text-amber-400">0.67</td>
-                </tr>
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2.5 px-2 font-bold text-white">ADAUSDT</td>
-                  <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400">SELL</span></td>
-                  <td class="py-2.5 px-2 font-mono text-slate-200">0.1392</td>
-                  <td class="py-2.5 px-2 font-mono font-bold text-sky-400">0.1405</td>
-                  <td class="py-2.5 px-2 font-mono font-bold">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">-₹82.34 (-9.34%)</span>
-                  </td>
-                  <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">0.1345</td>
-                  <td class="py-2.5 px-2 font-mono text-amber-400">0.1423</td>
-                </tr>
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2.5 px-2 font-bold text-white">BNBUSDT</td>
-                  <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400">SELL</span></td>
-                  <td class="py-2.5 px-2 font-mono text-slate-200">525.85</td>
-                  <td class="py-2.5 px-2 font-mono font-bold text-sky-400">529.75</td>
-                  <td class="py-2.5 px-2 font-mono font-bold">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">-₹63.65 (-7.42%)</span>
-                  </td>
-                  <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">504.70</td>
-                  <td class="py-2.5 px-2 font-mono text-amber-400">539.95</td>
-                </tr>
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2.5 px-2 font-bold text-white">SUIUSDT</td>
-                  <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400">SELL</span></td>
-                  <td class="py-2.5 px-2 font-mono text-slate-200">0.6217</td>
-                  <td class="py-2.5 px-2 font-mono font-bold text-sky-400">0.6269</td>
-                  <td class="py-2.5 px-2 font-mono font-bold">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">-₹75.85 (-8.36%)</span>
-                  </td>
-                  <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">0.5856</td>
-                  <td class="py-2.5 px-2 font-mono text-amber-400">0.6458</td>
-                </tr>
-                <tr class="hover:bg-slate-800/40">
-                  <td class="py-2.5 px-2 font-bold text-white">DOGEUSDT</td>
-                  <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400">SELL</span></td>
-                  <td class="py-2.5 px-2 font-mono text-slate-200">0.0531</td>
-                  <td class="py-2.5 px-2 font-mono font-bold text-sky-400">0.0537</td>
-                  <td class="py-2.5 px-2 font-mono font-bold">
-                    <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">-₹102.69 (-11.3%)</span>
-                  </td>
-                  <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">0.0513</td>
-                  <td class="py-2.5 px-2 font-mono text-amber-400">0.0543</td>
+                <tr>
+                  <td colspan="7" class="py-4 text-center text-slate-500 italic">Loading live positions from Shark Exchange...</td>
                 </tr>
               </tbody>
             </table>
@@ -402,7 +377,7 @@
             <h3 class="text-base font-bold text-white flex items-center gap-2">
               <span>📖</span> Recent Executed Trades
             </h3>
-            <span class="text-xs text-emerald-400 font-semibold">Realized PnL Verified</span>
+            <span id="executed-window-badge" class="text-xs text-emerald-400 font-semibold">Realized PnL Verified</span>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
@@ -2038,46 +2013,73 @@
       const wal = data.wallet || {};
       const fun = data.lifecycle_funnel || {};
 
-      // 1. Net Trade Profit (Realized Closed Trades)
-      const netProfit = sc.net_trade_pnl_inr !== undefined ? sc.net_trade_pnl_inr : (wal.net_trade_pnl_inr || 0);
+      const fmtInr = (v, signed = false, frac = 2) => {
+        const num = Number(v || 0);
+        const absStr = Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: frac, maximumFractionDigits: frac });
+        if (num < 0) return '-₹' + absStr;
+        return (signed ? '+₹' : '₹') + absStr;
+      };
+
+      const initCap = Number(wal.initial_capital_inr !== undefined ? wal.initial_capital_inr : 50000);
+      const futuresBal = Number(wal.balance_inr !== undefined ? wal.balance_inr : initCap);
+      const fundingBal = Number(wal.funding_balance_inr !== undefined ? wal.funding_balance_inr : 0);
+      const bankWithdrawn = Number(wal.bank_withdrawn_inr !== undefined ? wal.bank_withdrawn_inr : 0);
+      const capVar = Number(wal.capital_variance_inr !== undefined ? wal.capital_variance_inr : (futuresBal - initCap));
+      const totalBooked = Number(wal.total_booked_profit_inr !== undefined ? wal.total_booked_profit_inr : (fundingBal + bankWithdrawn));
+      const totalAccVal = Number(wal.total_account_value_inr !== undefined ? wal.total_account_value_inr : (futuresBal + fundingBal + bankWithdrawn));
+
+      // 1. Total Net Profit Apart From Base Capital (Futures + Funding + Bank Withdrawn + Floating - Initial)
+      const netProfit = sc.net_trade_pnl_inr !== undefined ? Number(sc.net_trade_pnl_inr) : Number(wal.net_trade_pnl_inr || 0);
       const isNetProf = netProfit >= 0;
       const netProfitEl = document.getElementById('live-net-profit');
       if (netProfitEl) {
         netProfitEl.className = 'text-3xl font-extrabold ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400');
-        netProfitEl.innerText = (isNetProf ? '+' : '') + '₹' + Number(netProfit).toLocaleString('en-IN', {minimumFractionDigits: 2});
+        netProfitEl.innerText = fmtInr(netProfit, true);
       }
 
       const tradeRoiEl = document.getElementById('live-trade-roi');
       if (tradeRoiEl) {
-        const tradeRoi = sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_trade_pct || 0);
-        tradeRoiEl.className = 'text-xs font-bold ' + (tradeRoi >= 0 ? 'text-emerald-400' : 'text-rose-400');
-        tradeRoiEl.innerText = (tradeRoi >= 0 ? '+' : '') + tradeRoi + '% ROI (Realized)';
+        const tradeRoi = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_pct || 0));
+        tradeRoiEl.className = 'text-[10px] font-bold whitespace-nowrap ' + (tradeRoi >= 0 ? 'text-emerald-400' : 'text-rose-400');
+        tradeRoiEl.innerText = (tradeRoi >= 0 ? '+' : '') + tradeRoi.toFixed(2) + '% ROI';
       }
 
       const sweptBankEl = document.getElementById('live-swept-bank');
       if (sweptBankEl) {
-        sweptBankEl.innerText = '💰 Verified Net Profit';
+        sweptBankEl.innerText = '🏦 Bank Withdrawn: ' + fmtInr(bankWithdrawn, false);
       }
 
-      const bannerBankSwept = document.getElementById('banner-bank-swept');
-      if (bannerBankSwept) {
-        const swept = wal.funding_balance_inr || wal.net_swept_to_bank_inr || 3328.0;
-        bannerBankSwept.innerText = '₹' + Number(swept).toLocaleString('en-IN', {minimumFractionDigits: 2}) + ' INR';
+      const formulaEl = document.getElementById('live-profit-formula');
+      if (formulaEl) {
+        formulaEl.innerText = `Value ${fmtInr(totalAccVal, false)} − Base ₹${Math.round(initCap).toLocaleString('en-IN')}`;
       }
 
-      const bannerNetProfit = document.getElementById('banner-net-profit');
-      if (bannerNetProfit) {
-        bannerNetProfit.innerText = (isNetProf ? '+' : '') + '₹' + Number(netProfit).toLocaleString('en-IN', {minimumFractionDigits: 2}) + ' INR';
+      // 2. Futures Margin & Capital Variance vs Base
+      const balEl = document.getElementById('live-wallet-balance');
+      if (balEl) balEl.innerText = fmtInr(futuresBal, false);
+
+      const varEl = document.getElementById('live-capital-variance');
+      if (varEl) {
+        const varLabel = capVar >= 0
+          ? `${fmtInr(capVar, true)} above ₹${Math.round(initCap).toLocaleString('en-IN')} base`
+          : `${fmtInr(capVar, false)} below ₹${Math.round(initCap).toLocaleString('en-IN')} base`;
+        varEl.className = 'text-xs font-semibold mt-1 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
+        varEl.innerText = varLabel;
       }
 
-      // 2. Win Rate & Score Counts
+      const walletStatusEl = document.getElementById('live-wallet-status');
+      if (walletStatusEl) {
+        walletStatusEl.innerText = `Initial: ₹${Math.round(initCap).toLocaleString('en-IN')} | Funding: ${fmtInr(fundingBal, false)}`;
+      }
+
+      // 3. All-Time Win Rate & Closed Trades Scorecard
       const wrEl = document.getElementById('live-win-rate');
-      if (wrEl) wrEl.innerText = (sc.win_rate_pct || 0) + '%';
+      if (wrEl) wrEl.innerText = Number(sc.win_rate_pct || 0).toFixed(1) + '%';
 
       const scEl = document.getElementById('live-score-counts');
       if (scEl) {
         if (sc.breakevens !== undefined && sc.breakevens > 0) {
-          scEl.innerText = (sc.wins || 0) + 'W - ' + (sc.losses || 0) + 'L (' + sc.breakevens + ' CTC)';
+          scEl.innerText = (sc.wins || 0) + 'W - ' + (sc.losses || 0) + 'L (' + sc.breakevens + ' BE)';
         } else {
           scEl.innerText = (sc.wins || 0) + 'W - ' + (sc.losses || 0) + 'L';
         }
@@ -2085,29 +2087,61 @@
 
       const pfEl = document.getElementById('live-profit-factor');
       if (pfEl) {
-        pfEl.innerText = (sc.profit_factor || 0) + ' PF';
+        pfEl.innerText = Number(sc.profit_factor || 0).toFixed(2) + ' PF';
       }
 
       const totEl = document.getElementById('live-total-exec');
       if (totEl) totEl.innerText = (sc.total_executed || 0) + ' Trades';
 
-      // 3. Active Working Margin Balance
-      const balEl = document.getElementById('live-wallet-balance');
-      if (balEl) balEl.innerText = '₹' + Number(wal.balance_inr || 50000).toLocaleString('en-IN', {maximumFractionDigits: 0});
+      const closedPnlEl = document.getElementById('live-alltime-closed-pnl');
+      if (closedPnlEl) {
+        const closedPnl = Number(sc.gross_closed_pnl_inr || 0);
+        closedPnlEl.className = 'text-[11px] font-mono font-semibold ' + (closedPnl >= 0 ? 'text-emerald-300' : 'text-rose-400');
+        closedPnlEl.innerText = 'Closed: ' + fmtInr(closedPnl, true);
+      }
 
-      const roiEl = document.getElementById('live-roi-pct');
-      if (roiEl) {
-        if (wal.unrealized_pnl_inr !== undefined && wal.unrealized_pnl_inr !== 0) {
-          const isProf = wal.unrealized_pnl_inr >= 0;
-          roiEl.className = 'text-xs font-bold ' + (isProf ? 'text-emerald-400' : 'text-rose-400');
-          roiEl.innerText = (isProf ? '+' : '') + '₹' + Number(wal.unrealized_pnl_inr).toLocaleString('en-IN', {minimumFractionDigits: 2}) + ' Live PnL';
+      // 4. Transparent Capital & Bank-Withdrawal Reconciliation Panel
+      const setTxt = (id, txt, cls) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (cls) el.className = cls;
+        el.innerText = txt;
+      };
+      setTxt('banner-profit-badge', `${fmtInr(netProfit, true)} NET PROFIT ABOVE BASE`,
+        'px-2 py-0.5 rounded text-[10px] font-bold border ' + (isNetProf ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30'));
+      setTxt('recon-total-value', 'Total Account Value: ' + fmtInr(totalAccVal, false));
+      setTxt('recon-initial-capital', fmtInr(initCap, false));
+      setTxt('recon-futures-balance', fmtInr(futuresBal, false));
+      setTxt('recon-futures-variance',
+        (capVar >= 0 ? `${fmtInr(capVar, true)} above base` : `${fmtInr(capVar, false)} vs base`),
+        'text-[10px] font-semibold mt-0.5 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300'));
+      setTxt('recon-funding-balance', fmtInr(fundingBal, false));
+      setTxt('recon-bank-withdrawn', fmtInr(bankWithdrawn, false));
+      setTxt('recon-net-profit', fmtInr(netProfit, true),
+        'text-sm font-extrabold font-mono mt-0.5 ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400'));
+      setTxt('recon-booked-profit', 'Total Booked (Fund+Bank): ' + fmtInr(totalBooked, false));
+
+      const evEl = document.getElementById('recon-withdrawal-events');
+      if (evEl) {
+        const evs = wal.withdrawal_events || [];
+        if (evs.length > 0) {
+          evEl.innerText = evs.map(e => `${e.date}: ₹${Math.round(Number(e.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
+          evEl.title = evs.map(e => `${e.date} — ${fmtInr(e.amount_inr)} (${e.note || ''})`).join('\n');
         } else {
-          const roi = wal.total_roi_pct || 0;
-          roiEl.innerText = (roi >= 0 ? '+' : '') + roi + '% ROI';
+          evEl.innerText = bankWithdrawn > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
         }
       }
 
-      // 4. Active Positions & Floating PnL
+      const expEl = document.getElementById('recon-explanation');
+      if (expEl) {
+        const capReason = capVar < 0
+          ? `Why Futures (${fmtInr(futuresBal, false)}) is ${fmtInr(Math.abs(capVar), false)} below ₹${Math.round(initCap).toLocaleString('en-IN')}: profits have been booked out into Funding/Bank (${fmtInr(totalBooked, false)}), leaving total net profit `
+          : `Futures margin (${fmtInr(futuresBal, false)}) is ${fmtInr(capVar, true)} above your ₹${Math.round(initCap).toLocaleString('en-IN')} base plus ${fmtInr(totalBooked, false)} booked in Funding/Bank, giving total net profit `;
+        const roiVal = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_pct || 0));
+        expEl.innerText = `${capReason}${fmtInr(netProfit, true)} (${roiVal >= 0 ? '+' : ''}${roiVal.toFixed(2)}% ROI) across ${sc.total_executed || 0} all-time closed trades.`;
+      }
+
+      // 5. Active Positions & Floating PnL
       const actEl = document.getElementById('live-active-count');
       if (actEl) actEl.innerText = fun.active_in_trade_count || 0;
 
@@ -2119,7 +2153,7 @@
         const uPnl = Number(wal.unrealized_pnl_inr || 0);
         const isP = uPnl >= 0;
         floatEl.className = 'font-mono font-bold ' + (isP ? 'text-emerald-400' : 'text-rose-400');
-        floatEl.innerText = (isP ? '+' : '') + '₹' + uPnl.toLocaleString('en-IN', {minimumFractionDigits: 2});
+        floatEl.innerText = fmtInr(uPnl, true);
       }
 
       const restEl = document.getElementById('live-resting-count');
@@ -2152,7 +2186,7 @@
                 <td class="py-2.5 px-2 font-mono font-bold text-sky-400">${p.mark_price || p.entry}</td>
                 <td class="py-2.5 px-2 font-mono font-bold">
                   <span class="px-2 py-0.5 rounded text-[11px] font-bold ${isProfit ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'}">
-                    ${pnlSign}₹${Number(p.unrealized_pnl_inr || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})} (${pnlSign}${p.pnl_pct || 0}%)
+                    ${fmtInr(p.unrealized_pnl_inr || 0, true)} (${pnlSign}${p.pnl_pct || 0}%)
                   </span>
                 </td>
                 <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">${p.tp1}</td>
@@ -2182,24 +2216,32 @@
         }
       }
 
-      // Render Executed Trades Table
+      // Render Executed Trades Table (Latest 25 from All-Time Ledger)
+      const execBadge = document.getElementById('executed-window-badge');
+      if (execBadge) {
+        execBadge.innerText = `Latest 25 of ${sc.total_executed || 0} Total Trades`;
+      }
       const execTbody = document.getElementById('table-executed-trades');
       if (execTbody) {
-        const trades = data.recent_executed_trades || [];
+        const trades = (data.recent_executed_trades || []).slice(0, 25);
         if (trades.length === 0) {
-          execTbody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-500 italic">No completed trades logged yet in this session.</td></tr>';
+          execTbody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-500 italic">No completed trades logged yet.</td></tr>';
         } else {
           execTbody.innerHTML = trades.map(t => {
             const isBE = (t.status || '').includes('BREAKEVEN') || (t.status || '').includes('CTC');
             const isWin = !isBE && (t.pnl_inr || 0) > 0;
             const pnlColor = isBE ? 'text-amber-400' : (isWin ? 'text-emerald-400' : 'text-rose-400');
             const statusBadge = isBE ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30' : (isWin ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400');
+            const dtStr = t.time_ist || '';
             return `
               <tr class="hover:bg-slate-800/40">
-                <td class="py-2.5 px-2 font-bold text-white">${t.symbol}</td>
+                <td class="py-2.5 px-2 font-bold text-white">
+                  <div>${t.symbol}</div>
+                  ${dtStr ? `<div class="text-[10px] font-normal text-slate-500">${dtStr}</div>` : ''}
+                </td>
                 <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${t.signal === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}">${t.signal}</span></td>
                 <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${statusBadge}">${t.status}</span></td>
-                <td class="py-2.5 px-2 font-mono font-bold text-right ${pnlColor}">${(t.pnl_inr || 0) > 0 ? '+' : ''}₹${Number(t.pnl_inr || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                <td class="py-2.5 px-2 font-mono font-bold text-right ${pnlColor}">${fmtInr(t.pnl_inr || 0, (t.pnl_inr || 0) > 0)}</td>
               </tr>
             `;
           }).join('');

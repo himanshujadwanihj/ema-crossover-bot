@@ -25,6 +25,7 @@
       <nav id="nav-public-links" class="flex flex-wrap items-center gap-4 text-xs font-semibold text-slate-300">
         <a href="#how-it-works" class="hover:text-sky-300 transition">How It Works</a>
         <a href="#public-pricing" class="hover:text-sky-300 transition">Pricing</a>
+        <a href="#getting-started" class="hover:text-sky-300 transition">Guide</a>
         <a href="#security-faq" class="hover:text-sky-300 transition">Security &amp; Rules</a>
         <a href="/audit" class="hover:text-emerald-300 transition">📊 Backtest &amp; Audit</a>
         <button type="button" onclick="focusAuth('login')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white">Login</button>
@@ -52,7 +53,7 @@
             Automate <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-emerald-400">10x / 4%</span> Algorithmic Trades Inside Your Own Account
           </h2>
           <p class="text-sm sm:text-base text-slate-300 max-w-2xl leading-relaxed">
-            Keep 100% of your capital inside your own Shark Exchange wallet. Subscribe in seconds, connect 1 Read+Trade API key (with Withdrawals OFF), and let AlphaSniper execute 3★–4★ setups, trailing stops, and filtered Telegram alerts automatically.
+            Keep 100% of your capital inside your own Shark Exchange wallet. Subscribe in seconds, connect 1 Read+Trade API key (with Withdrawals OFF), and let AlphaSniper execute 3★–4★ &amp; Strict 2★ (1H+4H Bull Long) setups, +0.90R/+1.15R auto-breakeven trailing stops, and filtered Telegram alerts automatically.
           </p>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -111,6 +112,9 @@
             </div>
             <div id="auth-error" class="hidden text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5"></div>
             <button type="submit" id="auth-submit-btn" class="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-bold text-sm">Login to Portal</button>
+            <div id="forgot-password-link" class="text-center pt-1">
+              <button type="button" onclick="showForgotPassword()" class="text-xs text-sky-400 hover:text-sky-300 underline">Forgot your password?</button>
+            </div>
           </form>
 
           <div id="auth-affiliate-box" class="hidden rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs space-y-2">
@@ -124,6 +128,64 @@
 
           <div class="pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
             <p>🔒 <b>Non-Custodial Security:</b> Funds always stay inside your own Shark Exchange account. Disable Withdrawal permission when creating API keys.</p>
+          </div>
+        </div>
+
+        <!-- FORGOT & RESET PASSWORD PANEL (2-STEP: REQUEST OTP/LINK -> SET NEW PASSWORD) -->
+        <div id="forgot-password-modal" class="hidden scroll-mt-24 lg:col-span-5 glass rounded-2xl p-6 space-y-4 border-slate-700/80 shadow-2xl">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-bold text-white text-sm">🔑 Forgot / Reset Password</h3>
+            <button type="button" onclick="hideForgotPassword()" class="text-xs text-slate-400 hover:text-white">← Back to Login</button>
+          </div>
+
+          <!-- Step 1: Request 6-digit OTP & Reset Link -->
+          <div id="forgot-step-request" class="space-y-3">
+            <p class="text-xs text-slate-300 leading-relaxed">
+              Enter your registered <b>Email Address</b> or numeric <b>Telegram Chat ID</b>. We'll send a 6-digit reset OTP &amp; direct link via <b>@Alpha_Crypto_SignalBot</b> (if linked) and/or Email.
+            </p>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Registered Email or Telegram Chat ID</label>
+              <input id="forgot-identifier" type="text" required placeholder="you@example.com or 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            </div>
+            <div id="forgot-feedback" class="hidden p-2.5 rounded-lg text-xs"></div>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" id="btn-send-reset" onclick="submitForgotPassword()" class="flex-1 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white font-bold text-sm">Send Reset Code / Link</button>
+              <button type="button" onclick="openResetOtpStep()" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold">Have 6-Digit OTP?</button>
+            </div>
+          </div>
+
+          <!-- Step 2: Confirm OTP / Reset Token & Set New Password -->
+          <div id="forgot-step-confirm" class="hidden space-y-3">
+            <div id="reset-token-badge" class="hidden rounded-lg bg-emerald-500/15 border border-emerald-500/30 p-2.5 text-xs text-emerald-300 font-semibold">
+              ✅ Reset link verified — enter your new password below.
+            </div>
+            <div id="reset-otp-fields" class="space-y-3">
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Registered Email or Telegram Chat ID</label>
+                <input id="reset-identifier" type="text" placeholder="you@example.com or 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">6-Digit Reset OTP (from Telegram or Email)</label>
+                <input id="reset-otp" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code, e.g. 482910" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono tracking-widest" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">New Password (min 6 characters)</label>
+              <input id="reset-new-pw" type="password" minlength="6" placeholder="Enter new password" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Confirm New Password</label>
+              <input id="reset-confirm-pw" type="password" minlength="6" placeholder="Re-enter new password" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
+            </div>
+            <label class="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
+              <input type="checkbox" onchange="toggleResetPwVisibility(this.checked)" class="rounded bg-slate-900 border-slate-700" />
+              <span>Show passwords</span>
+            </label>
+            <div id="reset-feedback" class="hidden p-2.5 rounded-lg text-xs"></div>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" id="btn-confirm-reset" onclick="submitResetPassword()" class="flex-1 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-sm">Save New Password →</button>
+              <button type="button" onclick="backToForgotRequest()" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs">Request New Code</button>
+            </div>
           </div>
         </div>
       </div>
@@ -185,6 +247,49 @@
         </div>
       </div>
 
+      <!-- GETTING STARTED TUTORIAL -->
+      <div id="getting-started" class="scroll-mt-24 space-y-4 pt-4 border-t border-slate-800/80">
+        <details class="glass rounded-2xl overflow-hidden">
+          <summary class="px-5 py-4 cursor-pointer text-lg font-black text-white hover:bg-slate-800/40 transition">
+            📖 Getting Started — Step-by-Step Guide
+          </summary>
+          <div class="px-5 pb-5 space-y-4 text-xs text-slate-300">
+            <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-4 space-y-2">
+              <div class="font-bold text-sky-300 text-sm">Step 1: Create Your Account</div>
+              <p>Click <b>"Get Started"</b> above, fill in your Name, Email, and Password. Optionally add your Telegram Chat ID (get it by messaging <code>@Alpha_Crypto_SignalBot</code> → <code>/start</code> or <code>/id</code>).</p>
+            </div>
+            <div class="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 space-y-2">
+              <div class="font-bold text-emerald-300 text-sm">Step 2: Choose &amp; Pay Your Plan</div>
+              <p>Pick <b>Signals Only (₹1,000/mo)</b> or <b>Auto-Trade (₹1,800/mo or ₹4,800/3mo)</b>. Pay via <b>Razorpay India</b> — UPI, Cards, or NetBanking in INR. Your plan activates automatically within seconds.</p>
+            </div>
+            <div class="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-2">
+              <div class="font-bold text-amber-300 text-sm">Step 3: Connect Shark Exchange API Key (Auto-Trade Only)</div>
+              <ol class="list-decimal list-inside space-y-1 text-slate-300 pl-1">
+                <li>Log into <b>Shark Exchange</b> → <b>Profile</b> → <b>API Management</b> → <b>Create New Key</b></li>
+                <li>Enable <b>Read</b> + <b>Trade</b> permissions. Keep <b>Withdrawals OFF</b>.</li>
+                <li>Add the server IP shown in your Setup screen to the <b>IP Whitelist</b>. <span class="text-slate-400">(Click the Copy IP button in Setup)</span></li>
+                <li>Copy the <b>API Key</b> and <b>API Secret</b>, paste them in the portal Setup tab.</li>
+                <li>Click <b>Save Encrypted API Keys</b> → then <b>Test Connection</b>.</li>
+              </ol>
+            </div>
+            <div class="rounded-xl bg-purple-500/10 border border-purple-500/30 p-4 space-y-2">
+              <div class="font-bold text-purple-300 text-sm">Step 4: Link Telegram for Instant Alerts</div>
+              <ol class="list-decimal list-inside space-y-1 text-slate-300 pl-1">
+                <li>Open Telegram and search for <b>@Alpha_Crypto_SignalBot</b>.</li>
+                <li>Tap <b>Start</b> (or send <code>/start</code> or <code>/id</code>).</li>
+                <li>The bot replies with your <b>numeric Chat ID</b> — copy it.</li>
+                <li>In the portal Setup tab, paste the Chat ID and click <b>Link</b>.</li>
+                <li>You'll start receiving instant trade entry/exit alerts in your Telegram DM!</li>
+              </ol>
+            </div>
+            <div class="rounded-xl bg-slate-800/80 border border-slate-700 p-4 space-y-2">
+              <div class="font-bold text-white text-sm">🎉 You're All Set!</div>
+              <p>Once your API key is connected and tested, AlphaSniper will automatically execute 3★–4★ &amp; Strict 2★ (1H+4H Bull Long) setups with +0.90R/+1.15R Auto-BE (plus Night +0.50R BE lock), SL/TP protection, and real-time Telegram updates — all inside your own Shark Exchange account.</p>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <footer class="pt-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500">
         <div>AlphaSniper SaaS Portal • Non-Custodial Algorithmic Signals &amp; Software Tool</div>
         <div class="flex flex-wrap gap-4">
@@ -242,7 +347,7 @@
             <div id="kpi-plan-status" class="text-[11px] text-emerald-400 mt-1">--</div>
           </div>
           <div class="glass rounded-2xl p-4">
-            <div class="text-xs text-slate-400">Shark Net Equity</div>
+            <div class="text-xs text-slate-400">Shark Value &amp; Futures</div>
             <div id="kpi-equity" class="text-lg font-extrabold text-sky-300 mt-1">₹0.00</div>
             <div id="kpi-margin" class="text-[11px] text-slate-400 mt-1">Free Margin: ₹0.00</div>
           </div>
@@ -252,9 +357,9 @@
             <div id="kpi-open-count" class="text-[11px] text-slate-400 mt-1">0 active positions</div>
           </div>
           <div class="glass rounded-2xl p-4">
-            <div class="text-xs text-slate-400">Win Rate &amp; Profit</div>
+            <div class="text-xs text-slate-400">Win Rate &amp; Profit Above Base</div>
             <div id="kpi-winrate" class="text-lg font-extrabold text-emerald-400 mt-1">0%</div>
-            <div id="kpi-realized" class="text-[11px] text-slate-400 mt-1">Net PnL: ₹0.00</div>
+            <div id="kpi-realized" class="text-[11px] text-slate-400 mt-1">Net Profit: ₹0.00</div>
           </div>
         </div>
 
@@ -303,7 +408,7 @@
           <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-3 text-xs text-sky-200 space-y-1">
             <p><b>Step 1:</b> On Shark Exchange → Profile → API Management → Create Key.</p>
             <p><b>Step 2:</b> Enable <b>Read</b> + <b>Trade</b> ONLY. Keep <b>Withdrawals OFF</b>.</p>
-            <p><b>Step 3:</b> Whitelist Server IP: <code id="static-ip-display" class="px-1.5 py-0.5 rounded bg-slate-950 text-emerald-300 font-bold">Configure STATIC_EGRESS_IP</code></p>
+            <p><b>Step 3:</b> Whitelist Server IP(s): <code id="static-ip-display" class="px-1.5 py-0.5 rounded bg-slate-950 text-emerald-300 font-bold">Configure STATIC_EGRESS_IP</code> <button type="button" onclick="copyStaticIp()" class="ml-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-sky-300 font-bold">📋 Copy IP</button></p>
           </div>
           <form onsubmit="saveExchangeAccount(event)" class="space-y-3 text-xs">
             <div class="grid grid-cols-2 gap-3">
@@ -339,8 +444,8 @@
               <div class="grid grid-cols-2 gap-2 text-[11px] text-slate-300 pt-1">
                 <div>⚡ <b>Leverage:</b> <span class="text-sky-300 font-bold">10x Fixed</span></div>
                 <div>💰 <b>Margin / Trade:</b> <span class="text-emerald-300 font-bold">4.0% Free Wallet</span></div>
-                <div>🛡️ <b>SL / TP Protection:</b> <span class="text-slate-200 font-semibold">Auto Liquidation Shield</span></div>
-                <div>📊 <b>Risk Cap:</b> <span class="text-slate-200 font-semibold">Max 5 / Side + Breaker</span></div>
+                <div>🛡️ <b>SL / TP Protection:</b> <span class="text-slate-200 font-semibold">+0.90R/+1.15R (Night +0.50R) BE &amp; Liq Shield</span></div>
+                <div>📊 <b>Risk Cap:</b> <span class="text-slate-200 font-semibold">Max 5 / Side + Daily 5-SL Breaker</span></div>
               </div>
             </div>
             <label class="flex items-start gap-2 text-[11px] text-slate-300 cursor-pointer">
@@ -375,6 +480,17 @@
               <button type="button" onclick="saveTelegramId()" class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold">Link</button>
             </div>
             <div id="tg-link-feedback" class="hidden p-2 rounded-lg text-[11px]"></div>
+          </div>
+
+          <div class="pt-4 border-t border-slate-800 space-y-2.5">
+            <h3 class="font-bold text-white text-xs">🔒 Change Your Password</h3>
+            <div class="space-y-2">
+              <input id="pw-current" type="password" placeholder="Current password (skip only if signed up via Telegram)" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input id="pw-new" type="password" placeholder="New password (min 6 chars)" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input id="pw-new-confirm" type="password" placeholder="Confirm new password" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div id="pw-change-feedback" class="hidden p-2 rounded-lg text-[11px]"></div>
+              <button type="button" onclick="changePassword()" class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold">Update Password</button>
+            </div>
           </div>
         </div>
       </div>
@@ -526,6 +642,7 @@
     }
 
     function focusAuth(mode, preselectPlan = '') {
+      hideForgotPassword();
       switchAuthMode(mode || 'signup');
       const selEl = document.getElementById('selected-plan-banner');
       if (selEl) {
@@ -554,6 +671,8 @@
       document.getElementById('auth-submit-btn').textContent = mode === 'signup' ? 'Create Account & Continue →' : 'Login to Portal';
       document.getElementById('auth-tab-login').className = mode === 'login' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
       document.getElementById('auth-tab-signup').className = mode === 'signup' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
+      const forgotLink = document.getElementById('forgot-password-link');
+      if (forgotLink) forgotLink.classList.toggle('hidden', mode !== 'login');
     }
 
     async function submitAuth(e) {
@@ -781,12 +900,12 @@
         <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
           <div class="flex items-center justify-between">
             <div>
-              <div class="font-bold text-white">${a.label} <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 uppercase">${a.exchange}</span></div>
-              <div class="text-[11px] text-slate-400 font-mono">Key: ${a.api_key_masked} | Fixed Policy: 4.0% Wallet Margin • 10x Leverage</div>
+              <div class="font-bold text-white">${escHtml(a.label)} <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 uppercase">${escHtml(a.exchange)}</span></div>
+              <div class="text-[11px] text-slate-400 font-mono">Key: ${escHtml(a.api_key_masked)} | Fixed Policy: 4.0% Wallet Margin • 10x Leverage</div>
             </div>
             <span class="px-2 py-0.5 rounded text-[10px] font-bold ${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'bg-rose-500/20 text-rose-300' : (a.bot_enabled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-700 text-slate-300')}">${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'STOPPED (PLAN INACTIVE)' : (a.bot_enabled ? 'ACTIVE' : 'PAUSED')}</span>
           </div>
-          ${a.last_test_message ? `<div class="text-[11px] ${a.last_test_status === 'ok' ? 'text-emerald-400' : 'text-amber-300'}">${a.last_test_message}</div>` : ''}
+          ${a.last_test_message ? `<div class="text-[11px] ${a.last_test_status === 'ok' ? 'text-emerald-400' : 'text-amber-300'}">${escHtml(a.last_test_message)}</div>` : ''}
           <div class="flex flex-wrap gap-2">
             <button onclick="testAccount(${a.id})" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold">🔌 Test Connection</button>
             <button onclick="toggleAccountBot(${a.id}, ${!a.bot_enabled})" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold">${a.bot_enabled ? '⏸ Pause Bot' : '▶ Resume Bot'}</button>
@@ -887,25 +1006,34 @@
       notice.classList.add('hidden');
       const w = d.wallet || {};
       const sc = d.scorecard || {};
-      document.getElementById('kpi-equity').textContent = `₹${Number(w.equity_inr || 0).toLocaleString('en-IN')}`;
-      document.getElementById('kpi-margin').textContent = `Free Margin: ₹${Number(w.available_margin_inr || 0).toLocaleString('en-IN')}`;
-      document.getElementById('kpi-upnl').textContent = `₹${Number(w.unrealized_pnl_inr || 0).toLocaleString('en-IN')}`;
-      document.getElementById('kpi-open-count').textContent = `${(d.active_positions || []).length} open position(s)`;
-      document.getElementById('kpi-winrate').textContent = `${sc.win_rate_pct || 0}% (${sc.wins || 0}W/${sc.losses || 0}L)`;
-      document.getElementById('kpi-realized').textContent = `Closed PnL: ₹${Number(sc.gross_closed_pnl_inr || 0).toLocaleString('en-IN')}`;
+      const fmtInr = (v, signed = false) => {
+        const n = Number(v || 0);
+        const s = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return n < 0 ? '-₹' + s : (signed ? '+₹' : '₹') + s;
+      };
+      const totVal = w.total_account_value_inr !== undefined ? w.total_account_value_inr : (w.equity_inr || 0);
+      const netAbove = sc.net_trade_pnl_inr !== undefined ? sc.net_trade_pnl_inr : (w.net_trade_pnl_inr || 0);
+      const bankWd = Number(w.bank_withdrawn_inr || 0);
+      const fundBal = Number(w.funding_balance_inr || 0);
+      document.getElementById('kpi-equity').textContent = fmtInr(totVal);
+      document.getElementById('kpi-margin').textContent = `Futures: ${fmtInr(w.balance_inr || 0)} | Free: ${fmtInr(w.available_margin_inr || 0)}`;
+      document.getElementById('kpi-upnl').textContent = fmtInr(w.unrealized_pnl_inr || 0, (w.unrealized_pnl_inr || 0) >= 0);
+      document.getElementById('kpi-open-count').textContent = `${(d.active_positions || []).length} open | Fund: ${fmtInr(fundBal)}`;
+      document.getElementById('kpi-winrate').textContent = `${sc.win_rate_pct || 0}% (${sc.wins || 0}W/${sc.losses || 0}L/${sc.breakevens || 0}BE)`;
+      document.getElementById('kpi-realized').textContent = `Above Base: ${fmtInr(netAbove, true)} | Bank: ${fmtInr(bankWd)}`;
 
       document.getElementById('tbl-active-positions').innerHTML = (d.active_positions || []).map(p => `
-        <tr><td class="py-2 font-bold text-white">${p.symbol}</td><td>${p.signal}</td><td>${p.quantity}</td><td>${p.entry}</td><td>${p.mark_price}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">₹${p.unrealized_pnl_inr}</td><td>${p.current_sl} / ${p.tp1}</td></tr>
+        <tr><td class="py-2 font-bold text-white">${escHtml(p.symbol)}</td><td>${escHtml(p.signal)}</td><td>${escHtml(p.quantity)}</td><td>${escHtml(p.entry)}</td><td>${escHtml(p.mark_price)}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(p.unrealized_pnl_inr, (p.unrealized_pnl_inr || 0) >= 0)}</td><td>${escHtml(p.current_sl)} / ${escHtml(p.tp1)}</td></tr>
       `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No active open positions</td></tr>';
 
-      document.getElementById('tbl-closed-trades').innerHTML = (d.recent_executed_trades || []).map(c => `
-        <tr><td class="py-2 text-slate-400">${(c.closed_at || '').slice(0,16)}</td><td class="font-bold text-white">${c.symbol}</td><td>${c.signal}</td><td>${c.entry}</td><td>${c.status}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">₹${c.pnl_inr}</td></tr>
+      document.getElementById('tbl-closed-trades').innerHTML = (d.recent_executed_trades || []).slice(0, 25).map(c => `
+        <tr><td class="py-2 text-slate-400">${escHtml(c.time_ist || (c.closed_at || '').slice(0,16))}</td><td class="font-bold text-white">${escHtml(c.symbol)}</td><td>${escHtml(c.signal)}</td><td>${escHtml(c.entry)}</td><td>${escHtml(c.status)}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(c.pnl_inr, (c.pnl_inr || 0) > 0)}</td></tr>
       `).join('') || '<tr><td colspan="6" class="py-4 text-slate-500 text-center">No closed trades recorded yet</td></tr>';
     }
 
     function renderAuditLogs(logs) {
       document.getElementById('tbl-audit-logs').innerHTML = logs.map(l => `
-        <tr><td class="py-2 text-slate-400 font-mono">${(l.created_at || '').slice(0,19)}</td><td class="font-bold text-sky-300">${l.action}</td><td>${l.symbol || '-'}</td><td>${l.status}</td><td class="text-slate-300">${l.message}</td></tr>
+        <tr><td class="py-2 text-slate-400 font-mono">${escHtml((l.created_at || '').slice(0,19))}</td><td class="font-bold text-sky-300">${escHtml(l.action)}</td><td>${escHtml(l.symbol || '-')}</td><td>${escHtml(l.status)}</td><td class="text-slate-300">${escHtml(l.message)}</td></tr>
       `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No execution logs yet</td></tr>';
     }
 
@@ -968,8 +1096,21 @@
       msgEl.classList.remove('hidden');
       if (data.ok && data.checkout_url) {
         pendingCheckoutRef = data.reference_id || '';
-        window.open(data.checkout_url, '_blank');
-        msgEl.innerHTML = '⏳ <b>Checkout opened in a new tab.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.';
+        const safePayUrl = safeHttpUrl(data.checkout_url);
+        // Mobile-friendly: navigate directly on mobile/blocked popups so Razorpay always opens
+        const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+        if (isMobile || !safePayUrl) {
+          if (safePayUrl) window.location.href = safePayUrl;
+        } else {
+          const popup = window.open(safePayUrl, '_blank');
+          if (!popup || popup.closed) {
+            window.location.href = safePayUrl;
+          }
+        }
+        const openBtn = safePayUrl
+          ? ` <a href="${escHtml(safePayUrl)}" target="_blank" rel="noopener noreferrer" class="underline font-bold text-sky-200 ml-1">Open Payment Link ↗</a>`
+          : '';
+        msgEl.innerHTML = '⏳ <b>Checkout opened.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.' + openBtn;
         document.getElementById('payment-verifying-banner').classList.remove('hidden');
         startBackgroundPaymentWatcher(pendingCheckoutRef);
       } else if (data.mode === 'manual_fallback' && billingCaps.upi_id) {
@@ -1040,7 +1181,10 @@
       if (codeInp) codeInp.value = aff.shark_affiliate_code || '';
       if (reqInp) reqInp.checked = Boolean(aff.require_shark_uid);
 
-      document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'}`;
+      const ipStat = d.static_egress_ip
+        ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
+        : 'Static IP: NOT SET (Dynamic)';
+      document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
       document.getElementById('tbl-admin-users').innerHTML = (d.users || []).map(u => {
         const ent = u.entitlements || {};
         const affSt = u.affiliate_status || 'pending';
@@ -1133,7 +1277,234 @@
       alert(res.ok ? `Password updated for user #${userId}` : (d.error || 'Failed to reset password'));
     }
 
-    bootPortal();
+    function copyStaticIp() {
+      const ipText = (document.getElementById('static-ip-display')?.textContent || '').trim();
+      if (!ipText || ipText.toLowerCase().includes('configure')) {
+        alert('Static Server IP is not configured by Admin yet. Please ask Admin to configure STATIC_EGRESS_IP / Static Proxy.');
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(ipText).then(() => alert('Server IP copied:\n' + ipText));
+      } else {
+        prompt('Copy Server IP:', ipText);
+      }
+    }
+
+    // ── Forgot & Reset Password (2-Step UI — Zero Browser prompt()) ──────────
+    let pendingUrlResetToken = '';
+
+    function showForgotPassword() {
+      const modal = document.getElementById('forgot-password-modal');
+      const authBox = document.getElementById('auth-box');
+      if (modal) modal.classList.remove('hidden');
+      if (authBox) authBox.classList.add('hidden');
+      if (!pendingUrlResetToken) {
+        backToForgotRequest();
+        const prefillEmail = (document.getElementById('inp-email')?.value || '').trim();
+        const inp = document.getElementById('forgot-identifier');
+        if (inp && prefillEmail && !inp.value) inp.value = prefillEmail;
+        if (inp) setTimeout(() => inp.focus(), 100);
+      }
+    }
+
+    function hideForgotPassword() {
+      pendingUrlResetToken = '';
+      const modal = document.getElementById('forgot-password-modal');
+      const authBox = document.getElementById('auth-box');
+      if (modal) modal.classList.add('hidden');
+      if (authBox) authBox.classList.remove('hidden');
+    }
+
+    function backToForgotRequest() {
+      pendingUrlResetToken = '';
+      document.getElementById('forgot-step-request')?.classList.remove('hidden');
+      document.getElementById('forgot-step-confirm')?.classList.add('hidden');
+      document.getElementById('reset-token-badge')?.classList.add('hidden');
+      document.getElementById('reset-otp-fields')?.classList.remove('hidden');
+      document.getElementById('reset-feedback')?.classList.add('hidden');
+    }
+
+    function openResetOtpStep(prefillIdent = '') {
+      document.getElementById('forgot-step-request')?.classList.add('hidden');
+      document.getElementById('forgot-step-confirm')?.classList.remove('hidden');
+      document.getElementById('reset-token-badge')?.classList.add('hidden');
+      document.getElementById('reset-otp-fields')?.classList.remove('hidden');
+      const identInp = document.getElementById('reset-identifier');
+      const reqIdent = (prefillIdent || document.getElementById('forgot-identifier')?.value || '').trim();
+      if (identInp && reqIdent) identInp.value = reqIdent;
+      document.getElementById('reset-otp')?.focus();
+    }
+
+    function toggleResetPwVisibility(show) {
+      const typ = show ? 'text' : 'password';
+      const p1 = document.getElementById('reset-new-pw');
+      const p2 = document.getElementById('reset-confirm-pw');
+      if (p1) p1.type = typ;
+      if (p2) p2.type = typ;
+    }
+
+    async function submitForgotPassword() {
+      const identifier = (document.getElementById('forgot-identifier')?.value || '').trim();
+      const fb = document.getElementById('forgot-feedback');
+      const btn = document.getElementById('btn-send-reset');
+      if (!identifier) {
+        fb.textContent = 'Please enter your registered Email Address or numeric Telegram Chat ID.';
+        fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.classList.remove('hidden');
+        return;
+      }
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier }),
+        });
+        const data = await res.json();
+        fb.classList.remove('hidden');
+        if (res.ok) {
+          fb.className = 'p-2.5 rounded-lg text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+          fb.textContent = data.message || 'Reset code sent! Enter the 6-digit OTP below.';
+          openResetOtpStep(identifier);
+          const resetFb = document.getElementById('reset-feedback');
+          if (resetFb) {
+            resetFb.className = 'p-2.5 rounded-lg text-xs bg-sky-500/15 text-sky-200 border border-sky-500/30';
+            resetFb.textContent = data.message || 'Check Telegram @Alpha_Crypto_SignalBot or Email for your 6-digit OTP.';
+            resetFb.classList.remove('hidden');
+          }
+        } else {
+          fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          fb.textContent = data.error || 'Could not process reset request. Please try again.';
+        }
+      } catch (e) {
+        fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.textContent = 'Network error. Please try again.';
+        fb.classList.remove('hidden');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function submitResetPassword() {
+      const fb = document.getElementById('reset-feedback');
+      const btn = document.getElementById('btn-confirm-reset');
+      const newPw = document.getElementById('reset-new-pw')?.value || '';
+      const confirmPw = document.getElementById('reset-confirm-pw')?.value || '';
+      const showErr = (msg) => {
+        fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.textContent = msg;
+        fb.classList.remove('hidden');
+      };
+
+      if (newPw.length < 6) {
+        return showErr('New password must be at least 6 characters.');
+      }
+      if (newPw !== confirmPw) {
+        return showErr('New password and Confirm password do not match.');
+      }
+
+      const payload = { new_password: newPw };
+      if (pendingUrlResetToken) {
+        payload.token = pendingUrlResetToken;
+      } else {
+        const identifier = (document.getElementById('reset-identifier')?.value || '').trim();
+        const otp = (document.getElementById('reset-otp')?.value || '').trim();
+        if (!identifier || !/^\d{6}$/.test(otp)) {
+          return showErr('Enter your registered Email/Telegram ID and the 6-digit OTP code.');
+        }
+        payload.identifier = identifier;
+        payload.otp = otp;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return showErr(data.error || 'Reset failed. Request a fresh code.');
+        }
+        window.history.replaceState({}, '', '/portal');
+        const usedIdent = (document.getElementById('reset-identifier')?.value || '').trim();
+        document.getElementById('reset-new-pw').value = '';
+        document.getElementById('reset-confirm-pw').value = '';
+        document.getElementById('reset-otp').value = '';
+        hideForgotPassword();
+        switchAuthMode('login');
+        if (usedIdent && usedIdent.includes('@')) {
+          document.getElementById('inp-email').value = usedIdent;
+        }
+        const errBox = document.getElementById('auth-error');
+        if (errBox) {
+          errBox.className = 'text-xs text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 rounded-lg p-2.5';
+          errBox.textContent = '✅ Password reset successfully! Log in with your new password below.';
+          errBox.classList.remove('hidden');
+        }
+      } catch (e) {
+        showErr('Network error while saving new password.');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    // ── Change Password (self-service inside logged-in portal) ────────────────
+    async function changePassword() {
+      const cur = document.getElementById('pw-current').value;
+      const nw = document.getElementById('pw-new').value;
+      const conf = document.getElementById('pw-new-confirm').value;
+      const fb = document.getElementById('pw-change-feedback');
+      const showPwErr = (msg) => {
+        fb.textContent = msg;
+        fb.className = 'p-2 rounded-lg text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.classList.remove('hidden');
+      };
+      if (nw.length < 6) {
+        return showPwErr('New password must be at least 6 characters.');
+      }
+      if (nw !== conf) {
+        return showPwErr('New password and Confirm password do not match.');
+      }
+      const res = await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: cur, new_password: nw }),
+      });
+      const data = await res.json();
+      fb.classList.remove('hidden');
+      if (res.ok) {
+        fb.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        fb.textContent = '✅ Password updated successfully!';
+        document.getElementById('pw-current').value = '';
+        document.getElementById('pw-new').value = '';
+        document.getElementById('pw-new-confirm').value = '';
+      } else {
+        showPwErr(data.error || 'Failed to change password.');
+      }
+    }
+
+    // ── Handle ?reset_token= from Email / Telegram reset link (Inline UI) ────
+    (function initResetTokenFromUrl() {
+      const params = new URLSearchParams(window.location.search);
+      const resetToken = (params.get('reset_token') || '').trim();
+      if (!resetToken) {
+        bootPortal();
+        return;
+      }
+      // Clear active session locally so the reset panel renders cleanly for the user
+      token = '';
+      localStorage.removeItem('alphasniper_token');
+      pendingUrlResetToken = resetToken;
+      bootPortal().then(() => {
+        showForgotPassword();
+        document.getElementById('forgot-step-request')?.classList.add('hidden');
+        document.getElementById('forgot-step-confirm')?.classList.remove('hidden');
+        document.getElementById('reset-token-badge')?.classList.remove('hidden');
+        document.getElementById('reset-otp-fields')?.classList.add('hidden');
+        document.getElementById('reset-new-pw')?.focus();
+      });
+    })();
   </script>
 </body>
 </html>

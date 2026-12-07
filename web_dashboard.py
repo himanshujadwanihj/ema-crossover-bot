@@ -212,6 +212,394 @@ import time
 _last_real_stats_cache = {}
 _last_real_stats_time = 0
 _live_px_cache = {}
+_closed_pagination_cache = {}
+
+LEDGER_FILE = (
+    "/data/shark_accounting_ledger.json"
+    if os.path.isdir("/data")
+    else os.path.join(os.path.dirname(os.path.abspath(__file__)), "shark_accounting_ledger.json")
+)
+
+# Verified historical records captured prior to persistent /data ledger rollout (isolated per account).
+# Used ONLY when broker /v1/positions/CLOSED (100-item window) no longer returns those older dates.
+_ACCOUNT_LEDGER_SEEDS = {
+    "1": {
+        "initial_capital_inr": 50000.0,
+        "bank_withdrawn_inr": 5365.0,  # ₹3,328 (Nov 21 sweep) + ₹2,037 (Dec 5-7 Funding -> Bank withdrawal)
+        "withdrawal_events": [
+            {"date": "2026-11-21", "amount_inr": 3328.0, "note": "Verified Nov 14-21 Profit Swept to Bank"},
+            {"date": "2026-12-06", "amount_inr": 2037.0, "note": "Funding Wallet Withdrawal to Bank (₹2,037 → ₹0)"},
+        ],
+        "pre_archive_cutoff": "2026-11-22T00:00:00Z",
+        "pre_archive_summary": {
+            "wins": 39,
+            "losses": 26,
+            "breakevens": 35,
+            "gross_wins_inr": 7383.30,
+            "gross_losses_inr": 2938.20,
+            "be_friction_inr": -56.83,
+            "label": "Verified Nov 14-21 Batch (100 Trades)",
+        },
+        "gap_trades": [
+            {"symbol": "XAUUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 3664.55, "quantity": 0.024, "pnl_inr": 37.9, "pnl_usd": 0.36, "closed_at": "2026-11-24T12:44:32.565Z"},
+            {"symbol": "PROMUSDT", "signal": "BUY", "status": "STOP LOSS HIT", "entry": 5.157, "quantity": 18.0, "pnl_inr": -223.24, "pnl_usd": -2.11, "closed_at": "2026-11-24T04:56:05.274Z"},
+            {"symbol": "BNBUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 558.05, "quantity": 0.16, "pnl_inr": 153.14, "pnl_usd": 1.44, "closed_at": "2026-11-24T03:05:16.071Z"},
+            {"symbol": "TAOUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 191.67, "quantity": 0.47, "pnl_inr": 157.92, "pnl_usd": 1.49, "closed_at": "2026-11-24T02:43:37.549Z"},
+            {"symbol": "XRPUSDT", "signal": "SELL", "status": "BREAKEVEN (CTC)", "entry": 0.9223, "quantity": 97.0, "pnl_inr": -3.96, "pnl_usd": -0.04, "closed_at": "2026-11-23T03:11:13.242Z"},
+            {"symbol": "SOLUSDT", "signal": "SELL", "status": "STOP LOSS HIT", "entry": 69.65, "quantity": 1.27, "pnl_inr": -181.36, "pnl_usd": -1.78, "closed_at": "2026-11-22T12:17:01.298Z"},
+            {"symbol": "ARBUSDT", "signal": "SELL", "status": "STOP LOSS HIT", "entry": 0.1123, "quantity": 753.0, "pnl_inr": -192.02, "pnl_usd": -1.88, "closed_at": "2026-11-22T10:53:31.243Z"},
+            {"symbol": "1000PEPEUSDT", "signal": "SELL", "status": "STOP LOSS HIT", "entry": 0.00336, "quantity": 26833.0, "pnl_inr": -104.83, "pnl_usd": -1.03, "closed_at": "2026-11-22T08:36:59.277Z"},
+        ],
+    },
+    "2": {
+        "initial_capital_inr": 50000.0,
+        "bank_withdrawn_inr": 0.0,
+        "withdrawal_events": [],
+        "pre_archive_cutoff": "",
+        "pre_archive_summary": None,
+        "gap_trades": [
+            {"symbol": "BNBUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 551.38, "quantity": 0.17, "pnl_inr": 113.34, "pnl_usd": 1.07, "closed_at": "2026-11-24T15:18:56.614Z"},
+            {"symbol": "ETHUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 1696.67, "quantity": 0.054, "pnl_inr": 136.74, "pnl_usd": 1.29, "closed_at": "2026-11-24T15:16:58.077Z"},
+            {"symbol": "CLUSDT", "signal": "SELL", "status": "STOP LOSS HIT", "entry": 80.1, "quantity": 1.2, "pnl_inr": -90.32, "pnl_usd": -0.85, "closed_at": "2026-11-24T13:25:46.593Z"},
+            {"symbol": "NEARUSDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)", "entry": 2.951, "quantity": 32.0, "pnl_inr": 342.59, "pnl_usd": 3.23, "closed_at": "2026-11-24T13:10:43.116Z"},
+            {"symbol": "XAUUSDT", "signal": "SELL", "status": "STOP LOSS HIT", "entry": 3621.87, "quantity": 0.027, "pnl_inr": -79.51, "pnl_usd": -0.75, "closed_at": "2026-11-24T12:44:32.587Z"},
+        ],
+    },
+}
+
+
+def _load_accounting_ledger() -> dict:
+    if os.path.exists(LEDGER_FILE):
+        try:
+            with open(LEDGER_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            logger.warning(f"Error reading ledger {LEDGER_FILE}: {e}")
+    return {"accounts": {}}
+
+
+def _save_accounting_ledger(ledger: dict) -> None:
+    try:
+        parent = os.path.dirname(os.path.abspath(LEDGER_FILE))
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{LEDGER_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, indent=2)
+        os.replace(tmp_path, LEDGER_FILE)
+    except Exception as e:
+        logger.warning(f"Error saving ledger {LEDGER_FILE}: {e}")
+
+
+def _closed_trade_dedup_key(t: dict) -> str:
+    sym = str(t.get("symbol") or "").upper()
+    sig = str(t.get("signal") or "").upper()
+    ts = str(t.get("closed_at") or "")[:19]
+    pnl = round(float(t.get("pnl_inr") or 0.0), 2)
+    entry = round(float(t.get("entry") or 0.0), 6)
+    return f"{sym}|{sig}|{ts}|{entry}|{pnl}"
+
+
+def _resolve_ledger_account_id(target_acc, executor) -> str:
+    acc_id = getattr(target_acc, "account_id", None)
+    user_id = getattr(target_acc, "user_id", None)
+    if user_id is not None or acc_id is not None:
+        return f"saas_{acc_id if acc_id is not None else user_id}"
+    if target_acc == executor.primary:
+        return "1"
+    if len(executor.accounts) > 1 and target_acc == executor.accounts[1]:
+        return "2"
+    return f"acc_{str(getattr(target_acc, 'name', 'primary')).lower().replace(' ', '_')}"
+
+
+def _reconcile_shark_account_state(
+    ledger_acc_id: str,
+    live_closed_trades: list,
+    futures_balance_inr: float,
+    funding_balance_inr: float,
+    unrealized_pnl_inr: float,
+    usd_inr_rate: float,
+    wallet_api_ok: bool = True,
+    funding_api_ok: bool = True,
+) -> dict:
+    """
+    Merges live Shark closed trades into the persistent /data ledger, tracks Funding->Bank
+    withdrawals automatically without double-counting, and computes true Net Profit above initial capital.
+    """
+    ledger = _load_accounting_ledger()
+    accounts_map = ledger.setdefault("accounts", {})
+    seed = _ACCOUNT_LEDGER_SEEDS.get(ledger_acc_id, {})
+
+    rec = accounts_map.get(ledger_acc_id)
+    is_new_rec = rec is None
+    if not isinstance(rec, dict):
+        rec = {
+            "initial_capital_inr": float(seed.get("initial_capital_inr", 50000.0 if futures_balance_inr >= 1000.0 else max(1000.0, futures_balance_inr))),
+            "bank_withdrawn_inr": float(seed.get("bank_withdrawn_inr", 0.0)),
+            "withdrawal_events": list(seed.get("withdrawal_events", [])),
+            "closed_trades": {},
+            "last_futures_inr": None,
+            "last_funding_inr": None,
+        }
+        accounts_map[ledger_acc_id] = rec
+
+    dirty = is_new_rec
+
+    env_init = os.getenv(f"SHARK_ACC{ledger_acc_id}_INITIAL_CAP_INR")
+    if env_init:
+        try:
+            init_val = float(env_init)
+            if init_val > 0 and rec.get("initial_capital_inr") != init_val:
+                rec["initial_capital_inr"] = init_val
+                dirty = True
+        except ValueError:
+            pass
+
+    env_withdrawn = os.getenv(f"SHARK_ACC{ledger_acc_id}_WITHDRAWN_INR")
+    if env_withdrawn:
+        try:
+            w_val = float(env_withdrawn)
+            if w_val >= 0 and rec.get("bank_withdrawn_inr") != w_val:
+                rec["bank_withdrawn_inr"] = w_val
+                dirty = True
+        except ValueError:
+            pass
+
+    stored_trades = rec.setdefault("closed_trades", {})
+    newly_closed_pnl = 0.0
+
+    for gt in seed.get("gap_trades", []):
+        k = _closed_trade_dedup_key(gt)
+        if k not in stored_trades:
+            stored_trades[k] = dict(gt)
+            dirty = True
+
+    for ct in live_closed_trades:
+        k = _closed_trade_dedup_key(ct)
+        if k not in stored_trades:
+            stored_trades[k] = dict(ct)
+            newly_closed_pnl += float(ct.get("pnl_inr") or 0.0)
+            dirty = True
+
+    eff_funding = float(funding_balance_inr)
+    if not funding_api_ok and rec.get("last_funding_inr") is not None:
+        eff_funding = float(rec["last_funding_inr"])
+
+    eff_futures = float(futures_balance_inr)
+    if not wallet_api_ok and rec.get("last_futures_inr") is not None:
+        eff_futures = float(rec["last_futures_inr"])
+
+    if wallet_api_ok and funding_api_ok and not env_withdrawn:
+        prev_fund = rec.get("last_funding_inr")
+        prev_fut = rec.get("last_futures_inr")
+        if prev_fund is not None and prev_fut is not None:
+            fund_drop = float(prev_fund) - eff_funding
+            if fund_drop >= 1.0:
+                fut_gain_non_trade = (eff_futures - float(prev_fut)) - newly_closed_pnl
+                bank_out = max(0.0, round(fund_drop - max(0.0, fut_gain_non_trade), 2))
+                if bank_out >= 1.0:
+                    rec["bank_withdrawn_inr"] = round(float(rec.get("bank_withdrawn_inr", 0.0)) + bank_out, 2)
+                    rec.setdefault("withdrawal_events", []).append({
+                        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                        "amount_inr": bank_out,
+                        "note": f"Auto-detected Funding Wallet withdrawal to Bank (₹{bank_out:,.2f})",
+                    })
+                    dirty = True
+        if rec.get("last_funding_inr") is None or abs(float(rec["last_funding_inr"]) - eff_funding) >= 0.01:
+            rec["last_funding_inr"] = round(eff_funding, 2)
+            dirty = True
+        if rec.get("last_futures_inr") is None or abs(float(rec["last_futures_inr"]) - eff_futures) >= 0.01:
+            rec["last_futures_inr"] = round(eff_futures, 2)
+            dirty = True
+
+    if dirty:
+        _save_accounting_ledger(ledger)
+
+    all_trades = sorted(stored_trades.values(), key=lambda x: str(x.get("closed_at") or ""), reverse=True)
+    wins = sum(1 for t in all_trades if "WIN" in str(t.get("status", "")))
+    losses = sum(1 for t in all_trades if "LOSS" in str(t.get("status", "")))
+    bes = len(all_trades) - wins - losses
+    g_wins = sum(float(t.get("pnl_inr") or 0.0) for t in all_trades if "WIN" in str(t.get("status", "")))
+    g_losses = sum(abs(float(t.get("pnl_inr") or 0.0)) for t in all_trades if "LOSS" in str(t.get("status", "")))
+    be_fric = sum(float(t.get("pnl_inr") or 0.0) for t in all_trades if "WIN" not in str(t.get("status", "")) and "LOSS" not in str(t.get("status", "")))
+
+    cutoff = str(seed.get("pre_archive_cutoff") or "")
+    pre_sum = seed.get("pre_archive_summary")
+    earliest_ts = min((str(t.get("closed_at") or "") for t in all_trades), default="")
+    pre_included = False
+    if pre_sum and cutoff and (not earliest_ts or earliest_ts >= cutoff):
+        wins += int(pre_sum.get("wins", 0))
+        losses += int(pre_sum.get("losses", 0))
+        bes += int(pre_sum.get("breakevens", 0))
+        g_wins += float(pre_sum.get("gross_wins_inr", 0.0))
+        g_losses += float(pre_sum.get("gross_losses_inr", 0.0))
+        be_fric += float(pre_sum.get("be_friction_inr", 0.0))
+        pre_included = True
+
+    total_exec = wins + losses + bes
+    decisive = wins + losses
+    win_rate = (wins / decisive * 100.0) if decisive > 0 else 0.0
+    profit_factor = round(g_wins / g_losses, 2) if g_losses > 0 else (99.0 if g_wins > 0 else 0.0)
+    all_time_closed_pnl = round(g_wins - g_losses + be_fric, 2)
+
+    initial_cap = float(rec.get("initial_capital_inr") or 50000.0)
+    bank_withdrawn = round(float(rec.get("bank_withdrawn_inr") or 0.0), 2)
+    capital_variance = round(eff_futures - initial_cap, 2)
+    total_booked_swept = round(eff_funding + bank_withdrawn, 2)
+    live_equity = round(eff_futures + eff_funding + float(unrealized_pnl_inr), 2)
+    total_account_value = round(live_equity + bank_withdrawn, 2)
+    net_profit_above_cap = round(total_account_value - initial_cap, 2)
+    roi_pct = round((net_profit_above_cap / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
+
+    return {
+        "initial_capital_inr": round(initial_cap, 2),
+        "futures_balance_inr": round(eff_futures, 2),
+        "capital_variance_inr": capital_variance,
+        "funding_balance_inr": round(eff_funding, 2),
+        "bank_withdrawn_inr": bank_withdrawn,
+        "total_booked_profit_inr": total_booked_swept,
+        "equity_inr": live_equity,
+        "total_account_value_inr": total_account_value,
+        "net_profit_above_capital_inr": net_profit_above_cap,
+        "net_profit_above_capital_usd": round(net_profit_above_cap / usd_inr_rate, 2),
+        "roi_pct": roi_pct,
+        "withdrawal_events": list(rec.get("withdrawal_events", []))[-10:][::-1],
+        "wins": wins,
+        "losses": losses,
+        "breakevens": bes,
+        "total_executed": total_exec,
+        "win_rate_pct": round(win_rate, 1),
+        "gross_wins_inr": round(g_wins, 2),
+        "gross_losses_inr": round(g_losses, 2),
+        "all_time_closed_pnl_inr": all_time_closed_pnl,
+        "profit_factor": profit_factor,
+        "pre_archive_included": pre_included,
+        "all_trades": all_trades,
+    }
+
+
+async def _fetch_closed_positions_with_pagination_async(target_acc, session) -> tuple:
+    """Fetches /v1/positions/CLOSED and safely checks if broker supports page>1 history."""
+    st_cl, closed_raw = await target_acc.shark_get(session, "/v1/positions/CLOSED")
+    if st_cl != 200 or not isinstance(closed_raw, list):
+        return st_cl, []
+
+    combined = list(closed_raw)
+    acc_cache_k = f"{getattr(target_acc, 'user_id', 'env')}_{getattr(target_acc, 'account_id', '0')}_{getattr(target_acc, 'name', 'primary')}"
+    if len(closed_raw) >= 95 and _closed_pagination_cache.get(acc_cache_k, True):
+        seen_ids = {
+            str(p.get("positionId") or p.get("id") or f"{p.get('symbol')}|{p.get('updatedAt')}|{p.get('realizedProfitInMarginAsset')}")
+            for p in combined if isinstance(p, dict)
+        }
+        got_new_page = False
+        for page_num in range(2, 6):
+            st_p, p_raw = await target_acc.shark_get(session, "/v1/positions/CLOSED", {"page": str(page_num), "limit": "100"})
+            if st_p != 200 or not isinstance(p_raw, list) or not p_raw:
+                break
+            added_this_page = 0
+            for item in p_raw:
+                if not isinstance(item, dict):
+                    continue
+                pk = str(item.get("positionId") or item.get("id") or f"{item.get('symbol')}|{item.get('updatedAt')}|{item.get('realizedProfitInMarginAsset')}")
+                if pk not in seen_ids:
+                    seen_ids.add(pk)
+                    combined.append(item)
+                    added_this_page += 1
+            if added_this_page == 0:
+                break
+            got_new_page = True
+        if not got_new_page:
+            _closed_pagination_cache[acc_cache_k] = False
+    return st_cl, combined
+
+
+def _format_ts_ist(ts_raw: str) -> str:
+    """Formats an ISO timestamp string to compact IST display time."""
+    if not ts_raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(zoneinfo.ZoneInfo("Asia/Kolkata")).strftime("%d %b %H:%M IST")
+    except Exception:
+        return str(ts_raw)[:16].replace("T", " ")
+
+
+async def _fetch_wallet_and_funding_async(target_acc, session) -> dict:
+    """Fetches futures & funding wallet balances from Shark Exchange with strict API-OK tracking."""
+    st, wallet_resp = await target_acc.shark_get(session, "/v1/wallet/futures-wallet/details")
+    w_data = wallet_resp.get("data") if isinstance(wallet_resp, dict) and isinstance(wallet_resp.get("data"), dict) else (wallet_resp if isinstance(wallet_resp, dict) else {})
+    raw_total = target_acc._extract_numeric_field(w_data, ("walletBalance", "inrBalance", "totalBalance"), default=0.0)
+    raw_avail = target_acc._extract_numeric_field(w_data, ("marginBalance", "withdrawableBalance", "availableBalance"), default=raw_total)
+    raw_locked = target_acc._extract_numeric_field(w_data, ("lockedBalance", "lockedBalanceIsolated"), default=max(0.0, raw_total - raw_avail))
+    wallet_api_ok = bool(st == 200 and isinstance(w_data, dict) and any(k in w_data for k in ("walletBalance", "inrBalance", "totalBalance")))
+
+    st_fund, fund_resp = await target_acc.shark_get(session, "/v1/wallet/funding-wallet/details")
+    f_data = fund_resp.get("data") if isinstance(fund_resp, dict) and isinstance(fund_resp.get("data"), dict) else (fund_resp if isinstance(fund_resp, dict) else {})
+    val_fund = f_data.get("inrBalance") if "inrBalance" in f_data else f_data.get("walletBalance")
+    funding_api_ok = bool(st_fund == 200 and val_fund is not None)
+    try:
+        funding_balance = float(val_fund) if val_fund is not None else 0.0
+    except Exception:
+        funding_balance = 0.0
+        funding_api_ok = False
+
+    return {
+        "st": st,
+        "raw_total": raw_total,
+        "raw_avail": raw_avail,
+        "raw_locked": raw_locked,
+        "wallet_api_ok": wallet_api_ok,
+        "funding_balance": funding_balance,
+        "funding_api_ok": funding_api_ok,
+    }
+
+
+def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_rate: float) -> tuple:
+    """Formats Shark /v1/positions/CLOSED rows into normalized closed-trade dicts and returns recent sum."""
+    formatted_closed = []
+    recent_wins_inr = 0.0
+    recent_losses_inr = 0.0
+    recent_be_inr = 0.0
+    if st_cl == 200 and isinstance(closed_raw, list):
+        from executor import classify_realized_pnl_outcome
+        session_closed = [p for p in closed_raw if str(p.get("updatedAt", "")) >= "2026-11-14"]
+        for cp in session_closed:
+            sym_c = target_acc.clean_sym(cp)
+            pos_t = str(cp.get("positionType") or "SHORT").upper()
+            sig_c = "BUY" if pos_t in ("LONG", "BUY") else "SELL"
+            pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
+            pnl_usd = float(cp.get("realizedProfit") or 0.0)
+            entry_c = float(cp.get("entryPrice") or 0.0)
+            qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
+            up_at = str(cp.get("updatedAt") or cp.get("createdAt") or "")
+
+            outcome_cls = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, usd_inr_rate)
+            if outcome_cls == "BE":
+                recent_be_inr += pnl_inr
+                status_c = "BREAKEVEN (CTC)"
+            elif outcome_cls == "WIN":
+                recent_wins_inr += pnl_inr
+                status_c = "TAKE PROFIT (WIN)"
+            else:
+                recent_losses_inr += abs(pnl_inr)
+                status_c = "STOP LOSS HIT"
+
+            formatted_closed.append({
+                "symbol": sym_c,
+                "signal": sig_c,
+                "status": status_c,
+                "entry": entry_c,
+                "quantity": qty_c,
+                "pnl_inr": round(pnl_inr, 2),
+                "pnl_usd": round(pnl_usd, 2),
+                "closed_at": up_at,
+                "time_ist": _format_ts_ist(up_at),
+            })
+    return formatted_closed, round(recent_wins_inr - recent_losses_inr + recent_be_inr, 2)
 
 async def fetch_live_market_price(session, symbol: str) -> float:
     """Fetches real-time market price across multiple exchanges (Bybit, Binance Vision, Gate, MEXC) with 3s cache."""
@@ -383,27 +771,18 @@ async def get_real_live_dashboard_payload_async(
         ist_tz = zoneinfo.ZoneInfo("Asia/Kolkata")
         now_ist = now_utc.astimezone(ist_tz)
 
-        st, wallet_resp = await target_acc.shark_get(session, "/v1/wallet/futures-wallet/details")
-        w_data = wallet_resp.get("data") if isinstance(wallet_resp, dict) and isinstance(wallet_resp.get("data"), dict) else (wallet_resp if isinstance(wallet_resp, dict) else {})
-        raw_total = target_acc._extract_numeric_field(w_data, ("walletBalance", "inrBalance", "totalBalance"), default=0.0)
-        raw_avail = target_acc._extract_numeric_field(w_data, ("marginBalance", "withdrawableBalance", "availableBalance"), default=raw_total)
-        raw_locked = target_acc._extract_numeric_field(w_data, ("lockedBalance", "lockedBalanceIsolated"), default=max(0.0, raw_total - raw_avail))
-
-        # Fetch funding (INR) wallet directly from Shark Exchange (where user manually sweeps / sets aside profit)
-        st_fund, fund_resp = await target_acc.shark_get(session, "/v1/wallet/funding-wallet/details")
-        f_data = fund_resp.get("data") if isinstance(fund_resp, dict) and isinstance(fund_resp.get("data"), dict) else (fund_resp if isinstance(fund_resp, dict) else {})
-        val_fund = f_data.get("inrBalance") if "inrBalance" in f_data else f_data.get("walletBalance")
-        try:
-            funding_balance = float(val_fund) if val_fund is not None else (3328.0 if target_acc == executor.primary else 0.0)
-        except Exception:
-            funding_balance = 3328.0 if target_acc == executor.primary else 0.0
+        wallet_info = await _fetch_wallet_and_funding_async(target_acc, session)
+        st = wallet_info["st"]
+        raw_total = wallet_info["raw_total"]
+        raw_avail = wallet_info["raw_avail"]
+        raw_locked = wallet_info["raw_locked"]
+        wallet_api_ok = wallet_info["wallet_api_ok"]
+        funding_balance = wallet_info["funding_balance"]
+        funding_api_ok = wallet_info["funding_api_ok"]
 
         # Fetch trade history for exact genuine broker fees
         st_th, trade_hist = await target_acc.shark_get(session, "/v1/user-data/trade-history")
-        total_fees_inr = round(sum(float(t.get("feeInMarginAsset") or 0.0) for t in trade_hist), 2) if (st_th == 200 and isinstance(trade_hist, list)) else (197.64 if target_acc == executor.primary else 0.0)
-
-        initial_cap = 50000.0 if raw_total >= 1000.0 else max(1000.0, raw_total)
-        roi_pct = round(((raw_total - initial_cap) / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
+        total_fees_inr = round(sum(float(t.get("feeInMarginAsset") or 0.0) for t in trade_hist), 2) if (st_th == 200 and isinstance(trade_hist, list)) else 0.0
 
         positions = await target_acc.get_open_positions(session)
         all_orders = await target_acc.get_open_orders(session)
@@ -524,79 +903,44 @@ async def get_real_live_dashboard_payload_async(
                     "minutes_remaining": rem_m
                 })
 
-        # Fetch genuine closed positions directly from Shark Exchange Native API for this account
-        st_cl, closed_raw = await target_acc.shark_get(session, "/v1/positions/CLOSED")
-        formatted_closed = []
-        c_wins = 0
-        c_losses = 0
-        c_be = 0
-        gross_wins_inr = 0.0
-        gross_losses_inr = 0.0
-        be_friction_inr = 0.0
-        if st_cl == 200 and isinstance(closed_raw, list):
-            # Session trades: November 2026 current live deployment
-            session_closed = [p for p in closed_raw if str(p.get("updatedAt", "")) >= "2026-11-14"]
-            for cp in session_closed:
-                sym_c = target_acc.clean_sym(cp)
-                pos_t = str(cp.get("positionType") or "SHORT").upper()
-                sig_c = "BUY" if pos_t in ("LONG", "BUY") else "SELL"
-                pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
-                pnl_usd = float(cp.get("realizedProfit") or 0.0)
-                entry_c = float(cp.get("entryPrice") or 0.0)
-                qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
-                up_at = str(cp.get("updatedAt") or "")
+        # Fetch genuine closed positions (with safe pagination check) & reconcile with persistent /data ledger
+        st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(target_acc, session)
+        formatted_closed, recent_window_closed_pnl = _format_closed_trades_from_raw(
+            target_acc, st_cl, closed_raw, executor.usd_inr_rate
+        )
+        ledger_acc_id = _resolve_ledger_account_id(target_acc, executor)
+        acc_summary = _reconcile_shark_account_state(
+            ledger_acc_id=ledger_acc_id,
+            live_closed_trades=formatted_closed,
+            futures_balance_inr=raw_total,
+            funding_balance_inr=funding_balance,
+            unrealized_pnl_inr=total_live_unrealized_inr,
+            usd_inr_rate=executor.usd_inr_rate,
+            wallet_api_ok=wallet_api_ok,
+            funding_api_ok=funding_api_ok,
+        )
 
-                from executor import classify_realized_pnl_outcome
-                outcome_cls = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, executor.usd_inr_rate)
-                if outcome_cls == "BE":
-                    c_be += 1
-                    be_friction_inr += pnl_inr
-                    status_c = "BREAKEVEN (CTC)"
-                elif outcome_cls == "WIN":
-                    c_wins += 1
-                    gross_wins_inr += pnl_inr
-                    status_c = "TAKE PROFIT (WIN)"
-                else:
-                    c_losses += 1
-                    gross_losses_inr += abs(pnl_inr)
-                    status_c = "STOP LOSS HIT"
-
-                formatted_closed.append({
-                    "symbol": sym_c,
-                    "signal": sig_c,
-                    "status": status_c,
-                    "entry": entry_c,
-                    "quantity": qty_c,
-                    "pnl_inr": round(pnl_inr, 2),
-                    "pnl_usd": round(pnl_usd, 2),
-                    "closed_at": up_at
-                })
-
-        total_exec = c_wins + c_losses + c_be
-        decisive_exec = c_wins + c_losses
-        win_rate = (c_wins / decisive_exec * 100.0) if decisive_exec > 0 else 0.0
-        profit_factor = round(gross_wins_inr / gross_losses_inr, 2) if gross_losses_inr > 0 else (99.0 if gross_wins_inr > 0 else 0.0)
-        gross_closed_pnl_inr = round(gross_wins_inr - gross_losses_inr + be_friction_inr, 2)
-        
-        # Account-isolated profit & ROI computation
-        if target_acc == executor.primary:
-            net_trade_pnl_inr = round(funding_balance, 2) if funding_balance > 0 else (gross_closed_pnl_inr if gross_closed_pnl_inr != 0 else 3328.0)
-            initial_cap = 50000.0 if raw_total >= 1000.0 else max(1000.0, raw_total)
-            roi_pct = round(((raw_total - initial_cap) / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
-        else:
-            net_trade_pnl_inr = round(gross_closed_pnl_inr if gross_closed_pnl_inr != 0 else funding_balance, 2)
-            initial_cap = raw_total if raw_total > 0 else 10000.0
-            roi_pct = round((net_trade_pnl_inr / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
-
-        net_trade_pnl_usd = round(net_trade_pnl_inr / executor.usd_inr_rate, 2)
-        total_roi_trade_pct = round((net_trade_pnl_inr / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
-
-        # Calculate live real-time equity: Futures Wallet Margin + Funding Wallet Profit + Floating Unrealized PnL
-        live_equity_inr = round(raw_total + funding_balance + total_live_unrealized_inr, 2)
+        initial_cap = acc_summary["initial_capital_inr"]
+        eff_futures = acc_summary["futures_balance_inr"]
+        eff_funding = acc_summary["funding_balance_inr"]
+        bank_withdrawn = acc_summary["bank_withdrawn_inr"]
+        cap_var = acc_summary["capital_variance_inr"]
+        live_equity_inr = acc_summary["equity_inr"]
+        total_acc_val = acc_summary["total_account_value_inr"]
+        net_trade_pnl_inr = acc_summary["net_profit_above_capital_inr"]
+        net_trade_pnl_usd = acc_summary["net_profit_above_capital_usd"]
+        roi_pct = acc_summary["roi_pct"]
+        persisted_closed_list = acc_summary["all_trades"][:100] if acc_summary["all_trades"] else formatted_closed
 
         from state import is_trading_paused, get_circuit_breaker_status
         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
         cb_status = get_circuit_breaker_status()
+
+        var_desc = (
+            f"+₹{cap_var:,.2f} above ₹{initial_cap:,.0f}"
+            if cap_var >= 0
+            else f"-₹{abs(cap_var):,.2f} below ₹{initial_cap:,.0f}"
+        )
 
         payload = {
             "status": "online",
@@ -615,47 +959,62 @@ async def get_real_live_dashboard_payload_async(
                 "date": cb_status.get("date", "")
             },
             "wallet": {
-                "balance_inr": round(raw_total, 2),
-                "funding_balance_inr": round(funding_balance, 2),
+                "balance_inr": eff_futures,
+                "funding_balance_inr": eff_funding,
+                "bank_withdrawn_inr": bank_withdrawn,
+                "total_booked_profit_inr": acc_summary["total_booked_profit_inr"],
+                "capital_variance_inr": cap_var,
                 "equity_inr": live_equity_inr,
+                "total_account_value_inr": total_acc_val,
                 "unrealized_pnl_inr": round(total_live_unrealized_inr, 2),
                 "available_margin_inr": round(raw_avail, 2),
                 "locked_margin_inr": round(raw_locked, 2),
-                "initial_capital_inr": round(initial_cap, 2),
+                "initial_capital_inr": initial_cap,
                 "total_roi_pct": roi_pct,
                 "net_trade_pnl_inr": net_trade_pnl_inr,
                 "net_trade_pnl_usd": net_trade_pnl_usd,
-                "net_swept_to_bank_inr": round(funding_balance, 2),
-                "total_roi_trade_pct": total_roi_trade_pct,
-                "withdrawal_note": f"Shark Exchange verified equity: ₹{live_equity_inr:,.2f} INR (₹{raw_total:,.2f} Futures Margin + ₹{funding_balance:,.2f} Net Profit in Funding Wallet)."
+                "net_swept_to_bank_inr": bank_withdrawn,
+                "total_roi_trade_pct": roi_pct,
+                "fees_paid_inr": total_fees_inr,
+                "withdrawal_events": acc_summary["withdrawal_events"],
+                "withdrawal_note": (
+                    f"Initial: ₹{initial_cap:,.0f} | Futures: ₹{eff_futures:,.2f} ({var_desc}) | "
+                    f"Funding: ₹{eff_funding:,.2f} | Bank Withdrawn: ₹{bank_withdrawn:,.2f} | "
+                    f"Total Net Profit Above ₹{initial_cap:,.0f}: {'+' if net_trade_pnl_inr >= 0 else ''}₹{net_trade_pnl_inr:,.2f}"
+                ),
             },
             "scorecard": {
-                "wins": c_wins,
-                "losses": c_losses,
-                "breakevens": c_be,
-                "total_executed": total_exec,
-                "win_rate_pct": round(win_rate, 1),
-                "gross_wins_inr": round(gross_wins_inr, 2),
-                "gross_losses_inr": round(gross_losses_inr, 2),
-                "gross_closed_pnl_inr": gross_closed_pnl_inr,
+                "wins": acc_summary["wins"],
+                "losses": acc_summary["losses"],
+                "breakevens": acc_summary["breakevens"],
+                "total_executed": acc_summary["total_executed"],
+                "win_rate_pct": acc_summary["win_rate_pct"],
+                "gross_wins_inr": acc_summary["gross_wins_inr"],
+                "gross_losses_inr": acc_summary["gross_losses_inr"],
+                "gross_closed_pnl_inr": acc_summary["all_time_closed_pnl_inr"],
+                "recent_window_executed": len(formatted_closed),
+                "recent_window_closed_pnl_inr": recent_window_closed_pnl,
                 "net_trade_pnl_inr": net_trade_pnl_inr,
                 "net_trade_pnl_usd": net_trade_pnl_usd,
-                "funding_balance_inr": round(funding_balance, 2),
-                "net_swept_to_bank_inr": round(funding_balance, 2),
-                "total_roi_trade_pct": total_roi_trade_pct,
-                "profit_factor": profit_factor,
-                "active_unrealized_pnl_inr": round(total_live_unrealized_inr, 2)
+                "funding_balance_inr": eff_funding,
+                "bank_withdrawn_inr": bank_withdrawn,
+                "net_swept_to_bank_inr": bank_withdrawn,
+                "capital_variance_inr": cap_var,
+                "total_roi_trade_pct": roi_pct,
+                "profit_factor": acc_summary["profit_factor"],
+                "active_unrealized_pnl_inr": round(total_live_unrealized_inr, 2),
+                "pre_archive_included": acc_summary["pre_archive_included"],
             },
             "lifecycle_funnel": {
                 "active_in_trade_count": len(formatted_active),
                 "resting_limits_waiting_count": len(formatted_resting),
                 "cancelled_30m_unfilled_count": 0,
                 "cancelled_signal_reversals_count": 0,
-                "truth_audit": "100% Truthful Live Metrics: Connected directly to Shark Exchange Native API + Binance Real-time Mark Prices. All balances, positions, live mark prices, and unrealized PnL reflect genuine broker state in real time."
+                "truth_audit": "100% Transparent Ledger: Futures Margin + Funding Wallet + Verified Bank Withdrawals + Floating PnL minus Initial Capital, backed by persistent closed-trades archive on /data."
             },
             "active_positions": formatted_active,
             "resting_orders": formatted_resting,
-            "recent_executed_trades": formatted_closed,
+            "recent_executed_trades": persisted_closed_list,
             "recent_cancelled_orders": [],
             "account": {
                 "name": target_acc.name,
@@ -680,18 +1039,26 @@ async def get_real_live_dashboard_payload_async(
 
 async def api_live_stats_handler(request: web.Request) -> web.Response:
     """Returns real-time performance JSON with CORS enabled (Direct Shark Live Sync with Auth/Isolation)."""
-    from saas_routes import get_auth_user, require_admin
+    from saas_routes import get_auth_user, require_admin, json_err
     account_param = request.query.get("account") or request.query.get("acc")
     isolated_q = str(request.query.get("isolated") or "").lower() in ("1", "true", "yes")
     referer = str(request.headers.get("Referer") or "").lower()
     isolated = isolated_q or any(k in referer for k in ("/anuj", "/client", "/portfolio", "client_dashboard"))
 
-    # Require admin authentication if explicitly switching ?account= outside isolated client view
-    if account_param and not isolated:
+    # Require admin (or matching isolated account owner) authentication whenever requesting any specific ?account=
+    if account_param:
         auth_u = get_auth_user(request)
-        if not auth_u or auth_u.get("role") != "admin":
+        if not auth_u:
             _, err_resp = require_admin(request)
             return err_resp
+        allowed_legacy = (os.getenv("SHARK_ACC2_CHAT_ID") or "").strip()
+        is_acc2_owner = bool(
+            allowed_legacy
+            and str(auth_u.get("telegram_chat_id") or "") == allowed_legacy
+            and str(account_param).strip() == "2"
+        )
+        if auth_u.get("role") != "admin" and not is_acc2_owner:
+            return json_err("Admin privileges required.", status=403, request=request)
 
     from config import PAPER_TRADING_ENABLED
     from executor import executor
@@ -723,7 +1090,16 @@ async def index_handler(request: web.Request) -> web.Response:
 
 
 async def client_dashboard_handler(request: web.Request) -> web.Response:
-    """Serves client_dashboard.html (Standalone Personal Live Portfolio for Anuj Sharma / Client View)."""
+    """Serves client_dashboard.html only to authenticated Admin or authorized legacy client."""
+    from saas_routes import get_auth_user
+    user = get_auth_user(request)
+    if not user:
+        raise web.HTTPFound("/login")
+    allowed_legacy = (os.getenv("SHARK_ACC2_CHAT_ID") or "").strip()
+    is_acc2_owner = bool(allowed_legacy and str(user.get("telegram_chat_id") or "") == allowed_legacy)
+    if user.get("role") != "admin" and not is_acc2_owner:
+        raise web.HTTPFound("/portal")
+
     base_dir = os.path.dirname(os.path.abspath(__file__))
     html_path = os.path.join(base_dir, "client_dashboard.html")
     if os.path.exists(html_path):
@@ -739,19 +1115,56 @@ async def health_handler(request: web.Request) -> web.Response:
 
 
 async def ip_handler(request: web.Request) -> web.Response:
-    """Queries public IP of the Railway container."""
+    """Reports container outbound IP, configured Static Egress IP, and active static-proxy egress IP."""
+    from exchange_adapter import get_configured_proxy_url
+    static_cfg = (os.getenv("STATIC_EGRESS_IP") or "").strip()
+    proxy_url = get_configured_proxy_url()
+    direct_ip = None
+    proxy_ip = None
+    proxy_err = None
     try:
         import aiohttp
         async with aiohttp.ClientSession() as s:
-            async with s.get("https://api.ipify.org?format=json", timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                data = await resp.json()
-                return web.json_response({
-                    "ip": data.get("ip"),
-                    "provider": "Railway Cloud Outbound",
-                    "note": "Dynamic IP: changes upon container restart or redeploy"
-                })
+            try:
+                async with s.get("https://api.ipify.org?format=json", timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status == 200:
+                        direct_ip = (await resp.json()).get("ip")
+            except Exception as e_dir:
+                proxy_err = str(e_dir)
+            if proxy_url:
+                try:
+                    async with s.get("https://api.ipify.org?format=json", proxy=proxy_url, timeout=aiohttp.ClientTimeout(total=6)) as resp_p:
+                        if resp_p.status == 200:
+                            proxy_ip = (await resp_p.json()).get("ip")
+                        else:
+                            proxy_err = f"Proxy HTTP {resp_p.status}"
+                except Exception as e_prx:
+                    proxy_err = str(e_prx)
+        effective_ip = proxy_ip or static_cfg or direct_ip
+        is_static = bool(static_cfg or proxy_url)
+        note = (
+            "Static proxy active: Shark Exchange sees shark_egress_ip across restarts/redeploys."
+            if proxy_ip
+            else (
+                "STATIC_EGRESS_IP configured (ensure Railway Pro Static Outbound IPs or VPS matches)."
+                if static_cfg
+                else "Dynamic Railway IP: changes on container restart/redeploy unless Railway Pro Static IPs or SHARK_PROXY_URL is configured."
+            )
+        )
+        out = {
+            "ip": effective_ip,
+            "shark_egress_ip": proxy_ip or direct_ip,
+            "container_direct_ip": direct_ip,
+            "configured_static_egress_ip": static_cfg,
+            "proxy_enabled": bool(proxy_url),
+            "is_static_configured": is_static,
+            "note": note,
+        }
+        if proxy_err:
+            out["diagnostic"] = proxy_err
+        return web.json_response(out)
     except Exception as e:
-        return web.json_response({"error": str(e)})
+        return web.json_response({"error": str(e)}, status=500)
 
 
 async def api_paper_history_handler(request: web.Request) -> web.Response:

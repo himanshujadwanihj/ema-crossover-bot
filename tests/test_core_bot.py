@@ -2987,5 +2987,153 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             ind._btc_shock_until = old_until
 
 
+class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
+    def _make_sample_trades(self, n_win, win_total, n_loss, loss_total, n_be, be_total, start_ts="2026-11-25T10:00:00Z"):
+        trades = []
+        base_dt = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
+        idx = 0
+        for i in range(n_win):
+            pnl = round(win_total / n_win, 4) if i < n_win - 1 else round(win_total - round(win_total / n_win, 4) * (n_win - 1), 4)
+            trades.append({
+                "symbol": f"WIN{i}USDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)",
+                "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
+                "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
+            })
+            idx += 1
+        for i in range(n_loss):
+            pnl = -round(loss_total / n_loss, 4) if i < n_loss - 1 else -round(loss_total - round(loss_total / n_loss, 4) * (n_loss - 1), 4)
+            trades.append({
+                "symbol": f"LOSS{i}USDT", "signal": "SELL", "status": "STOP LOSS HIT",
+                "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
+                "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
+            })
+            idx += 1
+        for i in range(n_be):
+            pnl = round(be_total / n_be, 4) if i < n_be - 1 else round(be_total - round(be_total / n_be, 4) * (n_be - 1), 4)
+            trades.append({
+                "symbol": f"BE{i}USDT", "signal": "BUY", "status": "BREAKEVEN (CTC)",
+                "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
+                "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
+            })
+            idx += 1
+        return trades
+
+    def test_account1_and_account2_transparent_reconciliation_and_isolation(self):
+        import tempfile
+        import web_dashboard as wd
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_ledger = os.path.join(tmpdir, "shark_accounting_ledger.json")
+            with patch.object(wd, "LEDGER_FILE", temp_ledger):
+                # ── 1. Account 1 (Main_Account): Futures ₹48,830.94, Funding ₹0, Bank Withdrawn ₹5,365 ──
+                acc1_live = self._make_sample_trades(46, 7500.00, 43, 3940.00, 11, -15.92)
+                s1 = wd._reconcile_shark_account_state(
+                    ledger_acc_id="1",
+                    live_closed_trades=acc1_live,
+                    futures_balance_inr=48830.94,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertEqual(s1["initial_capital_inr"], 50000.0)
+                self.assertAlmostEqual(s1["capital_variance_inr"], -1169.06, places=2)
+                self.assertEqual(s1["bank_withdrawn_inr"], 5365.0)
+                self.assertAlmostEqual(s1["total_account_value_inr"], 54195.94, places=2)
+                self.assertAlmostEqual(s1["net_profit_above_capital_inr"], 4195.94, places=2)
+                self.assertAlmostEqual(s1["roi_pct"], 8.39, places=2)
+                self.assertEqual(s1["total_executed"], 208)
+                self.assertTrue(s1["pre_archive_included"])
+                self.assertAlmostEqual(s1["all_time_closed_pnl_inr"], 7575.90, places=2)
+
+                # ── 2. Account 2 (Anuj Sharma): strict isolation from Account 1 seeds ──
+                acc2_live = self._make_sample_trades(45, 5600.00, 43, 3330.00, 12, -22.74)
+                s2 = wd._reconcile_shark_account_state(
+                    ledger_acc_id="2",
+                    live_closed_trades=acc2_live,
+                    futures_balance_inr=49981.60,
+                    funding_balance_inr=1406.65,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertEqual(s2["bank_withdrawn_inr"], 0.0)
+                self.assertAlmostEqual(s2["capital_variance_inr"], -18.40, places=2)
+                self.assertAlmostEqual(s2["net_profit_above_capital_inr"], 1388.25, places=2)
+                self.assertAlmostEqual(s2["roi_pct"], 2.78, places=2)
+                self.assertEqual(s2["total_executed"], 105)
+                self.assertFalse(s2["pre_archive_included"])
+                self.assertAlmostEqual(s2["all_time_closed_pnl_inr"], 2670.10, places=2)
+
+                # ── 3. Auto-detect Funding -> Bank withdrawal AND protect against transient API errors ──
+                s2_fail = wd._reconcile_shark_account_state(
+                    ledger_acc_id="2",
+                    live_closed_trades=acc2_live,
+                    futures_balance_inr=0.0,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=False,
+                    funding_api_ok=False,
+                )
+                self.assertEqual(s2_fail["funding_balance_inr"], 1406.65)
+                self.assertEqual(s2_fail["bank_withdrawn_inr"], 0.0)
+
+                s2_wd = wd._reconcile_shark_account_state(
+                    ledger_acc_id="2",
+                    live_closed_trades=acc2_live,
+                    futures_balance_inr=49981.60,
+                    funding_balance_inr=406.65,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertAlmostEqual(s2_wd["bank_withdrawn_inr"], 1000.0, places=2)
+                self.assertEqual(len(s2_wd["withdrawal_events"]), 1)
+                self.assertAlmostEqual(s2_wd["net_profit_above_capital_inr"], 1388.25, places=2)
+
+                # ── 4. SaaS arbitrary tenant (even DB id=1!) starts clean with zero Acc1/Acc2 seed leakage ──
+                mock_saas_acc = MagicMock(account_id=1, user_id=1, name="SaaS Customer 1")
+                mock_exec = MagicMock(primary=object(), accounts=[])
+                saas_key = wd._resolve_ledger_account_id(mock_saas_acc, mock_exec)
+                self.assertEqual(saas_key, "saas_1")
+                s_saas = wd._reconcile_shark_account_state(
+                    ledger_acc_id=saas_key,
+                    live_closed_trades=[],
+                    futures_balance_inr=50000.0,
+                    funding_balance_inr=1200.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertEqual(s_saas["initial_capital_inr"], 50000.0)
+                self.assertEqual(s_saas["bank_withdrawn_inr"], 0.0)
+                self.assertEqual(s_saas["total_executed"], 0)
+                self.assertEqual(s_saas["net_profit_above_capital_inr"], 1200.0)
+
+                # ── 5. Paginated pre-cutoff trade avoids double-counting pre_archive_summary ──
+                old_paginated = [{
+                    "symbol": "OLD1USDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)",
+                    "entry": 100.0, "quantity": 1.0, "pnl_inr": 250.0, "pnl_usd": 2.7,
+                    "closed_at": "2026-11-20T10:00:00Z",
+                }]
+                s1_pag = wd._reconcile_shark_account_state(
+                    ledger_acc_id="1",
+                    live_closed_trades=acc1_live + old_paginated,
+                    futures_balance_inr=48830.94,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertFalse(s1_pag["pre_archive_included"])
+                self.assertEqual(s1_pag["total_executed"], 109)
+
+
 if __name__ == "__main__":
     unittest.main()
