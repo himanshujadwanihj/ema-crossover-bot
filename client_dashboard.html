@@ -128,11 +128,11 @@
     <!-- 4 CORE KPI METRIC CARDS -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
       
-      <!-- Card 1: Net Realized Profit -->
+      <!-- Card 1: Total Net Profit Above Base Capital -->
       <div class="glass-card glass-card-hover rounded-2xl p-5 border-l-4 border-l-emerald-500">
         <div class="flex items-center justify-between mb-1">
-          <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Realized Net Profit</span>
-          <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">SCORECARD</span>
+          <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Profit (Above Base)</span>
+          <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" id="kpi-roi-badge">+0.00% ROI</span>
         </div>
         <div class="text-2xl sm:text-3xl font-extrabold text-emerald-400 flex items-baseline gap-2 mt-1" id="kpi-net-profit">
           ₹0.00
@@ -141,8 +141,9 @@
           <span id="kpi-scorecard">0W - 0L - 0BE</span>
           <span class="text-[11px] text-emerald-400/90 font-bold" id="kpi-winrate">Win Rate: 0.0%</span>
         </div>
-        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
-          Total Closed Trades: <span class="text-white font-semibold" id="kpi-total-closed">0</span>
+        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80 flex items-center justify-between">
+          <span>All-Time Closed: <span class="text-white font-semibold" id="kpi-total-closed">0</span></span>
+          <span class="text-emerald-300 font-mono font-semibold" id="kpi-closed-pnl">₹0.00</span>
         </div>
       </div>
 
@@ -155,11 +156,12 @@
         <div class="text-2xl sm:text-3xl font-extrabold text-sky-400 flex items-baseline gap-2 mt-1" id="kpi-wallet-balance">
           ₹0.00
         </div>
-        <div class="text-xs font-semibold text-slate-300 mt-1 flex items-center justify-between">
-          <span>Available: <strong class="text-white" id="kpi-avail-margin">₹0.00</strong></span>
+        <div class="text-xs font-semibold text-amber-300 mt-1" id="kpi-capital-variance">
+          vs ₹50,000 Base Capital
         </div>
-        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
-          In-Position Margin: <span class="text-slate-200 font-semibold" id="kpi-locked-margin">₹0.00</span>
+        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80 flex items-center justify-between">
+          <span>Avail: <strong class="text-white" id="kpi-avail-margin">₹0.00</strong></span>
+          <span>Used: <span class="text-slate-200 font-semibold" id="kpi-locked-margin">₹0.00</span></span>
         </div>
       </div>
 
@@ -173,30 +175,62 @@
           ₹0.00
         </div>
         <div class="text-xs font-semibold text-slate-400 mt-1 flex items-center justify-between">
-          <span id="kpi-floating-pct">0.00% on active margin</span>
-        </div>
-        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
-          Live Mark Price Valuation
-        </div>
-      </div>
-
-      <!-- Card 4: Total Account Equity -->
-      <div class="glass-card glass-card-hover rounded-2xl p-5 border-l-4 border-l-indigo-500">
-        <div class="flex items-center justify-between mb-1">
-          <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Net Equity</span>
-          <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">NET EQUITY</span>
-        </div>
-        <div class="text-2xl sm:text-3xl font-extrabold text-indigo-300 flex items-baseline gap-2 mt-1" id="kpi-total-equity">
-          ₹0.00
-        </div>
-        <div class="text-xs font-semibold text-indigo-200 mt-1">
-          Futures Margin + Floating PnL
+          <span id="kpi-floating-pct">Live Mark Price Valuation</span>
         </div>
         <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80">
           Broker status: <span class="text-emerald-400 font-semibold">🟢 Healthy Sync</span>
         </div>
       </div>
 
+      <!-- Card 4: Funding + Bank + Total Account Value -->
+      <div class="glass-card glass-card-hover rounded-2xl p-5 border-l-4 border-l-indigo-500">
+        <div class="flex items-center justify-between mb-1">
+          <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Account Value</span>
+          <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">FULL VALUE</span>
+        </div>
+        <div class="text-2xl sm:text-3xl font-extrabold text-indigo-300 flex items-baseline gap-2 mt-1" id="kpi-total-equity">
+          ₹0.00
+        </div>
+        <div class="text-xs font-semibold text-teal-300 mt-1 flex items-center justify-between">
+          <span>Funding: <strong id="kpi-funding-balance">₹0.00</strong></span>
+        </div>
+        <div class="text-[11px] text-slate-400 mt-2.5 pt-2 border-t border-slate-800/80 flex items-center justify-between">
+          <span>Bank Withdrawn:</span>
+          <span class="text-emerald-400 font-semibold font-mono" id="kpi-bank-withdrawn">₹0.00</span>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- TRANSPARENT CAPITAL & BANK-WITHDRAWAL RECONCILIATION BAR -->
+    <div class="glass-card rounded-2xl p-4 border border-emerald-500/25 bg-emerald-950/15 space-y-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-bold text-white">🏦 Transparent Capital &amp; Withdrawal Accounting</span>
+        <span class="text-[11px] font-mono text-slate-300" id="recon-formula-line">Initial: ₹50,000.00 • Syncing...</span>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+          <div class="text-[10px] text-slate-400 uppercase">Initial Base</div>
+          <div class="text-sm font-bold text-slate-100 font-mono" id="recon-initial">₹50,000.00</div>
+        </div>
+        <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+          <div class="text-[10px] text-slate-400 uppercase">Futures (Working)</div>
+          <div class="text-sm font-bold text-sky-400 font-mono" id="recon-futures">₹0.00</div>
+        </div>
+        <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+          <div class="text-[10px] text-slate-400 uppercase">Funding (Ready)</div>
+          <div class="text-sm font-bold text-teal-400 font-mono" id="recon-funding">₹0.00</div>
+        </div>
+        <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+          <div class="text-[10px] text-slate-400 uppercase">Bank Withdrawn</div>
+          <div class="text-sm font-bold text-emerald-400 font-mono" id="recon-bank">₹0.00</div>
+        </div>
+        <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
+          <div class="text-[10px] text-emerald-300 uppercase">Net Profit (&gt;Base)</div>
+          <div class="text-sm font-extrabold text-emerald-400 font-mono" id="recon-net">₹0.00</div>
+        </div>
+      </div>
+      <p class="text-[11px] text-slate-300" id="recon-explanation">Loading verified ledger details...</p>
     </div>
 
     <!-- SECTION 1: LIVE ACTIVE POSITIONS -->
@@ -356,9 +390,11 @@
 
     const currentAccount = getTargetAccount();
 
-    function formatCurrencyINR(val) {
+    function formatCurrencyINR(val, signed = false) {
       const num = parseFloat(val) || 0.0;
-      return '₹' + num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const absStr = Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      if (num < 0) return '-₹' + absStr;
+      return (signed ? '+₹' : '₹') + absStr;
     }
 
     function formatNumber(val, decimals = 4) {
@@ -449,15 +485,25 @@
       document.getElementById('account-title').textContent = `${accName.toUpperCase()} — PERSONAL LIVE PORTFOLIO`;
       document.getElementById('footer-acc-name').textContent = accName;
 
-      // KPI Card 1: Net Profit & Scorecard
-      const netProfit = parseFloat(scorecard.net_trade_pnl_inr || wallet.net_trade_pnl_inr || 0.0);
+      // KPI Card 1: Total Net Profit Above Base Capital
+      const initCap = parseFloat(wallet.initial_capital_inr !== undefined ? wallet.initial_capital_inr : 50000);
+      const bal = parseFloat(wallet.balance_inr || 0.0);
+      const fundingBal = parseFloat(wallet.funding_balance_inr || 0.0);
+      const bankWithdrawn = parseFloat(wallet.bank_withdrawn_inr || 0.0);
+      const capVar = parseFloat(wallet.capital_variance_inr !== undefined ? wallet.capital_variance_inr : (bal - initCap));
+      const floatingPnl = parseFloat(wallet.unrealized_pnl_inr || scorecard.active_unrealized_pnl_inr || 0.0);
+      const totalAccValue = parseFloat(wallet.total_account_value_inr !== undefined ? wallet.total_account_value_inr : (bal + fundingBal + bankWithdrawn + floatingPnl));
+
+      const netProfit = parseFloat(scorecard.net_trade_pnl_inr !== undefined ? scorecard.net_trade_pnl_inr : (wallet.net_trade_pnl_inr || 0.0));
+      const roiPct = parseFloat(scorecard.total_roi_trade_pct !== undefined ? scorecard.total_roi_trade_pct : (wallet.total_roi_pct || 0.0));
       const netProfitEl = document.getElementById('kpi-net-profit');
-      const sign = netProfit >= 0 ? '+' : '';
-      netProfitEl.textContent = `${sign}${formatCurrencyINR(netProfit)}`;
-      if (netProfit >= 0) {
-        netProfitEl.className = 'text-2xl sm:text-3xl font-extrabold text-emerald-400 flex items-baseline gap-2 mt-1';
-      } else {
-        netProfitEl.className = 'text-2xl sm:text-3xl font-extrabold text-rose-400 flex items-baseline gap-2 mt-1';
+      netProfitEl.textContent = formatCurrencyINR(netProfit, true);
+      netProfitEl.className = 'text-2xl sm:text-3xl font-extrabold flex items-baseline gap-2 mt-1 ' + (netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400');
+
+      const roiBadgeEl = document.getElementById('kpi-roi-badge');
+      if (roiBadgeEl) {
+        roiBadgeEl.textContent = `${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI`;
+        roiBadgeEl.className = 'px-2 py-0.5 rounded text-[10px] font-bold border ' + (roiPct >= 0 ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30');
       }
 
       const wins = scorecard.wins || 0;
@@ -467,20 +513,28 @@
       document.getElementById('kpi-scorecard').textContent = `${wins}W - ${losses}L - ${be}BE`;
       document.getElementById('kpi-winrate').textContent = `Win Rate: ${winRate.toFixed(1)}%`;
       document.getElementById('kpi-total-closed').textContent = `${scorecard.total_executed || closed.length} Trades`;
+      const closedPnlEl = document.getElementById('kpi-closed-pnl');
+      if (closedPnlEl && scorecard.gross_closed_pnl_inr !== undefined) {
+        closedPnlEl.textContent = `Closed: ${formatCurrencyINR(scorecard.gross_closed_pnl_inr, true)}`;
+      }
 
-      // KPI Card 2: Wallet Margin
-      const bal = parseFloat(wallet.balance_inr || 0.0);
+      // KPI Card 2: Futures Wallet Margin & Base Variance
       const avail = parseFloat(wallet.available_margin_inr || bal);
-      const locked = parseFloat(wallet.locked_margin_inr || (bal - avail));
+      const locked = parseFloat(wallet.locked_margin_inr || Math.max(0, bal - avail));
       document.getElementById('kpi-wallet-balance').textContent = formatCurrencyINR(bal);
       document.getElementById('kpi-avail-margin').textContent = formatCurrencyINR(avail);
       document.getElementById('kpi-locked-margin').textContent = formatCurrencyINR(locked);
+      const capVarEl = document.getElementById('kpi-capital-variance');
+      if (capVarEl) {
+        capVarEl.textContent = capVar >= 0
+          ? `${formatCurrencyINR(capVar, true)} above ₹${Math.round(initCap).toLocaleString('en-IN')} base`
+          : `${formatCurrencyINR(capVar, false)} below ₹${Math.round(initCap).toLocaleString('en-IN')} base`;
+        capVarEl.className = 'text-xs font-semibold mt-1 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
+      }
 
       // KPI Card 3: Floating Unrealized PnL
-      const floatingPnl = parseFloat(wallet.unrealized_pnl_inr || scorecard.active_unrealized_pnl_inr || 0.0);
       const floatingEl = document.getElementById('kpi-floating-pnl');
-      const fSign = floatingPnl >= 0 ? '+' : '';
-      floatingEl.textContent = `${fSign}${formatCurrencyINR(floatingPnl)}`;
+      floatingEl.textContent = formatCurrencyINR(floatingPnl, floatingPnl >= 0);
       if (floatingPnl > 0) {
         floatingEl.className = 'text-2xl sm:text-3xl font-extrabold text-emerald-400 flex items-baseline gap-2 mt-1';
       } else if (floatingPnl < 0) {
@@ -491,9 +545,24 @@
       document.getElementById('kpi-active-count').textContent = `${active.length} ACTIVE`;
       document.getElementById('badge-active-count').textContent = `${active.length} Open`;
 
-      // KPI Card 4: Total Net Equity
-      const equity = parseFloat(wallet.equity_inr || (bal + floatingPnl));
-      document.getElementById('kpi-total-equity').textContent = formatCurrencyINR(equity);
+      // KPI Card 4 & Reconciliation Strip: Total Value, Funding, Bank Withdrawn
+      document.getElementById('kpi-total-equity').textContent = formatCurrencyINR(totalAccValue);
+      const fundEl = document.getElementById('kpi-funding-balance');
+      if (fundEl) fundEl.textContent = formatCurrencyINR(fundingBal);
+      const bankEl = document.getElementById('kpi-bank-withdrawn');
+      if (bankEl) bankEl.textContent = formatCurrencyINR(bankWithdrawn);
+
+      document.getElementById('recon-initial').textContent = formatCurrencyINR(initCap);
+      document.getElementById('recon-futures').textContent = formatCurrencyINR(bal);
+      document.getElementById('recon-funding').textContent = formatCurrencyINR(fundingBal);
+      document.getElementById('recon-bank').textContent = formatCurrencyINR(bankWithdrawn);
+      const reconNetEl = document.getElementById('recon-net');
+      reconNetEl.textContent = formatCurrencyINR(netProfit, true);
+      reconNetEl.className = 'text-sm font-extrabold font-mono ' + (netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400');
+      document.getElementById('recon-formula-line').textContent =
+        `Total Value ${formatCurrencyINR(totalAccValue)} − Base ${formatCurrencyINR(initCap)} = ${formatCurrencyINR(netProfit, true)}`;
+      document.getElementById('recon-explanation').textContent =
+        `Futures Margin (${formatCurrencyINR(bal)}, ${capVar >= 0 ? formatCurrencyINR(capVar, true) : formatCurrencyINR(capVar)} vs ₹${Math.round(initCap).toLocaleString('en-IN')} base) + Funding Wallet (${formatCurrencyINR(fundingBal)}) + Bank Withdrawn (${formatCurrencyINR(bankWithdrawn)}) gives Total Net Profit Above Base Capital of ${formatCurrencyINR(netProfit, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${scorecard.total_executed || closed.length} closed trades.`;
 
       // SECTION 1: ACTIVE POSITIONS
       const activeTbody = document.getElementById('active-positions-tbody');

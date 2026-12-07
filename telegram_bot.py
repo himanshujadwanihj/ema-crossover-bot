@@ -1753,14 +1753,48 @@ async def build_hourly_live_lookout_cards(session, time_str_h: str) -> tuple[str
     return admin_card, client_dispatches
 
 
+def _fmt_inr_tg(val: float, signed: bool = False) -> str:
+    num = float(val or 0.0)
+    if num < 0:
+        return f"-₹{abs(num):,.2f}"
+    return f"+₹{num:,.2f}" if signed else f"₹{num:,.2f}"
+
+
+async def _get_reconciled_telegram_summary(acc, session, floating_pnl_inr: float = 0.0) -> tuple:
+    """Reuses web_dashboard ledger reconciliation so Telegram & Web match 100%."""
+    from executor import executor
+    from web_dashboard import (
+        _fetch_wallet_and_funding_async,
+        _fetch_closed_positions_with_pagination_async,
+        _format_closed_trades_from_raw,
+        _resolve_ledger_account_id,
+        _reconcile_shark_account_state,
+    )
+    w_info = await _fetch_wallet_and_funding_async(acc, session)
+    st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(acc, session)
+    formatted_closed, _ = _format_closed_trades_from_raw(acc, st_cl, closed_raw, executor.usd_inr_rate)
+    ledger_acc_id = _resolve_ledger_account_id(acc, executor)
+    summary = _reconcile_shark_account_state(
+        ledger_acc_id=ledger_acc_id,
+        live_closed_trades=formatted_closed,
+        futures_balance_inr=w_info["raw_total"],
+        funding_balance_inr=w_info["funding_balance"],
+        unrealized_pnl_inr=floating_pnl_inr,
+        usd_inr_rate=executor.usd_inr_rate,
+        wallet_api_ok=w_info["wallet_api_ok"],
+        funding_api_ok=w_info["funding_api_ok"],
+    )
+    return st_cl, summary
+
+
 async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool = False) -> str:
     """
     Builds the Front Page dashboard displaying:
     1. Account header & isolation badge
-    2. Wallet & margin balance
+    2. Transparent capital & bank-withdrawal reconciliation + Futures margin
     3. Live active positions (entry, mark, floating PnL in INR & %, SL/TP)
     4. Resting entry limit orders
-    5. Performance scorecard & realized profits (Win Rate, Total PnL, Last closed trade)
+    5. All-Time performance scorecard & profit above ₹50k base capital
     """
     bal_str = await acc.get_wallet_balance_summary(session)
     if not bal_str:
@@ -1774,46 +1808,32 @@ async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool =
     ord_lines = _format_resting_order_lines(snap["resting_orders"])
     ord_str = "\n".join(ord_lines) if ord_lines else "  • <i>No resting entry limit orders.</i>"
 
-    # 4. Closed Trades Ledger & Scorecard / Realized Profits
-    st_cl, closed_raw = await acc.shark_get(session, "/v1/positions/CLOSED")
-    c_wins = 0
-    c_losses = 0
-    c_be = 0
-    gross_wins = 0.0
-    gross_losses = 0.0
-    be_friction = 0.0
+    _, summary = await _get_reconciled_telegram_summary(acc, session, floating_pnl_inr=snap.get("total_upnl_inr", 0.0))
+    c_wins = summary["wins"]
+    c_losses = summary["losses"]
+    c_be = summary["breakevens"]
+    total_closed = summary["total_executed"]
+    win_rate = summary["win_rate_pct"]
+    all_trades = summary.get("all_trades", [])
+
     last_trade_str = "None yet"
+    if all_trades:
+        lt = all_trades[0]
+        lt_pnl = float(lt.get("pnl_inr") or 0.0)
+        lt_status = str(lt.get("status") or "")
+        cstat = "WIN 🎯" if "WIN" in lt_status else ("BE ⚖️" if ("BE" in lt_status or "CTC" in lt_status) else "LOSS 🔴")
+        last_trade_str = f"<b>{lt.get('symbol', '?')}</b> [{lt.get('signal', '?')}] <code>{_fmt_inr_tg(lt_pnl, True)}</code> ({cstat})"
 
-    if st_cl == 200 and isinstance(closed_raw, list) and closed_raw:
-        from executor import classify_realized_pnl_outcome
-        for idx, cp in enumerate(closed_raw):
-            pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
-            entry_c = float(cp.get("entryPrice") or 0.0)
-            qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
-            cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, acc.usd_inr_rate)
-            if cls_r == "BE":
-                c_be += 1
-                be_friction += pnl_inr
-            elif cls_r == "WIN":
-                c_wins += 1
-                gross_wins += pnl_inr
-            else:
-                c_losses += 1
-                gross_losses += abs(pnl_inr)
-
-            if idx == 0:
-                csym = acc.clean_sym(cp)
-                cpos_t = str(cp.get("positionType") or "SHORT").upper()
-                csig = "BUY" if cpos_t in ("LONG", "BUY") else "SELL"
-                cstat = "WIN 🎯" if cls_r == "WIN" else ("LOSS 🔴" if cls_r == "SL" else "BE ⚖️")
-                csign = "+" if pnl_inr >= 0 else ""
-                last_trade_str = f"<b>{csym}</b> [{csig}] <code>{csign}₹{pnl_inr:,.2f}</code> ({cstat})"
-
-    total_closed = c_wins + c_losses + c_be
-    decisive = c_wins + c_losses
-    win_rate = (c_wins / decisive * 100.0) if decisive > 0 else 0.0
-    net_realized_pnl = gross_wins - gross_losses + be_friction
-    rpnl_sign = "+" if net_realized_pnl >= 0 else ""
+    init_cap = summary["initial_capital_inr"]
+    fut_bal = summary["futures_balance_inr"]
+    cap_var = summary["capital_variance_inr"]
+    fund_bal = summary["funding_balance_inr"]
+    bank_wd = summary["bank_withdrawn_inr"]
+    total_val = summary["total_account_value_inr"]
+    net_above = summary["net_profit_above_capital_inr"]
+    roi_pct = summary["roi_pct"]
+    closed_pnl = summary["all_time_closed_pnl_inr"]
+    var_txt = f"{_fmt_inr_tg(cap_var, True)} vs ₹{init_cap:,.0f}"
 
     # Header and tag
     if not is_admin:
@@ -1832,15 +1852,19 @@ async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool =
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"Account: {tag}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"{bal_str}\n\n"
+        f"{bal_str}\n"
+        f"🏦 <b>Transparent Capital Breakdown:</b>\n"
+        f"  • Initial Base: <b>₹{init_cap:,.0f}</b> | Futures: <b>{_fmt_inr_tg(fut_bal)}</b> ({var_txt})\n"
+        f"  • Funding Wallet: <b>{_fmt_inr_tg(fund_bal)}</b> | Bank Withdrawn: <b>{_fmt_inr_tg(bank_wd)}</b>\n"
+        f"  • Total Account Value: <b>{_fmt_inr_tg(total_val)}</b>\n\n"
         f"🟢 <b>Live Active Positions ({len(positions)}):</b>\n"
         f"{pos_str}\n\n"
         f"⏳ <b>Resting Entry Orders ({len(ord_lines)}):</b>\n"
         f"{ord_str}\n\n"
-        f"💰 <b>Profits & Performance Scorecard:</b>\n"
-        f"  • Scorecard: <b>{c_wins}W</b> - <b>{c_losses}L</b> - <b>{c_be}BE</b>\n"
-        f"  • Win Rate: <b>{win_rate:.1f}%</b> ({total_closed} Total Closed)\n"
-        f"  • Net Realized Profit: <b>{rpnl_sign}₹{net_realized_pnl:,.2f} INR</b>\n"
+        f"💰 <b>Profits &amp; Performance Scorecard (All-Time):</b>\n"
+        f"  • Net Profit Above Base: <b>{_fmt_inr_tg(net_above, True)} INR</b> ({'+' if roi_pct >= 0 else ''}{roi_pct:.2f}% ROI)\n"
+        f"  • All-Time Scorecard: <b>{c_wins}W</b> - <b>{c_losses}L</b> - <b>{c_be}BE</b> ({total_closed} Closed | <b>{win_rate:.1f}%</b> WR)\n"
+        f"  • All-Time Closed PnL: <b>{_fmt_inr_tg(closed_pnl, True)} INR</b>\n"
         f"  • Last Closed Trade: {last_trade_str}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"{footer}"
@@ -1937,88 +1961,75 @@ async def build_account_positions_card(acc, session, acc_idx: int = 1, is_admin:
 
 
 async def build_account_trades_card(acc, session, acc_idx: int = 1, is_admin: bool = False) -> str:
-    st_cl, closed_raw = await acc.shark_get(session, "/v1/positions/CLOSED")
+    st_cl, summary = await _get_reconciled_telegram_summary(acc, session, floating_pnl_inr=0.0)
     if not is_admin:
         tag = "👤 <b>ANUJ SHARMA (PERSONAL PORTFOLIO)</b>"
         footer = "<i>Strictly filtered to Anuj Sharma — No other account's trades mixed here.</i>"
     else:
         tag = "👑 <b>MINE (HIMANSHU - ADMIN)</b>" if acc_idx == 1 else "👤 <b>ANUJ SHARMA (ACCOUNT 2)</b>"
         footer = f"<i>Filtered to {acc.name} — Admin View</i>"
-    
-    if st_cl != 200 or not isinstance(closed_raw, list):
+
+    all_trades = summary.get("all_trades", [])
+    if st_cl != 200 and not all_trades:
         return (
             f"📜 <b>TRADE HISTORY LEDGER</b>\n"
             f"Account: {tag}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Unable to query closed trades from Shark Exchange API (Status: {st_cl}).</i>"
         )
-        
-    if not closed_raw:
+
+    if not all_trades:
         return (
             f"📜 <b>TRADE HISTORY LEDGER</b>\n"
             f"Account: {tag}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>No closed trades recorded yet for this account. Active positions will appear here once closed.</i>"
         )
-        
-    c_wins = 0
-    c_losses = 0
-    c_be = 0
-    gross_wins = 0.0
-    gross_losses = 0.0
-    be_friction = 0.0
-    
+
     trade_items = []
-    for cp in closed_raw:
-        sym = acc.clean_sym(cp)
-        pos_t = str(cp.get("positionType") or "SHORT").upper()
-        sig = "BUY" if pos_t in ("LONG", "BUY") else "SELL"
-        pnl_inr = float(cp.get("realizedProfitInMarginAsset") or 0.0)
-        up_at = str(cp.get("updatedAt") or cp.get("createdAt") or "")
-        
-        ts_clean = up_at[:16].replace("T", " ") if up_at else "Recent"
-        
-        from executor import classify_realized_pnl_outcome
-        entry_c = float(cp.get("entryPrice") or 0.0)
-        qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
-        cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, acc.usd_inr_rate)
-        if cls_r == "BE":
-            c_be += 1
-            be_friction += pnl_inr
-            status_txt = "BE"
-            icon = "⚖️"
-        elif cls_r == "WIN":
-            c_wins += 1
-            gross_wins += pnl_inr
-            status_txt = "WIN"
-            icon = "🎯"
+    for t in all_trades[:18]:
+        sym = t.get("symbol", "?")
+        sig = t.get("signal", "?")
+        pnl_inr = float(t.get("pnl_inr") or 0.0)
+        st_lbl = str(t.get("status") or "")
+        if "BE" in st_lbl or "CTC" in st_lbl:
+            status_txt, icon = "BE", "⚖️"
+        elif "WIN" in st_lbl or pnl_inr > 0:
+            status_txt, icon = "WIN", "🎯"
         else:
-            c_losses += 1
-            gross_losses += abs(pnl_inr)
-            status_txt = "LOSS"
-            icon = "🔴"
-            
-        sign = "+" if pnl_inr >= 0 else ""
-        trade_items.append(f"{icon} <b>{sym}</b> [{sig}] <code>{sign}₹{pnl_inr:,.2f}</code> ({status_txt}) — <i>{ts_clean}</i>")
-        
-    total_exec = c_wins + c_losses + c_be
-    decisive = c_wins + c_losses
-    win_rate = (c_wins / decisive * 100.0) if decisive > 0 else 0.0
-    net_pnl = gross_wins - gross_losses + be_friction
-    pnl_sign = "+" if net_pnl >= 0 else ""
-    
-    recent_display = "\n".join(trade_items[:18])
+            status_txt, icon = "LOSS", "🔴"
+        ts_clean = t.get("time_ist") or str(t.get("closed_at") or "")[:16].replace("T", " ") or "Recent"
+        trade_items.append(f"{icon} <b>{sym}</b> [{sig}] <code>{_fmt_inr_tg(pnl_inr, True)}</code> ({status_txt}) — <i>{ts_clean}</i>")
+
+    c_wins = summary["wins"]
+    c_losses = summary["losses"]
+    c_be = summary["breakevens"]
+    total_exec = summary["total_executed"]
+    win_rate = summary["win_rate_pct"]
+    gross_wins = summary["gross_wins_inr"]
+    gross_losses = summary["gross_losses_inr"]
+    closed_pnl = summary["all_time_closed_pnl_inr"]
+    init_cap = summary["initial_capital_inr"]
+    fut_bal = summary["futures_balance_inr"]
+    fund_bal = summary["funding_balance_inr"]
+    bank_wd = summary["bank_withdrawn_inr"]
+    net_above = summary["net_profit_above_capital_inr"]
+    roi_pct = summary["roi_pct"]
+
+    recent_display = "\n".join(trade_items)
     more_count = max(0, total_exec - 18)
-    more_txt = f"\n<i>...plus {more_count} earlier closed trades recorded in broker state.</i>" if more_count > 0 else ""
-    
+    more_txt = f"\n<i>...plus {more_count} earlier closed trades persisted in ledger.</i>" if more_count > 0 else ""
+
     card = (
         f"📜 <b>ALL CLOSED TRADES (PURANE + NEW)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"Account: {tag}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>Scorecard:</b> <b>{c_wins}W</b> - <b>{c_losses}L</b> - <b>{c_be}BE</b>\n"
+        f"💰 <b>Net Profit Above Base (₹{init_cap:,.0f}):</b> <b>{_fmt_inr_tg(net_above, True)} INR</b> ({'+' if roi_pct >= 0 else ''}{roi_pct:.2f}% ROI)\n"
+        f"   └ Futures: <b>{_fmt_inr_tg(fut_bal)}</b> | Funding: <b>{_fmt_inr_tg(fund_bal)}</b> | Bank: <b>{_fmt_inr_tg(bank_wd)}</b>\n"
+        f"🎯 <b>All-Time Scorecard:</b> <b>{c_wins}W</b> - <b>{c_losses}L</b> - <b>{c_be}BE</b>\n"
         f"📈 <b>Win Rate:</b> <b>{win_rate:.1f}%</b> ({total_exec} Total Closed Setups)\n"
-        f"💰 <b>Net Realized PnL:</b> <b>{pnl_sign}₹{net_pnl:,.2f} INR</b>\n"
+        f"🧾 <b>All-Time Closed PnL:</b> <b>{_fmt_inr_tg(closed_pnl, True)} INR</b>\n"
         f"   └ Gross Wins: +₹{gross_wins:,.2f} | Losses: -₹{gross_losses:,.2f}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Closed Trades Ledger (Most Recent):</b>\n"
@@ -2035,25 +2046,27 @@ async def build_all_accounts_summary_card(session) -> str:
     lines = []
     lines.append("🌐 <b>MULTI-ACCOUNT PORTFOLIO OVERVIEW</b>")
     lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━")
-    
+
     for i, acc in enumerate(accs, 1):
         tag = "👑 Mine (Himanshu)" if i == 1 else f"👤 {acc.name}"
         bal_str = await acc.get_wallet_balance_summary(session)
-        pos = await acc.get_open_positions(session)
-        orders = await acc.get_open_orders(session)
-        resting = [o for o in orders if not o.get("reduceOnly") and o.get("placeType") != "POSITION"]
-        
-        st_cl, closed_raw = await acc.shark_get(session, "/v1/positions/CLOSED")
-        c_count = len(closed_raw) if st_cl == 200 and isinstance(closed_raw, list) else 0
-        
+        snap = await _fetch_account_positions_snapshot(acc, session)
+        pos = snap["positions"]
+        resting = snap["resting_orders"]
+        _, summary = await _get_reconciled_telegram_summary(acc, session, floating_pnl_inr=snap.get("total_upnl_inr", 0.0))
+
         lines.append(f"<b>[{i}] {tag}</b>")
         lines.append(f"  • Active Positions: <b>{len(pos)}</b> | Resting Limits: <b>{len(resting)}</b>")
-        lines.append(f"  • Total Closed Trades: <b>{c_count}</b>")
+        lines.append(
+            f"  • Profit Above ₹{summary['initial_capital_inr']:,.0f}: <b>{_fmt_inr_tg(summary['net_profit_above_capital_inr'], True)} INR</b> "
+            f"(Bank: {_fmt_inr_tg(summary['bank_withdrawn_inr'])}, Fund: {_fmt_inr_tg(summary['funding_balance_inr'])})"
+        )
+        lines.append(f"  • All-Time Closed Trades: <b>{summary['total_executed']}</b> ({summary['wins']}W-{summary['losses']}L-{summary['breakevens']}BE)")
         if bal_str:
             lines.append(f"  {bal_str}")
         lines.append("──────────────────────────")
-        
-    lines.append("<i>Use buttons below to inspect individual account trades & positions.</i>")
+
+    lines.append("<i>Use buttons below to inspect individual account trades &amp; positions.</i>")
     return "\n".join(lines)
 
 
