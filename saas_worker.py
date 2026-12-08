@@ -230,8 +230,8 @@ async def process_subscription_expiries() -> List[Dict[str, Any]]:
             f"• <b>Renew anytime:</b> {portal_url}"
         )
         try:
-            from telegram_bot import send_text_to_chat
-            await send_text_to_chat(tg_cid, msg)
+            from billing import send_saas_telegram_dm
+            await send_saas_telegram_dm(tg_cid, msg)
         except Exception as e_tg:
             logger.debug(f"Could not send expiry notice to Telegram {tg_cid}: {e_tg}")
 

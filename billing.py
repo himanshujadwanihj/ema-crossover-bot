@@ -248,6 +248,77 @@ def activate_subscription_for_payment(
     return {"status": "activated", "user_id": int(user_id), "plan_code": plan_code, "reference_id": reference_id, "coupon_code": resolved_coupon, "subscription": sub}
 
 
+async def _post_telegram_bot_dm(bot_token: str, chat_id: str, html_msg: str) -> Tuple[bool, str]:
+    """Delivers a single Telegram Bot API HTML DM without long multi-second retry stalls."""
+    tok = (bot_token or "").strip()
+    cid = str(chat_id or "").strip()
+    if not tok or not cid:
+        return False, "missing_token_or_chat"
+    url = f"https://api.telegram.org/bot{tok}/sendMessage"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                url,
+                json={
+                    "chat_id": cid,
+                    "text": html_msg,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                raw_txt = await resp.text()
+                try:
+                    data = json.loads(raw_txt) if raw_txt else {}
+                except Exception:
+                    data = {}
+                if resp.status == 200 and data.get("ok"):
+                    return True, "ok"
+                desc = data.get("description") or raw_txt[:160] or f"HTTP {resp.status}"
+                return False, desc
+    except Exception as e_api:
+        return False, str(e_api)
+
+
+async def send_saas_telegram_dm(chat_id: str, html_msg: str) -> Tuple[bool, str]:
+    """
+    Sends a Telegram DM to a SaaS customer preferring @Alpha_Crypto_SignalBot (FILTER_BOT_TOKEN)
+    and falling back to TELEGRAM_BOT_TOKEN (Main Bot) if unavailable or rejected.
+    """
+    cid = str(chat_id or "").strip()
+    if not cid or not html_msg:
+        return False, "missing_chat_or_message"
+
+    try:
+        import config as _cfg
+        cfg_filter = getattr(_cfg, "FILTER_BOT_TOKEN", "") or ""
+        cfg_main = getattr(_cfg, "TELEGRAM_BOT_TOKEN", "") or ""
+    except Exception:
+        cfg_filter = ""
+        cfg_main = ""
+
+    filter_tok = (os.getenv("FILTER_BOT_TOKEN") or cfg_filter).strip()
+    main_tok = (os.getenv("TELEGRAM_BOT_TOKEN") or cfg_main).strip()
+
+    candidates = []
+    if filter_tok:
+        candidates.append(("filter_bot", filter_tok))
+    if main_tok and main_tok != filter_tok:
+        candidates.append(("main_bot", main_tok))
+
+    if not candidates:
+        return False, "no_bot_token_configured"
+
+    last_err = "delivery_failed"
+    for label, tok in candidates:
+        ok, detail = await _post_telegram_bot_dm(tok, cid, html_msg)
+        if ok:
+            return True, label
+        last_err = f"{label}: {detail}"
+        logger.warning(f"Telegram DM via {label} failed for chat {cid}: {detail}")
+    return False, last_err
+
+
 async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
     """Sends 1-time confirmation to customer's linked Telegram DM with automatic setup link."""
     db = get_saas_db()
@@ -276,8 +347,9 @@ async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
         f"{next_msg}"
     )
     try:
-        from telegram_bot import send_text_to_chat
-        await send_text_to_chat(tg_cid, msg)
+        ok_tg, tg_reason = await send_saas_telegram_dm(tg_cid, msg)
+        if not ok_tg:
+            logger.debug(f"Could not send activation notice to {tg_cid}: {tg_reason}")
     except Exception as e_tg:
         logger.debug(f"Could not send activation notice to {tg_cid}: {e_tg}")
 

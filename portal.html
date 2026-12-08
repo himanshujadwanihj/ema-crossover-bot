@@ -99,9 +99,12 @@
                 <input id="inp-name" type="text" placeholder="Your Name" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
               </div>
               <div>
-                <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID (Optional — for instant alerts)</label>
-                <input id="inp-tg" type="text" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
-                <p class="text-[11px] text-slate-400 mt-1">Open <b class="text-sky-300">@Alpha_Crypto_SignalBot</b> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID.</p>
+                <div class="flex items-center justify-between gap-2 mb-1">
+                  <label class="block text-xs text-slate-400">Telegram Chat ID <span id="signup-tg-req-badge" class="text-amber-300 font-semibold">(Required for Password Reset OTP &amp; Alerts)</span></label>
+                  <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-[11px] font-bold text-sky-400 hover:text-sky-300 underline whitespace-nowrap">Get Chat ID ↗</a>
+                </div>
+                <input id="inp-tg" type="text" inputmode="numeric" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
+                <p id="signup-tg-note" class="text-[11px] text-slate-400 mt-1">Open <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID &amp; enable instant OTP password resets.</p>
               </div>
             </div>
             <div>
@@ -142,11 +145,14 @@
 
           <!-- Step 1: Request 6-digit OTP & Reset Link -->
           <div id="forgot-step-request" class="space-y-3">
-            <p class="text-xs text-slate-300 leading-relaxed">
-              Enter your registered <b>Email Address</b> or numeric <b>Telegram Chat ID</b>. We'll send a 6-digit reset OTP &amp; direct link via <b>@Alpha_Crypto_SignalBot</b> (if linked) and/or Email.
+            <p id="forgot-channel-note" class="text-xs text-slate-300 leading-relaxed">
+              Enter your registered <b>Email Address</b> or numeric <b>Telegram Chat ID</b>. We'll send a 6-digit reset OTP &amp; direct link via <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> in Telegram (make sure you've tapped <b>Start</b> on the bot first).
             </p>
             <div>
-              <label class="block text-xs text-slate-400 mb-1">Registered Email or Telegram Chat ID</label>
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <label class="block text-xs text-slate-400">Registered Email or Telegram Chat ID</label>
+                <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-[11px] font-semibold text-sky-400 hover:text-sky-300 underline">Open @Alpha_Crypto_SignalBot ↗</a>
+              </div>
               <input id="forgot-identifier" type="text" required placeholder="you@example.com or 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white" />
             </div>
             <div id="forgot-feedback" class="hidden p-2.5 rounded-lg text-xs"></div>
@@ -849,6 +855,7 @@
     let currentUser = null;
     let plansCatalog = {};
     let billingCaps = {};
+    let emailOtpEnabled = false;
     let affiliateCfg = {};
     let appliedCoupon = null; // { code, estimates }
     const urlRefParam = (new URLSearchParams(window.location.search).get('ref') || '').trim();
@@ -938,6 +945,27 @@
       focusAuth('signup', planCode);
     }
 
+    function syncAuthChannelHints() {
+      const inpTg = document.getElementById('inp-tg');
+      if (inpTg) inpTg.required = (authMode === 'signup' && !emailOtpEnabled);
+      const badge = document.getElementById('signup-tg-req-badge');
+      if (badge) {
+        if (emailOtpEnabled) {
+          badge.textContent = '(Optional — for instant alerts & OTP)';
+          badge.className = 'text-slate-400';
+        } else {
+          badge.textContent = '(Required for Password Reset OTP & Alerts)';
+          badge.className = 'text-amber-300 font-semibold';
+        }
+      }
+      const fNote = document.getElementById('forgot-channel-note');
+      if (fNote) {
+        fNote.innerHTML = emailOtpEnabled
+          ? 'Enter your registered <b>Email Address</b> or numeric <b>Telegram Chat ID</b>. We\'ll send a 6-digit reset OTP &amp; direct link via <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> and/or Email.'
+          : 'Enter your registered <b>Email Address</b> or numeric <b>Telegram Chat ID</b>. We\'ll send your 6-digit reset OTP &amp; direct link via <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> in Telegram (tap <b>Start</b> on the bot first so it can DM you).';
+      }
+    }
+
     function switchAuthMode(mode) {
       authMode = mode;
       document.getElementById('signup-fields').classList.toggle('hidden', mode !== 'signup');
@@ -946,6 +974,7 @@
       document.getElementById('auth-tab-signup').className = mode === 'signup' ? 'flex-1 py-2 rounded-lg text-xs font-bold bg-sky-500 text-white' : 'flex-1 py-2 rounded-lg text-xs font-bold text-slate-400';
       const forgotLink = document.getElementById('forgot-password-link');
       if (forgotLink) forgotLink.classList.toggle('hidden', mode !== 'login');
+      syncAuthChannelHints();
     }
 
     async function submitAuth(e) {
@@ -957,8 +986,21 @@
         password: document.getElementById('inp-password').value,
       };
       if (authMode === 'signup') {
+        const tgRaw = (document.getElementById('inp-tg').value || '').trim();
+        if (!emailOtpEnabled && !tgRaw) {
+          errEl.textContent = 'Please enter your numeric Telegram Chat ID so we can send password-reset OTPs & alerts via @Alpha_Crypto_SignalBot (tap "Get Chat ID ↗" above).';
+          errEl.classList.remove('hidden');
+          document.getElementById('inp-tg')?.focus();
+          return;
+        }
+        if (tgRaw && !/^-?\d{5,15}$/.test(tgRaw)) {
+          errEl.textContent = 'Telegram Chat ID must be digits only (e.g. 1010973596 — not @username). Open @Alpha_Crypto_SignalBot and tap Start or /id.';
+          errEl.classList.remove('hidden');
+          document.getElementById('inp-tg')?.focus();
+          return;
+        }
         payload.full_name = document.getElementById('inp-name').value;
-        payload.telegram_chat_id = document.getElementById('inp-tg').value;
+        payload.telegram_chat_id = tgRaw;
         if (urlRefParam) payload.referred_by = urlRefParam;
       }
       const res = await apiFetch(authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login', {
@@ -996,6 +1038,8 @@
       const plansData = await plansRes.json();
       plansCatalog = plansData.plans || {};
       billingCaps = plansData.billing_capabilities || {};
+      emailOtpEnabled = Boolean(plansData.email_otp_enabled);
+      syncAuthChannelHints();
       renderAffiliateBoxes(plansData.affiliate || {});
       renderPublicPlans();
       if (plansData.static_egress_ip) {

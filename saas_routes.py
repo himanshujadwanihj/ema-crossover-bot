@@ -32,6 +32,7 @@ from billing import (
     process_webhook_event,
     verify_checkout_session_status,
     notify_plan_activated_telegram,
+    send_saas_telegram_dm,
 )
 
 logger = logging.getLogger("saas_routes")
@@ -359,6 +360,8 @@ async def api_plans_handler(request: web.Request) -> web.Response:
     return json_ok({
         "plans": public_plans,
         "billing_capabilities": get_billing_capabilities(),
+        "email_otp_enabled": _is_email_delivery_configured(),
+        "telegram_otp_enabled": _is_telegram_delivery_configured(),
         "supported_exchanges": SUPPORTED_EXCHANGES,
         "static_egress_ip": _get_static_egress_ip(),
         "affiliate": db.get_affiliate_config(),
@@ -534,7 +537,7 @@ def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]
         {"key": "vault_encryption", "label": "API Key Vault Encryption", "ok": vault_ok, "detail": "Fernet AES-256 active" if vault_ok else "Using dev fallback key"},
         {"key": "static_ip_proxy", "label": "Dedicated Static Proxy IP", "ok": bool(static_ip and proxy_ok), "detail": f"{static_ip} (Proxy active)" if (static_ip and proxy_ok) else (static_ip or "Missing SHARK_PROXY_URL / STATIC_EGRESS_IP")},
         {"key": "worker_bridge", "label": "Worker -> SaaS Execution Bridge", "ok": bool(admin_secret_ok and live_worker_url_ok and worker_metrics.get("running")), "detail": f"Queue={worker_metrics.get('queue_depth', 0)}, Batches={worker_metrics.get('processed_batches', 0)}, ShieldCycles={worker_metrics.get('shield_cycles', 0)}" if (admin_secret_ok and live_worker_url_ok) else "Set LIVE_WORKER_URL & ADMIN_API_SECRET"},
-        {"key": "telegram_outbound", "label": "Customer Telegram Alerts (DM)", "ok": tg_ok, "detail": f"Main DM={'Ready' if tg_ok else 'Missing'} | Filter Bot={'Ready' if filter_tg_ok else 'Optional'}"},
+        {"key": "telegram_outbound", "label": "Customer Telegram OTP & Alerts (DM)", "ok": bool(filter_tg_ok or tg_ok), "detail": f"@Alpha_Crypto_SignalBot={'Ready' if filter_tg_ok else 'Missing'} | Main Bot={'Ready' if tg_ok else 'Optional'}"},
         {"key": "razorpay_auto", "label": "Razorpay Instant Checkout & Webhook", "ok": bool(razorpay_keys_ok and razorpay_webhook_ok), "detail": "Live UPI/Cards/Webhook active" if (razorpay_keys_ok and razorpay_webhook_ok) else ("Keys set; add RAZORPAY_WEBHOOK_SECRET" if razorpay_keys_ok else "Manual UPI / Coupon active (add RAZORPAY_KEY_ID + SECRET + WEBHOOK_SECRET for instant auto-pay)")},
         {"key": "manual_upi", "label": "Direct UPI Fallback ID", "ok": custom_upi_ok, "detail": upi_id or "Not configured (add MERCHANT_UPI_ID)"},
         {"key": "email_otp", "label": "Email Password-Reset OTP", "ok": email_otp_ok, "detail": "SMTP / Resend active" if email_otp_ok else "Add RESEND_API_KEY or SMTP_* (Telegram OTP fallback active)"},
@@ -1400,6 +1403,10 @@ def _is_email_delivery_configured() -> bool:
     return bool((os.getenv("RESEND_API_KEY") or "").strip() or (os.getenv("SMTP_HOST") or "").strip())
 
 
+def _is_telegram_delivery_configured() -> bool:
+    return bool((os.getenv("FILTER_BOT_TOKEN") or "").strip() or (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip())
+
+
 def _send_smtp_sync(smtp_host: str, smtp_port: int, smtp_user: str, smtp_pass: str, msg) -> None:
     import smtplib
     if smtp_port == 465:
@@ -1475,9 +1482,9 @@ async def _send_password_reset_telegram(
     full_name: str,
     reset_link: str,
     otp_code: str,
-) -> bool:
+) -> Tuple[bool, str]:
     if not tg_chat_id:
-        return False
+        return False, "no_chat_id"
     biz_name = (os.getenv("BUSINESS_NAME") or "AlphaSniper").strip()
     msg = (
         f"🔐 <b>{html.escape(biz_name)} Password Reset</b>\n"
@@ -1489,18 +1496,16 @@ async def _send_password_reset_telegram(
         f"<i>If you didn't request this, ignore this message — your account stays protected.</i>"
     )
     try:
-        from telegram_bot import send_text_to_chat
-        await send_text_to_chat(str(tg_chat_id), msg)
-        return True
+        return await send_saas_telegram_dm(str(tg_chat_id), msg)
     except Exception as e_tg:
         logger.warning(f"Failed sending Telegram password reset OTP to {tg_chat_id}: {e_tg}")
-        return False
+        return False, str(e_tg)
 
 
 async def api_auth_forgot_password(request: web.Request) -> web.Response:
     """
     Issues a persistent DB-backed reset token + 6-digit OTP and delivers it via:
-    - Telegram DM (@Alpha_Crypto_SignalBot) if the user has a linked Telegram Chat ID
+    - Telegram DM (@Alpha_Crypto_SignalBot / fallback Main Bot) if the user has a linked Telegram Chat ID
     - Email (Resend HTTPS API or SMTP) if configured
     """
     rl = _check_rate_limit(request)
@@ -1516,32 +1521,55 @@ async def api_auth_forgot_password(request: web.Request) -> web.Response:
     if not identifier or (not is_email and not is_tg):
         return json_err("Enter your registered Email Address or numeric Telegram Chat ID.", status=400, request=request)
 
+    email_configured = _is_email_delivery_configured()
+    tg_configured = _is_telegram_delivery_configured()
+    if not email_configured and not tg_configured:
+        return json_err(
+            "Password reset delivery is temporarily unavailable (neither Email nor Telegram Bot token is configured on server). Contact Admin.",
+            status=503,
+            request=request,
+        )
+
     db = get_saas_db()
     user = db.resolve_user_by_identifier(identifier)
-    email_configured = _is_email_delivery_configured()
 
     if user and user.get("is_active", 1):
-        raw_token, otp_code = db.create_password_reset(user["id"], ttl_minutes=20)
-        fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
-        scheme = fwd_proto or request.scheme or "https"
-        req_base = f"{scheme}://{request.host}" if request.host else ""
-        base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/") or req_base
-        reset_link = f"{base_url}/portal?reset_token={raw_token}" if base_url else f"/portal?reset_token={raw_token}"
-
         tg_cid = (user.get("telegram_chat_id") or "").strip()
         user_email = (user.get("email") or "").strip().lower()
         sent_channels = []
-        if tg_cid:
-            if await _send_password_reset_telegram(tg_cid, user.get("full_name", ""), reset_link, otp_code):
-                sent_channels.append("telegram")
-        if user_email and email_configured:
-            if await _send_password_reset_email(user_email, user.get("full_name", ""), reset_link, otp_code):
-                sent_channels.append("email")
+        fail_notes = []
+
+        if tg_cid or (user_email and email_configured):
+            raw_token, otp_code = db.create_password_reset(user["id"], ttl_minutes=20)
+            fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+            scheme = fwd_proto or request.scheme or "https"
+            req_base = f"{scheme}://{request.host}" if request.host else ""
+            base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/") or req_base
+            reset_link = f"{base_url}/portal?reset_token={raw_token}" if base_url else f"/portal?reset_token={raw_token}"
+
+            if tg_cid and tg_configured:
+                ok_tg, tg_channel = await _send_password_reset_telegram(tg_cid, user.get("full_name", ""), reset_link, otp_code)
+                if ok_tg:
+                    sent_channels.append(f"telegram:{tg_channel}")
+                else:
+                    fail_notes.append(f"telegram({tg_channel})")
+            elif tg_cid:
+                fail_notes.append("telegram(no_bot_token)")
+
+            if user_email and email_configured:
+                if await _send_password_reset_email(user_email, user.get("full_name", ""), reset_link, otp_code):
+                    sent_channels.append("email")
+                else:
+                    fail_notes.append("email(failed)")
+        else:
+            fail_notes.append("no_linked_telegram_or_email")
+
+        fail_suffix = f" | failed: {', '.join(fail_notes)}" if fail_notes else ""
         db.log_audit(
             user["id"],
             "auth",
             "reset_requested",
-            f"Password reset OTP requested (delivered: {', '.join(sent_channels) or 'none'}). ",
+            f"Password reset OTP requested (delivered: {', '.join(sent_channels) or 'none'}{fail_suffix}).",
         )
 
     if email_configured:
@@ -1551,11 +1579,20 @@ async def api_auth_forgot_password(request: web.Request) -> web.Response:
         )
     else:
         msg = (
-            "If your account has Telegram linked, a 6-digit reset OTP and link have been sent directly to you "
-            "by @Alpha_Crypto_SignalBot in Telegram. Enter the 6-digit code below (valid for 20 min). "
-            "If Telegram is not linked to your account yet, contact Admin via @Alpha_Crypto_SignalBot for a manual reset."
+            "If your account has Telegram linked and you have tapped Start on @Alpha_Crypto_SignalBot, "
+            "a 6-digit reset OTP and direct reset link have been sent to your Telegram DM (valid for 20 min). "
+            "Haven't started @Alpha_Crypto_SignalBot yet? Tap Start on the bot in Telegram first, then request again "
+            "(or contact Admin if Telegram wasn't linked to your account)."
         )
-    return json_ok({"ok": True, "email_configured": email_configured, "message": msg}, request=request)
+    return json_ok(
+        {
+            "ok": True,
+            "email_configured": email_configured,
+            "telegram_configured": tg_configured,
+            "message": msg,
+        },
+        request=request,
+    )
 
 
 async def api_auth_reset_password(request: web.Request) -> web.Response:
