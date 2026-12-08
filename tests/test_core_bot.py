@@ -3551,6 +3551,15 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         self.assertIn("recon-withdrawal-pills", r_anuj.text)
                         self.assertIn("Latest ${closed.length} of ${totalExec} Trades", r_anuj.text)
                         self.assertIn("rawStatus.includes('BREAKEVEN')", r_anuj.text)
+
+                    # 5. Owner Audit Dashboard includes Algo vs Manual comparison tab & /algo-vs-manual route
+                    r_audit_idx = await wd.index_handler(make_mocked_request("GET", "/algo-vs-manual"))
+                    self.assertEqual(r_audit_idx.status, 200)
+                    self.assertIn("tab-algo-vs-manual", r_audit_idx.text)
+                    self.assertIn("avm-live-net-profit", r_audit_idx.text)
+                    self.assertIn("Outperforms Manual Trading", r_audit_idx.text)
+                    app_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
+                    self.assertIn("/algo-vs-manual", app_routes)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 

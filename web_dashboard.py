@@ -1719,6 +1719,7 @@ def setup_web_app() -> web.Application:
     from saas_routes import portal_handler, register_saas_routes
     app.router.add_get("/", portal_handler)
     app.router.add_get("/audit", index_handler)
+    app.router.add_get("/algo-vs-manual", index_handler)
     app.router.add_get("/backtest", index_handler)
     app.router.add_get("/presentation", index_handler)
     app.router.add_get("/index.html", index_handler)
