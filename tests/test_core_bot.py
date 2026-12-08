@@ -3388,5 +3388,45 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("/algo-vs-manual", w_routes)
 
 
+class TestWorkerSaasFanoutBridge(unittest.IsolatedAsyncioTestCase):
+    async def test_schedule_saas_fanout_bridge_posts_when_configured(self):
+        import os
+        import main as bot_main
+        from unittest.mock import patch, MagicMock
+
+        cands = [{"symbol": "ETHUSDT", "signal": "SELL", "entry": 3500.0, "sl": 3560.0, "tp1": 3420.0, "tp2": 3340.0, "extra_ignored": object()}]
+        captured = {}
+
+        class _FakeResp:
+            status = 200
+            async def text(self):
+                return '{"ok": true}'
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSession:
+            def post(self, url, json=None, headers=None, timeout=None):
+                captured["url"] = url
+                captured["json"] = json
+                captured["headers"] = headers
+                return _FakeResp()
+
+        with patch.dict(os.environ, {"SAAS_FANOUT_WEBHOOK_URL": "", "ADMIN_API_SECRET": "sec_123"}):
+            self.assertIsNone(bot_main.schedule_saas_fanout_bridge(_FakeSession(), cands, {"active": False}))
+
+        with patch.dict(os.environ, {"SAAS_FANOUT_WEBHOOK_URL": "https://alphasniper.up.railway.app/api/internal/saas-fanout", "ADMIN_API_SECRET": "sec_123"}):
+            task = bot_main.schedule_saas_fanout_bridge(_FakeSession(), cands, {"active": True, "direction": "SELL"})
+            self.assertIsNotNone(task)
+            res = await task
+            self.assertTrue(res)
+            self.assertEqual(captured["url"], "https://alphasniper.up.railway.app/api/internal/saas-fanout")
+            self.assertEqual(captured["headers"]["Authorization"], "Bearer sec_123")
+            self.assertEqual(captured["json"]["shock_ctx"], {"active": True, "direction": "SELL"})
+            self.assertNotIn("extra_ignored", captured["json"]["candidates"][0])
+            self.assertEqual(captured["json"]["candidates"][0]["symbol"], "ETHUSDT")
+
+
 if __name__ == "__main__":
     unittest.main()

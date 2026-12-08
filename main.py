@@ -5,6 +5,7 @@ import logging
 import os
 import time
 import warnings
+from typing import Optional
 # BUG #12 FIX: Suppress pandas/yfinance FutureWarning spam that clutters Railway logs
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning if hasattr(pd.errors, 'PerformanceWarning') else FutureWarning)
@@ -1895,6 +1896,48 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
     except Exception as e_ntf:
         logger.error(f"Error dispatching rejection notice for {symbol}: {e_ntf}", exc_info=True)
 
+_SAAS_CAND_FIELDS = (
+    "symbol", "signal", "entry", "sl", "tp1", "tp2", "aligned_count",
+    "adx", "is_runaway_chase", "is_special", "unique_key", "candle_ts",
+    "quality_score", "auto_be_r", "atr_pct", "limit_expire_mins",
+)
+
+
+def _serialize_saas_candidate(cand: dict) -> dict:
+    return {k: cand[k] for k in _SAAS_CAND_FIELDS if k in cand}
+
+
+async def _post_saas_fanout_async(session: aiohttp.ClientSession, url: str, secret: str, payload: dict) -> bool:
+    try:
+        async with session.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as resp:
+            if resp.status >= 400:
+                body = (await resp.text())[:200]
+                logger.warning(f"SaaS fanout bridge HTTP {resp.status}: {body}")
+                return False
+            return True
+    except Exception as e_fn:
+        logger.warning(f"SaaS fanout bridge error: {e_fn}")
+        return False
+
+
+def schedule_saas_fanout_bridge(session: aiohttp.ClientSession, top_candidates: list, shock_ctx: Optional[dict] = None) -> Optional[asyncio.Task]:
+    """Non-blocking fire-and-forget bridge forwarding ranked candidates to alphasniper-web SaaS tenants."""
+    url = (os.getenv("SAAS_FANOUT_WEBHOOK_URL") or "").strip()
+    secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not url or not secret or not top_candidates or session is None:
+        return None
+    payload = {
+        "candidates": [_serialize_saas_candidate(c) for c in top_candidates if isinstance(c, dict)],
+        "shock_ctx": dict(shock_ctx or {}),
+    }
+    return asyncio.create_task(_post_saas_fanout_async(session, url, secret, payload))
+
+
 async def main_loop():
     validate_config()
     from state import clear_all_pending_backlogs
@@ -2557,6 +2600,7 @@ async def main_loop():
                                 
                                 # USER DIRECTIVE: Portfolio cap removed completely — execute ALL eligible setups without limit
                                 top_candidates = eligible_candidates
+                                schedule_saas_fanout_bridge(session, top_candidates, shock_ctx=shock_ctx)
                                 logger.info(f"🏆 ALL {len(top_candidates)} ELIGIBLE SETUP(S) SELECTED FOR SHARK EXECUTION (No portfolio cap).")
                                 batch_submitted_by_dir = {"BUY": [], "SELL": []}
                                 batch_touched_shark_syms = set()
