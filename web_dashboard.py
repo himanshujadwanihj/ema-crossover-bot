@@ -1510,14 +1510,22 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
         }, status=500)
 
 
-async def api_admin_ledger_handler(request: web.Request) -> web.Response:
-    """Updates an account's base capital or bank withdrawal ledger (strictly ADMIN_API_SECRET Bearer auth)."""
+def _check_admin_bearer_secret(request: web.Request) -> web.Response:
+    """Validates strict Bearer ADMIN_API_SECRET on internal admin endpoints."""
     admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
     if not admin_secret:
         return web.json_response({"error": "ADMIN_API_SECRET not configured"}, status=503)
     auth_hdr = (request.headers.get("Authorization") or "").strip()
     if not (auth_hdr.startswith("Bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret)):
         return web.json_response({"error": "Unauthorized"}, status=401)
+    return None
+
+
+async def api_admin_ledger_handler(request: web.Request) -> web.Response:
+    """Updates an account's base capital or bank withdrawal ledger (strictly ADMIN_API_SECRET Bearer auth)."""
+    err_resp = _check_admin_bearer_secret(request)
+    if err_resp is not None:
+        return err_resp
     try:
         body = await request.json()
     except Exception:
@@ -1540,6 +1548,37 @@ async def api_admin_ledger_handler(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "ledger": summary})
 
 
+async def api_admin_shark_transactions_handler(request: web.Request) -> web.Response:
+    """Queries official Shark wallet & /v1/user-data/transaction-history for an account (ADMIN_API_SECRET auth)."""
+    err_resp = _check_admin_bearer_secret(request)
+    if err_resp is not None:
+        return err_resp
+    from executor import executor
+    acc_param = request.query.get("account") or request.query.get("acc") or "2"
+    target_acc = executor.get_account(acc_param) or executor.primary
+    if not target_acc or not target_acc.is_configured():
+        return web.json_response({"error": "Target account not configured"}, status=404)
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+        st_f, r_fut = await target_acc.shark_get(s, "/v1/wallet/futures-wallet/details")
+        st_fn, r_fund = await target_acc.shark_get(s, "/v1/wallet/funding-wallet/details")
+        st_tx, r_tx = await target_acc.shark_get(s, "/v1/user-data/transaction-history")
+        st_tx_inr, r_tx_inr = await target_acc.shark_get(s, "/v1/user-data/transaction-history", {"marginAsset": "INR"})
+        st_th, r_th = await target_acc.shark_get(s, "/v1/user-data/trade-history")
+
+    return web.json_response({
+        "account": target_acc.name,
+        "ledger_acc_id": _resolve_ledger_account_id(target_acc, executor),
+        "futures_wallet": {"status": st_f, "data": r_fut},
+        "funding_wallet": {"status": st_fn, "data": r_fund},
+        "transaction_history": {"status": st_tx, "count": len(r_tx) if isinstance(r_tx, list) else None, "data": r_tx},
+        "transaction_history_inr": {"status": st_tx_inr, "count": len(r_tx_inr) if isinstance(r_tx_inr, list) else None, "data": r_tx_inr},
+        "trade_history_count": len(r_th) if isinstance(r_th, list) else None,
+        "trade_history_sample": r_th[:5] if isinstance(r_th, list) else r_th,
+        "ledger_summary": get_all_ledger_summaries().get(_resolve_ledger_account_id(target_acc, executor)),
+    })
+
+
 def setup_web_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", index_handler)
@@ -1555,6 +1594,7 @@ def setup_web_app() -> web.Application:
     app.router.add_get("/api/sync-positions", api_sync_positions_handler)
     app.router.add_get("/api/paper-history", api_paper_history_handler)
     app.router.add_post("/api/admin/ledger", api_admin_ledger_handler)
+    app.router.add_get("/api/admin/shark-transactions", api_admin_shark_transactions_handler)
     app.router.add_get("/health", health_handler)
     app.router.add_get("/ip", ip_handler)
     app.router.add_get("/api/ip", ip_handler)
