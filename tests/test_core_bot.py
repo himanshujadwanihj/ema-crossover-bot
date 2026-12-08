@@ -3319,5 +3319,105 @@ class TestSaaSCouponSystem(unittest.IsolatedAsyncioTestCase):
                 sdb._saas_db_singleton = orig_singleton
 
 
+class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
+    async def test_api_live_stats_proxies_worker_when_unconfigured_and_caches(self):
+        import json
+        import time as _time
+        import web_dashboard as wd
+        from executor import executor
+        from aiohttp.test_utils import make_mocked_request
+
+        live_payload = {
+            "status": "online",
+            "mode": "REAL LIVE TRADING (SHARK EXCHANGE)",
+            "wallet": {"balance_inr": 48460.82, "initial_capital_inr": 50000.0, "bank_withdrawn_inr": 5365.0},
+            "account": {"id": 1, "name": "Main_Account", "all_accounts": [{"id": 1, "name": "Main_Account"}, {"id": 2, "name": "Anuj Sharma"}]},
+        }
+        acc2_payload = {
+            "status": "online",
+            "mode": "REAL LIVE TRADING (SHARK EXCHANGE)",
+            "wallet": {"balance_inr": 49611.4, "initial_capital_inr": 50000.0, "bank_withdrawn_inr": 0.0},
+            "account": {"id": 2, "name": "Anuj Sharma"},
+        }
+        calls = []
+        fail_upstream = [False]
+
+        class _FakeProxyResp:
+            def __init__(self, payload, status=200):
+                self._payload = payload
+                self.status = status
+            async def json(self):
+                return self._payload
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeClientSession:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def get(self, url, params=None, headers=None):
+                calls.append((url, dict(params or {})))
+                if fail_upstream[0]:
+                    return _FakeProxyResp({}, 503)
+                if (params or {}).get("account") == "2":
+                    return _FakeProxyResp(acc2_payload, 200)
+                return _FakeProxyResp(live_payload, 200)
+
+        wd._worker_proxy_cache.clear()
+        orig_configured = executor.is_configured
+        try:
+            executor.is_configured = lambda: False
+            with patch.dict(os.environ, {"LIVE_WORKER_URL": "https://worker.example.test", "ADMIN_API_SECRET": "topsecret"}):
+                with patch.object(wd.aiohttp, "ClientSession", _FakeClientSession):
+                    # 1. Fail when cold -> returns 502 offline (never fake paper wallet)
+                    fail_upstream[0] = True
+                    resp_cold = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                    self.assertEqual(resp_cold.status, 502)
+                    self.assertEqual(json.loads(resp_cold.text)["status"], "offline")
+
+                    # 2. Public /api/live-stats proxies live worker stats and caches
+                    fail_upstream[0] = False
+                    resp1 = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                    self.assertEqual(resp1.status, 200)
+                    d1 = json.loads(resp1.text)
+                    self.assertEqual(d1["mode"], "REAL LIVE TRADING (SHARK EXCHANGE)")
+                    self.assertEqual(d1["wallet"]["bank_withdrawn_inr"], 5365.0)
+
+                    # Second call hits 25s cache
+                    calls_before = len(calls)
+                    resp2 = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                    self.assertEqual(resp2.status, 200)
+                    self.assertEqual(len(calls), calls_before)
+
+                    # Stale cache fallback if fresh window expires and worker hiccups
+                    wd._worker_proxy_cache["default:adm"] = (_time.time() - 40.0, live_payload)
+                    fail_upstream[0] = True
+                    resp_stale = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                    self.assertEqual(resp_stale.status, 200)
+                    self.assertTrue(json.loads(resp_stale.text).get("stale_cache"))
+
+                    # 3. Unauthenticated ?account=2 remains protected (401), admin succeeds
+                    fail_upstream[0] = False
+                    resp_unauth = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats?account=2"))
+                    self.assertEqual(resp_unauth.status, 401)
+
+                    req_adm = make_mocked_request(
+                        "GET", "/api/live-stats?account=2", headers={"Authorization": "Bearer topsecret"}
+                    )
+                    resp_adm = await wd.api_live_stats_handler(req_adm)
+                    self.assertEqual(resp_adm.status, 200)
+                    d_adm = json.loads(resp_adm.text)
+                    self.assertEqual(d_adm["account"]["id"], 2)
+                    self.assertEqual(calls[-1][1], {"account": "2"})
+        finally:
+            executor.is_configured = orig_configured
+            wd._worker_proxy_cache.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

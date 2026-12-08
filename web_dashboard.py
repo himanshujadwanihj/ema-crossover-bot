@@ -213,6 +213,53 @@ _last_real_stats_cache = {}
 _last_real_stats_time = 0
 _live_px_cache = {}
 _closed_pagination_cache = {}
+_worker_proxy_cache = {}
+
+
+async def _fetch_worker_live_stats_async(account_param: str = None, isolated: bool = False) -> tuple:
+    """Fetches live Shark Exchange dashboard payload from LIVE_WORKER_URL with 25s cache and stale fallback."""
+    worker_base = (
+        os.getenv("LIVE_WORKER_URL")
+        or "https://worker-production-e82be7c6.up.railway.app"
+    ).strip().rstrip("/")
+    if not worker_base:
+        return None, 503
+
+    acc_str = str(account_param or "").strip()
+    cache_key = f"{acc_str or 'default'}:{'iso' if isolated else 'adm'}"
+    now_t = time.time()
+    cached_entry = _worker_proxy_cache.get(cache_key)
+    if cached_entry and (now_t - cached_entry[0]) < 25.0:
+        return cached_entry[1], 200
+
+    params = {}
+    if acc_str:
+        params["account"] = acc_str
+    if isolated:
+        params["isolated"] = "1"
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
+            async with s.get(
+                f"{worker_base}/api/live-stats",
+                params=params or None,
+                headers={"User-Agent": "AlphaSniper-Web-Audit-Proxy/1.0"},
+            ) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    if isinstance(payload, dict) and payload.get("wallet") is not None:
+                        _worker_proxy_cache[cache_key] = (time.time(), payload)
+                        return payload, 200
+                logger.warning(f"Worker /api/live-stats returned status={resp.status}")
+    except Exception as e:
+        logger.warning(f"Worker /api/live-stats proxy error: {e}")
+
+    if cached_entry and (now_t - cached_entry[0]) < 600.0:
+        stale_payload = dict(cached_entry[1])
+        stale_payload["stale_cache"] = True
+        return stale_payload, 200
+
+    return None, 502
 
 LEDGER_FILE = (
     "/data/shark_accounting_ledger.json"
@@ -1055,8 +1102,10 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
     if account_param:
         auth_u = get_auth_user(request)
         if not auth_u:
-            _, err_resp = require_admin(request)
-            return err_resp
+            adm_u, err_resp = require_admin(request)
+            if err_resp is not None:
+                return err_resp
+            auth_u = adm_u
         acc_num = str(account_param).strip()
         allowed_legacy = (os.getenv(f"SHARK_ACC{acc_num}_CHAT_ID") or "").strip() if acc_num.isdigit() and int(acc_num) >= 2 else ""
         is_acc_owner = bool(
@@ -1068,10 +1117,16 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
 
     from config import PAPER_TRADING_ENABLED
     from executor import executor
+    status_code = 200
     if not PAPER_TRADING_ENABLED and executor.is_configured():
-        import aiohttp
         async with aiohttp.ClientSession() as s:
             data = await get_real_live_dashboard_payload_async(s, account_identifier=account_param, isolated=isolated)
+    elif not PAPER_TRADING_ENABLED:
+        data, status_code = await _fetch_worker_live_stats_async(
+            account_param=account_param, isolated=isolated
+        )
+        if data is None:
+            data = {"status": "offline", "error": "Live worker stats temporarily unreachable"}
     else:
         data = get_live_performance_payload()
 
@@ -1081,7 +1136,7 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Cache-Control": "no-cache, no-store, must-revalidate"
     }
-    return web.json_response(data, headers=headers)
+    return web.json_response(data, status=status_code, headers=headers)
 
 
 async def index_handler(request: web.Request) -> web.Response:

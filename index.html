@@ -87,6 +87,10 @@
           <div class="text-xs text-slate-400">Target Asset Universe: <span class="text-white font-medium">Top 25 Crypto + Commodities (Gold, NatGas, Crude, Silver)</span></div>
           <div class="text-xs text-slate-400">Sizing Model: <span class="text-emerald-400 font-mono font-medium">4.0% Dynamic Free Margin</span></div>
           <div class="text-xs text-slate-400">Leverage: <span class="text-sky-400 font-mono font-medium">10x Isolated (Capped)</span></div>
+          <div id="saas-quick-links" class="flex flex-wrap items-center gap-2 pt-1">
+            <a id="link-saas-home" href="https://alphasniper.up.railway.app/" class="px-3 py-1 rounded-lg text-xs font-bold bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40 transition">🌐 SaaS Website &amp; Portal</a>
+            <a id="link-saas-admin" href="https://alphasniper.up.railway.app/admin" class="px-3 py-1 rounded-lg text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition">👑 Admin Control</a>
+          </div>
         </div>
       </div>
     </div>
@@ -1965,6 +1969,10 @@
     async function fetchLiveStats(isManual = false) {
       const btn = document.getElementById('btn-refresh-live');
       if (btn) btn.innerText = 'Syncing...';
+      const tsEl = document.getElementById('live-sync-timestamp');
+      if (tsEl && !tsEl.dataset.syncedOnce) {
+        tsEl.innerText = 'Syncing live Shark Exchange ledger...';
+      }
 
       const accQ = activeAccountId ? `?account=${encodeURIComponent(activeAccountId)}` : '';
       const host = (window.location.hostname || '').toLowerCase();
@@ -1978,8 +1986,13 @@
         try {
           const resp = await fetch(ep, { cache: 'no-store' });
           if (resp.ok) {
-            data = await resp.json();
-            break;
+            const candidate = await resp.json();
+            const isRealLive = candidate && String(candidate.mode || '').toUpperCase().includes('REAL LIVE');
+            const isLast = (ep === endpoints[endpoints.length - 1]);
+            if (candidate && (isRealLive || isLast)) {
+              data = candidate;
+              break;
+            }
           }
         } catch (e) {}
       }
@@ -1987,6 +2000,7 @@
       if (btn) btn.innerHTML = '<span>🔄</span> Refresh Now';
 
       if (data) {
+        if (tsEl) tsEl.dataset.syncedOnce = '1';
         countdownSecs = 3600;
         const accMeta = data.account || {};
         const accList = accMeta.all_accounts || [];
@@ -1997,6 +2011,8 @@
           sel.classList.remove('hidden');
         }
         renderLiveDashboard(data);
+      } else if (tsEl && !tsEl.dataset.syncedOnce) {
+        tsEl.innerText = 'Unable to sync right now — click Refresh Now';
       }
     }
 
@@ -2288,6 +2304,16 @@
 
     // Initialize countdown & auto-fetch on DOM ready
     document.addEventListener('DOMContentLoaded', () => {
+      const host = (window.location.hostname || '').toLowerCase();
+      const homeLink = document.getElementById('link-saas-home');
+      const adminLink = document.getElementById('link-saas-admin');
+      if (host && !host.includes('worker-production') && !host.includes('github.io')) {
+        if (homeLink) {
+          homeLink.href = '/';
+          homeLink.innerHTML = '← Back to Website / Portal';
+        }
+        if (adminLink) adminLink.href = '/admin';
+      }
       startLiveCountdown();
       fetchLiveStats();
     });
