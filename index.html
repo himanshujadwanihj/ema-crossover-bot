@@ -1914,7 +1914,7 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">1. Emotion &amp; Revenge Trading</td>
                 <td class="py-3 px-3 text-slate-300">After 2–3 losses, traders increase leverage/lot size to "recover fast", causing tilted drawdown spirals.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5-SL Daily Circuit Breaker</span> locks new entries until 12:00 AM IST midnight automatically.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5 Consecutive-SL Circuit Breaker</span> automatically pauses new entries for 60 minutes (resets cleanly on any win/BE).</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">2. Position Sizing Discipline</td>
@@ -1929,22 +1929,22 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">4. Letting Winners Turn Red</td>
                 <td class="py-3 px-3 text-slate-300">Exiting at +0.4R out of fear, or refusing to book at target and watching +1.4R reverse into a full -1R stop-loss.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Fee-Buffered Auto-BE (Entry ± 0.12% CTC)</strong> arms at +0.90R (1.5R) / +1.15R (2.2R Runaway) / +0.50R Overnight, and books 100% profit at Target.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Fee-Buffered Auto-BE (Entry ± 0.12% CTC)</strong> arms at +0.90R (1.5R), +1.15R (&ge;2.0R), +1.20R (BTC/ETH 1H) or +0.50R Overnight (Commodities &amp; ETH 15M Squeeze exempt), and books 100% profit at Target.</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">5. Entry Price &amp; FOMO</td>
                 <td class="py-3 px-3 text-slate-300">Market-buying green candle spikes after breakout already moved, paying maximum taker fees &amp; getting wicked out.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Patient Retest Limit Entries</strong> with automatic 30-min (45m ETH 15M) unfilled cancellation guard—zero loss if price runs away without pullback.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Patient Retest Limit Entries</strong> with automatic 30-min (45m ETH 15M Squeeze) unfilled cancellation guard—zero loss if price runs away without pullback.</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
-                <td class="py-3 px-3 font-bold text-white">6. 24×7 Global Market Coverage</td>
-                <td class="py-3 px-3 text-slate-300">Humans sleep, work, or miss London/NY overlap moves; overnight open trades cause anxiety or morning liquidations.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">24/7 algorithmic surveillance</strong> across Top 25 Crypto + XAU/XAG/CL/NATGAS with dedicated Night Shield (+0.50R BE protection during 12:30–05:30 IST).</td>
+                <td class="py-3 px-3 font-bold text-white">6. Sleep &amp; Overnight Protection</td>
+                <td class="py-3 px-3 text-slate-300">Humans sleep, work, or wake up to overnight liquidation spikes because positions stay unmonitored.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">24/7 SL/TP &amp; Bracket Monitoring</strong> across Top 25 Crypto + XAU/XAG/CL/NATGAS, with Night Maintenance Pause (12:30–05:30 IST new entries paused) &amp; +0.50R Overnight BE lock on open trades.</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">7. Volatility &amp; Squeeze Traps</td>
                 <td class="py-3 px-3 text-slate-300">Shorting overcrowded lows right into a short-squeeze, or buying alts while BTC dumps violently.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">±1.8% BTC Shock Gate + Funding Squeeze Shield</strong> + 7-dimension Multi-Factor AI Quality gate (60–72/100) before order placement.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">BTC Shock Shield (&ge;1.5% 15m body / &ge;2.2% range / &ge;2.2% 1H)</strong> + Funding Squeeze Shield + Multi-Factor AI Quality gate (60–72/100; &gt;77 override).</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">8. Correlated Portfolio Risk</td>
@@ -1971,13 +1971,13 @@
         <div class="glass-card rounded-2xl p-5 border-t-4 border-t-rose-500 space-y-2">
           <div class="flex items-center justify-between">
             <h4 class="text-sm font-extrabold text-white">🔥 Trap #1: The Manual Revenge Spiral</h4>
-            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-SL Circuit Breaker</span>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-Consecutive-SL 60m Cooldown</span>
           </div>
           <p class="text-xs text-slate-300 leading-relaxed">
             <strong class="text-rose-300">Manual Failure:</strong> After two quick stop-outs on choppy CPI/news days, a human trader doubles position size to break even by evening—wiping 3 weeks of steady gains in one session.
           </p>
           <p class="text-xs text-emerald-300/90 leading-relaxed">
-            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 stop-losses in a day automatically triggers cooldown until 12:00 AM IST midnight.
+            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 consecutive stop-losses automatically triggers a 60-minute execution pause (resetting on any win or breakeven).
           </p>
         </div>
 
@@ -2003,7 +2003,7 @@
             <strong class="text-rose-300">Manual Failure:</strong> Checking charts at 3 AM, sleeping without stop-losses, or waking up to surprise overnight Asian/US volatility spikes.
           </p>
           <p class="text-xs text-emerald-300/90 leading-relaxed">
-            <strong>AlphaSniper Rule:</strong> Every trade carries exchange-resting SL + TP orders, tightens BE trigger to +0.50R during Night Pause (12:30–05:30 IST), and blocks low-conviction overnight chop.
+            <strong>AlphaSniper Rule:</strong> Every open trade carries exchange-resting SL + TP orders, tightens BE trigger to +0.50R during Night Maintenance Pause (12:30–05:30 IST), and blocks new entries overnight.
           </p>
         </div>
 
