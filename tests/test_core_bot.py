@@ -3167,6 +3167,7 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             "SHARK_ACC6_API_KEY": "key_6_1234567890",
             "SHARK_ACC6_API_SECRET": "sec_6_1234567890",
             "SHARK_ACC6_CHAT_ID": "6060606060",
+            "SHARK_NEW_ACCS_PROXY_URL": "http://u:p@198.23.243.226:6361",
         }
         with patch.object(cfg, "SHARK_ACC1_API_KEY", ""), patch.object(cfg, "SHARK_ACC1_API_SECRET", ""), \
              patch.object(cfg, "SHARK_ACC2_API_KEY", ""), patch.object(cfg, "SHARK_ACC2_API_SECRET", ""), \
@@ -3176,6 +3177,10 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             self.assertEqual([a["id"] for a in accs], [1, 2, 3, 4, 5, 6])
             self.assertEqual(accs[2]["name"], "Rahul Verma")
             self.assertEqual(accs[5]["name"], "Vikram Rao")
+            self.assertIsNone(accs[0]["proxy_url"])
+            self.assertIsNone(accs[1]["proxy_url"])
+            for idx_p in range(2, 6):
+                self.assertEqual(accs[idx_p]["proxy_url"], "http://u:p@198.23.243.226:6361")
 
         orig_accounts = list(executor.accounts)
         try:

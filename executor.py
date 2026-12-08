@@ -3814,6 +3814,7 @@ class MultiAccountExecutor:
                     api_key=cfg.get("api_key"),
                     api_secret=cfg.get("api_secret"),
                     telegram_chat_id=cfg.get("telegram_chat_id"),
+                    proxy_url=cfg.get("proxy_url"),
                 )
                 for i, cfg in enumerate(get_shark_accounts())
             ]

@@ -61,17 +61,26 @@ def get_shark_accounts() -> list:
     accounts = []
     g = globals()
     default_chat = str(os.getenv("SHARK_ACC1_CHAT_ID") or g.get("SHARK_ACC1_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or TELEGRAM_CHAT_ID or "").strip()
+    new_accs_proxy = (os.getenv("SHARK_NEW_ACCS_PROXY_URL") or "").strip()
     for idx in range(1, 11):
         if idx == 1:
             api_key = (os.getenv("SHARK_ACC1_API_KEY") or os.getenv("SHARK_API_KEY") or g.get("SHARK_ACC1_API_KEY") or "").strip()
             api_secret = (os.getenv("SHARK_ACC1_API_SECRET") or os.getenv("SHARK_API_SECRET") or g.get("SHARK_ACC1_API_SECRET") or "").strip()
             name = (os.getenv("SHARK_ACC1_NAME") or g.get("SHARK_ACC1_NAME") or "Main_Account").strip()
             chat_id = default_chat
+            proxy_url = (os.getenv("SHARK_ACC1_PROXY_URL") or "").strip() or None
+        elif idx == 2:
+            api_key = (os.getenv("SHARK_ACC2_API_KEY") or g.get("SHARK_ACC2_API_KEY") or "").strip()
+            api_secret = (os.getenv("SHARK_ACC2_API_SECRET") or g.get("SHARK_ACC2_API_SECRET") or "").strip()
+            name = (os.getenv("SHARK_ACC2_NAME") or g.get("SHARK_ACC2_NAME") or "Account_2").strip()
+            chat_id = str(os.getenv("SHARK_ACC2_CHAT_ID") or g.get("SHARK_ACC2_CHAT_ID") or default_chat).strip()
+            proxy_url = (os.getenv("SHARK_ACC2_PROXY_URL") or "").strip() or None
         else:
             api_key = (os.getenv(f"SHARK_ACC{idx}_API_KEY") or g.get(f"SHARK_ACC{idx}_API_KEY") or "").strip()
             api_secret = (os.getenv(f"SHARK_ACC{idx}_API_SECRET") or g.get(f"SHARK_ACC{idx}_API_SECRET") or "").strip()
             name = (os.getenv(f"SHARK_ACC{idx}_NAME") or g.get(f"SHARK_ACC{idx}_NAME") or f"Account_{idx}").strip()
             chat_id = str(os.getenv(f"SHARK_ACC{idx}_CHAT_ID") or g.get(f"SHARK_ACC{idx}_CHAT_ID") or default_chat).strip()
+            proxy_url = (os.getenv(f"SHARK_ACC{idx}_PROXY_URL") or new_accs_proxy or "").strip() or None
         if api_key and api_secret and len(api_key) > 10:
             accounts.append({
                 "id": idx,
@@ -79,6 +88,7 @@ def get_shark_accounts() -> list:
                 "api_key": api_key,
                 "api_secret": api_secret,
                 "telegram_chat_id": chat_id,
+                "proxy_url": proxy_url,
                 "leverage": AUTO_TRADE_LEVERAGE,
                 "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT,
             })

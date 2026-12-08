@@ -1202,9 +1202,12 @@ async def api_test_account_handler(request: web.Request) -> web.Response:
         st_w, resp_w = await acc.shark_get(s, "/v1/wallet/futures-wallet/details")
         st_p, resp_p = await acc.shark_get(s, "/v1/positions/OPEN")
         st_f, resp_f = await acc.shark_get(s, "/v1/wallet/funding-wallet/details")
+        prx = getattr(acc, "proxy_url", None) or getattr(getattr(acc, "adapter", None), "proxy_url", None)
+        exit_mode = ("proxy (" + prx.split("@")[-1] + ")") if prx else "direct_railway"
         return web.json_response({
             "account_name": acc.name,
             "api_key_prefix": acc.api_key[:6] + "..." if acc.api_key else None,
+            "exit_ip_mode": exit_mode,
             "futures_wallet": {"status": st_w, "response": resp_w},
             "funding_wallet": {"status": st_f, "response": resp_f},
             "open_positions": {"status": st_p, "response": resp_p}
