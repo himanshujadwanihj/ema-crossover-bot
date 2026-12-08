@@ -1914,7 +1914,7 @@ async def main_loop():
         await site.start()
         logger.info(f"🚀 AlphaSniper SaaS Website online on port {port_env}!")
         async with aiohttp.ClientSession() as session:
-            signal_worker.ensure_started(session)
+            signal_worker.ensure_started(session, enable_shield=True)
             try:
                 while True:
                     await asyncio.sleep(60)

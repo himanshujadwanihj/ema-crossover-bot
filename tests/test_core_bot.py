@@ -3564,5 +3564,109 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                 sdb._saas_db_singleton = orig_singleton
 
 
+class TestSaaSActivationControlsAndBridge(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_controls_manual_upi_approve_timeout_resilience_and_internal_bridge(self):
+        import os
+        import json
+        import asyncio
+        import tempfile
+        from unittest.mock import patch, AsyncMock
+        from aiohttp.test_utils import make_mocked_request
+        import saas_db as sdb
+        import saas_routes
+        import saas_worker
+        from saas_security import create_access_token
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "saas_bridge.db")
+            store = sdb.SaaSStore(db_path=db_path)
+            orig_singleton = sdb._saas_db_singleton
+            orig_cache = dict(saas_routes._worker_admin_overview_cache)
+            sdb._saas_db_singleton = store
+            saas_routes._worker_admin_overview_cache.clear()
+            saas_routes._worker_admin_overview_cache.update({"ts": 0.0, "accounts": []})
+            try:
+                adm = store.ensure_admin_user("adm_ctrl@test.local", "AdminPass123!")
+                tok_adm = create_access_token(adm["id"], role="admin")
+                u = store.create_user("buyer@test.local", "BuyerPass123!", full_name="Buyer", telegram_chat_id="88990011")
+                tok_u = create_access_token(u["id"], role="customer")
+                acc = store.upsert_exchange_account(u["id"], "shark_key_alpha_123", "shark_sec_alpha_123", label="Buyer Shark", bot_enabled=True)
+
+                # 1. Manual UPI checkout fallback creates pending session & admin 1-click approve activates + counts revenue
+                with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "", "RAZORPAY_KEY_SECRET": "", "MERCHANT_UPI_ID": "owner@okaxis", "ADMIN_API_SECRET": "bridge_sec_999"}):
+                    req_chk = make_mocked_request("POST", "/api/billing/checkout", headers={"Authorization": f"Bearer {tok_u}"})
+                    req_chk.json = AsyncMock(return_value={"plan_code": "autotrade_monthly", "provider": "razorpay"})
+                    r_chk = await saas_routes.api_billing_checkout(req_chk)
+                    self.assertEqual(r_chk.status, 200)
+                    d_chk = json.loads(r_chk.text)
+                    self.assertEqual(d_chk["mode"], "manual_fallback")
+                    ref_id = d_chk["reference_id"]
+                    self.assertTrue(ref_id.startswith("upi_"))
+
+                    with patch("saas_routes.notify_plan_activated_telegram", AsyncMock()) as mock_tg:
+                        req_app = make_mocked_request("POST", f"/api/admin/checkouts/{ref_id}/approve", headers={"Authorization": f"Bearer {tok_adm}"})
+                        req_app.match_info["ref"] = ref_id
+                        r_app = await saas_routes.api_admin_approve_checkout(req_app)
+                        self.assertEqual(r_app.status, 200)
+                        d_app = json.loads(r_app.text)
+                        self.assertTrue(d_app["entitlements"]["has_autotrade"])
+                        mock_tg.assert_awaited_once()
+
+                    # 2. Toggle customer account bot on/off & revoke subscription
+                    req_tog = make_mocked_request("POST", f"/api/admin/accounts/{acc['id']}/toggle", headers={"Authorization": f"Bearer {tok_adm}"})
+                    req_tog.match_info["id"] = str(acc["id"])
+                    req_tog.json = AsyncMock(return_value={"bot_enabled": False})
+                    r_tog = await saas_routes.api_admin_account_toggle(req_tog)
+                    self.assertEqual(r_tog.status, 200)
+                    self.assertFalse(bool(json.loads(r_tog.text)["account"]["bot_enabled"]))
+
+                    req_rev = make_mocked_request("POST", "/api/admin/subscriptions/revoke", headers={"Authorization": f"Bearer {tok_adm}"})
+                    req_rev.json = AsyncMock(return_value={"user_id": u["id"]})
+                    r_rev = await saas_routes.api_admin_revoke_subscription(req_rev)
+                    self.assertEqual(r_rev.status, 200)
+                    self.assertFalse(json.loads(r_rev.text)["entitlements"]["has_autotrade"])
+
+                    # 3. Admin overview returns fast fallback + readiness + revenue even if worker times out!
+                    import web_dashboard as wd
+                    with patch.object(wd, "_fetch_worker_live_stats_async", AsyncMock(side_effect=asyncio.TimeoutError())):
+                        r_ov = await saas_routes.api_admin_overview(make_mocked_request("GET", "/api/admin/overview", headers={"Authorization": f"Bearer {tok_adm}"}))
+                        self.assertEqual(r_ov.status, 200)
+                        d_ov = json.loads(r_ov.text)
+                        self.assertIn("readiness", d_ov)
+                        self.assertEqual(d_ov["revenue_summary"]["total_collected_inr"], 1800.0)
+                        self.assertEqual(d_ov["revenue_summary"]["paid_checkouts"], 1)
+                        self.assertTrue(any(c["key"] == "worker_bridge" for c in d_ov["readiness"]["checks"]))
+
+                    # 4. Internal Worker -> SaaS signal bridge auth & enqueue
+                    r_bad = await saas_routes.api_internal_saas_fanout(
+                        make_mocked_request("POST", "/api/internal/saas-fanout", headers={"Authorization": "Bearer wrong"})
+                    )
+                    self.assertEqual(r_bad.status, 401)
+
+                    orig_q = saas_worker.signal_worker._queue
+                    saas_worker.signal_worker._queue = asyncio.Queue(maxsize=10)
+                    try:
+                        req_ok = make_mocked_request("POST", "/api/internal/saas-fanout", headers={"Authorization": "Bearer bridge_sec_999"})
+                        req_ok.json = AsyncMock(return_value={"candidates": [{"symbol": "BTCUSDT", "signal": "BUY", "entry": 95000, "sl": 94000, "tp1": 96500, "tp2": 98000}], "shock_ctx": {"active": False}})
+                        r_ok = await saas_routes.api_internal_saas_fanout(req_ok)
+                        self.assertEqual(r_ok.status, 200)
+                        d_ok = json.loads(r_ok.text)
+                        self.assertTrue(d_ok["queued"])
+                        self.assertEqual(d_ok["count"], 1)
+                        self.assertEqual(saas_worker.signal_worker._queue.qsize(), 1)
+                    finally:
+                        saas_worker.signal_worker._queue = orig_q
+
+                    # 5. Admin Portal HTML contains upgraded widgets
+                    r_p = await saas_routes.portal_handler(make_mocked_request("GET", "/admin"))
+                    self.assertEqual(r_p.status, 200)
+                    for marker in ("admin-kpi-grid", "admin-readiness-grid", "tbl-admin-checkouts", "tbl-admin-logs", "admin-user-search"):
+                        self.assertIn(marker, r_p.text)
+            finally:
+                saas_routes._worker_admin_overview_cache.clear()
+                saas_routes._worker_admin_overview_cache.update(orig_cache)
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

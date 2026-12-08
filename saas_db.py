@@ -947,6 +947,17 @@ class SaaSStore:
                 (status, message[:500], now, now, int(account_id)),
             )
 
+    def set_exchange_account_enabled(self, account_id: int, bot_enabled: bool) -> Optional[Dict[str, Any]]:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE exchange_accounts SET bot_enabled = ?, updated_at = ? WHERE id = ?",
+                (1 if bot_enabled else 0, now, int(account_id)),
+            )
+            if cur.rowcount <= 0:
+                return None
+        return self.get_exchange_account(account_id, include_secrets=False)
+
     def get_all_configured_accounts(self, include_secrets: bool = True, only_enabled: bool = False) -> List[Dict[str, Any]]:
         """Returns all exchange accounts with owner entitlement flags attached."""
         with self._lock, self._connect() as conn:
@@ -1552,6 +1563,12 @@ class SaaSStore:
         total_users = len(users)
         active_signals = sum(1 for u in users if u["entitlements"].get("has_signals"))
         active_autotrade = sum(1 for u in users if u["entitlements"].get("has_autotrade"))
+        paid_customers = sum(
+            1
+            for u in users
+            if u.get("role") != "admin"
+            and (u["entitlements"].get("has_signals") or u["entitlements"].get("has_autotrade"))
+        )
         connected_bots = sum(1 for u in users for a in u["accounts"] if a.get("bot_enabled"))
         with self._lock, self._connect() as conn:
             recent_logs = conn.execute(
@@ -1563,10 +1580,29 @@ class SaaSStore:
                 """
             ).fetchall()
             recent_payments = conn.execute(
-                "SELECT id, provider, event_id, user_id, plan_code, amount_minor, currency, status, created_at FROM payment_events ORDER BY id DESC LIMIT 20"
+                "SELECT id, provider, event_id, user_id, plan_code, amount_minor, currency, status, created_at FROM payment_events ORDER BY id DESC LIMIT 25"
             ).fetchall()
+            recent_checkouts = conn.execute(
+                """
+                SELECT cs.*, u.full_name, u.email, u.telegram_chat_id
+                FROM checkout_sessions cs
+                JOIN users u ON u.id = cs.user_id
+                ORDER BY cs.id DESC LIMIT 30
+                """
+            ).fetchall()
+            rev_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'paid' THEN amount_minor ELSE 0 END), 0) AS paid_minor,
+                    COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS paid_count,
+                    COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                    COALESCE(SUM(discount_inr), 0) AS total_discount_inr
+                FROM checkout_sessions
+                """
+            ).fetchone()
         return {
             "total_users": total_users,
+            "paid_customers": paid_customers,
             "active_signals_subscribers": active_signals,
             "active_autotrade_subscribers": active_autotrade,
             "connected_bots": connected_bots,
@@ -1576,6 +1612,13 @@ class SaaSStore:
             "coupons": self.list_coupons(include_inactive=True),
             "recent_logs": [dict(r) for r in recent_logs],
             "recent_payments": [dict(r) for r in recent_payments],
+            "recent_checkouts": [dict(r) for r in recent_checkouts],
+            "revenue_summary": {
+                "total_collected_inr": round(float((rev_row["paid_minor"] if rev_row else 0) or 0) / 100.0, 2),
+                "paid_checkouts": int((rev_row["paid_count"] if rev_row else 0) or 0),
+                "pending_checkouts": int((rev_row["pending_count"] if rev_row else 0) or 0),
+                "total_discount_inr": int((rev_row["total_discount_inr"] if rev_row else 0) or 0),
+            },
         }
 
     # ── One-time Legacy Seeding (Non-Destructive) ──────────────────────────────

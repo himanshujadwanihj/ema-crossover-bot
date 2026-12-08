@@ -25,12 +25,15 @@ class SignalFanoutWorker:
         self._task: Optional[asyncio.Task] = None
         self._expiry_task: Optional[asyncio.Task] = None
         self._payment_task: Optional[asyncio.Task] = None
+        self._shield_task: Optional[asyncio.Task] = None
         self._max_queue_size = max_queue_size
         self._running = False
         self._processed_batches = 0
+        self._shield_cycles = 0
+        self._last_batch_at: Optional[float] = None
         self._last_error = ""
 
-    def ensure_started(self, session: aiohttp.ClientSession) -> None:
+    def ensure_started(self, session: aiohttp.ClientSession, enable_shield: bool = False) -> None:
         if self._queue is None:
             self._queue = asyncio.Queue(maxsize=self._max_queue_size)
         if not self._running or self._task is None or self._task.done():
@@ -43,16 +46,35 @@ class SignalFanoutWorker:
         if self._payment_task is None or self._payment_task.done():
             self._payment_task = asyncio.create_task(self._payment_watcher_loop(session))
             logger.info("💳 SaaS Background Payment Verifier started.")
+        if enable_shield and (self._shield_task is None or self._shield_task.done()):
+            self._shield_task = asyncio.create_task(self._saas_shield_loop(session))
+            logger.info("🛡️ SaaS Live Position & Entry Order Shield started.")
 
     async def stop(self) -> None:
         self._running = False
-        for t in (self._task, self._expiry_task, self._payment_task):
+        for t in (self._task, self._expiry_task, self._payment_task, self._shield_task):
             if t and not t.done():
                 t.cancel()
                 try:
                     await t
                 except asyncio.CancelledError:
                     pass
+
+    async def _saas_shield_loop(self, session: aiohttp.ClientSession) -> None:
+        """Runs SL/TP trailing, Auto-BE, bracket heal, and 30m sweeper for DB SaaS customer bots in SAAS_WEB_ONLY mode."""
+        interval = max(10, int(os.getenv("SAAS_SHIELD_INTERVAL_SECONDS", "20")))
+        while self._running:
+            try:
+                from executor import executor
+                executor.reload_accounts()
+                if any(acc.is_configured() for acc in executor.accounts):
+                    await executor.sync_and_manage_live_orders(session)
+                    self._shield_cycles += 1
+            except asyncio.CancelledError:
+                break
+            except Exception as e_sh:
+                logger.warning(f"SaaS shield loop error: {e_sh}")
+            await asyncio.sleep(interval)
 
     async def _payment_watcher_loop(self, session: aiohttp.ClientSession) -> None:
         interval = max(10, int(os.getenv("SAAS_PAYMENT_POLL_INTERVAL_SECONDS", "15")))
@@ -80,6 +102,7 @@ class SignalFanoutWorker:
         self,
         candidates: List[Dict[str, Any]],
         notify_rejection_cb=None,
+        shock_ctx: Optional[Dict[str, Any]] = None,
     ) -> bool:
         if not candidates:
             return False
@@ -95,6 +118,7 @@ class SignalFanoutWorker:
         await self._queue.put({
             "candidates": list(candidates),
             "notify_rejection_cb": notify_rejection_cb,
+            "shock_ctx": shock_ctx,
         })
         return True
 
@@ -103,10 +127,13 @@ class SignalFanoutWorker:
             "running": self._running,
             "queue_depth": self._queue.qsize() if self._queue else 0,
             "processed_batches": self._processed_batches,
+            "shield_cycles": self._shield_cycles,
+            "last_batch_at": self._last_batch_at,
             "last_error": self._last_error,
         }
 
     async def _worker_loop(self, session: aiohttp.ClientSession) -> None:
+        import time as _t
         while self._running:
             try:
                 job = await self._queue.get()
@@ -115,8 +142,10 @@ class SignalFanoutWorker:
                         session=session,
                         top_candidates=job["candidates"],
                         notify_rejection_cb=job.get("notify_rejection_cb"),
+                        shock_ctx=job.get("shock_ctx"),
                     )
                     self._processed_batches += 1
+                    self._last_batch_at = _t.time()
                 except Exception as e_job:
                     self._last_error = str(e_job)
                     logger.error(f"SaaS worker batch error: {e_job}", exc_info=True)
@@ -214,6 +243,7 @@ async def dispatch_candidate_batch(
     session: aiohttp.ClientSession,
     top_candidates: List[Dict[str, Any]],
     notify_rejection_cb=None,
+    shock_ctx: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Executes a ranked batch of signal candidates through MultiAccountExecutor
@@ -228,8 +258,8 @@ async def dispatch_candidate_batch(
     results_summary: List[Dict[str, Any]] = []
     batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
     batch_touched_shark_syms = set()
-    shock_ctx = get_btc_shock_context()
-    is_shock_active = bool(shock_ctx.get("active"))
+    shock_ctx = shock_ctx if shock_ctx is not None else get_btc_shock_context()
+    is_shock_active = bool((shock_ctx or {}).get("active"))
     shock_crypto_executed = 0
 
     for cand in top_candidates:

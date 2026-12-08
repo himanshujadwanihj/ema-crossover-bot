@@ -125,10 +125,23 @@ async def create_checkout_link(
     key_id = (os.getenv("RAZORPAY_KEY_ID") or "").strip()
     key_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
     if not key_id or not key_sec:
+        upi_ref = f"upi_{user['id']}_{int(time.time() * 1000)}"
+        db.create_checkout_session(
+            user_id=user["id"],
+            plan_code=plan_code,
+            provider="manual_upi",
+            reference_id=upi_ref,
+            checkout_url="",
+            amount_minor=max(100, int(final_inr * 100)),
+            currency="INR",
+            coupon_code=norm_coupon,
+            discount_inr=discount_inr,
+        )
         return {
             "ok": False,
             "mode": "manual_fallback",
-            "error": "Razorpay keys not configured yet. Ask admin to activate via Admin Grant or set RAZORPAY_KEY_ID/RAZORPAY_KEY_SECRET.",
+            "reference_id": upi_ref,
+            "error": "Razorpay keys not configured yet. Pay via Direct UPI above or ask Admin for instant activation.",
             "plan": discounted_plan_meta,
             "coupon_code": norm_coupon,
             "original_inr": original_inr,

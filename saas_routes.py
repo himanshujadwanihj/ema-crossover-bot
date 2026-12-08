@@ -8,6 +8,7 @@ payment webhook verification, and admin RBAC.
 
 import os
 import re
+import hmac
 import html
 import json
 import time
@@ -27,6 +28,7 @@ from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter, get_c
 from billing import (
     get_billing_capabilities,
     create_checkout_link,
+    activate_subscription_for_payment,
     process_webhook_event,
     verify_checkout_session_status,
     notify_plan_activated_telegram,
@@ -422,30 +424,122 @@ def _summarize_worker_payload(w_id: str, name: str, payload: Optional[Dict[str, 
     }
 
 
+_worker_admin_overview_cache: Dict[str, Any] = {"ts": 0.0, "accounts": []}
+
+
 async def _get_worker_account_names_async() -> list:
     from web_dashboard import _fetch_worker_live_stats_async
-    d, _ = await _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True)
+    try:
+        d, _ = await asyncio.wait_for(
+            _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True),
+            timeout=6.0,
+        )
+    except Exception:
+        d = None
     all_accs = ((d or {}).get("account") or {}).get("all_accounts") or []
     return [{"worker_id": str(a.get("id")), "name": str(a.get("name") or f"Account {a.get('id')}")} for a in all_accs if a.get("id") is not None]
 
 
 async def _get_worker_accounts_overview_async() -> list:
-    from web_dashboard import _fetch_worker_live_stats_async
-    d1, _ = await _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True)
+    from web_dashboard import _fetch_worker_live_stats_async, get_all_ledger_summaries
+    now_m = time.monotonic()
+    cached = _worker_admin_overview_cache.get("accounts") or []
+    if cached and (now_m - float(_worker_admin_overview_cache.get("ts") or 0.0)) < 20.0:
+        return cached
+
+    try:
+        d1, _ = await asyncio.wait_for(
+            _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True),
+            timeout=7.5,
+        )
+    except Exception as e_w1:
+        logger.warning(f"Worker #1 overview fetch timed out/failed: {e_w1}")
+        d1 = None
+
+    if not d1:
+        if cached:
+            return cached
+        summaries = get_all_ledger_summaries()
+        s1 = summaries.get("1") or {}
+        return [{
+            "worker_id": "1",
+            "ledger_acc_id": "1",
+            "name": "Main_Account",
+            "online": False,
+            "initial_capital_inr": float(s1.get("initial_capital_inr", 50000.0) or 50000.0),
+            "futures_balance_inr": float(s1.get("last_futures_inr") or 0.0),
+            "funding_balance_inr": float(s1.get("last_funding_inr") or 0.0),
+            "bank_withdrawn_inr": float(s1.get("bank_withdrawn_inr") or 0.0),
+            "net_profit_above_base_inr": 0.0,
+            "total_account_value_inr": 0.0,
+            "roi_pct": 0.0,
+            "total_executed": 0,
+            "active_count": 0,
+            "withdrawal_events": list(s1.get("withdrawal_events") or []),
+            "status_note": "Worker sync timeout — retrying cleanly",
+        }]
+
     all_accs = ((d1 or {}).get("account") or {}).get("all_accounts") or []
     if not all_accs:
-        return [_summarize_worker_payload("1", "Main_Account", d1)] if d1 else []
+        res = [_summarize_worker_payload("1", "Main_Account", d1)]
+        _worker_admin_overview_cache["ts"] = now_m
+        _worker_admin_overview_cache["accounts"] = res
+        return res
 
     first_id = str(((d1 or {}).get("account") or {}).get("id") or "1")
+    cached_by_id = {str(x.get("worker_id")): x for x in cached}
+
     async def _fetch_one(a: dict):
         aid = str(a.get("id"))
         aname = str(a.get("name") or f"Account {aid}")
         if aid == first_id and d1:
             return _summarize_worker_payload(aid, aname, d1)
-        payload, _ = await _fetch_worker_live_stats_async(account_param=aid, admin_mode=True)
-        return _summarize_worker_payload(aid, aname, payload)
+        try:
+            payload, _ = await asyncio.wait_for(
+                _fetch_worker_live_stats_async(account_param=aid, admin_mode=True),
+                timeout=7.5,
+            )
+            if payload:
+                return _summarize_worker_payload(aid, aname, payload)
+        except Exception as e_wa:
+            logger.warning(f"Worker #{aid} overview fetch timed out/failed: {e_wa}")
+        if aid in cached_by_id:
+            return cached_by_id[aid]
+        return _summarize_worker_payload(aid, aname, None)
 
-    return list(await asyncio.gather(*[_fetch_one(a) for a in all_accs]))
+    res = list(await asyncio.gather(*[_fetch_one(a) for a in all_accs]))
+    _worker_admin_overview_cache["ts"] = time.monotonic()
+    _worker_admin_overview_cache["accounts"] = res
+    return res
+
+
+def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]:
+    db_path = get_saas_db().db_path
+    persistent_db = bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or db_path.startswith("/data"))
+    vault_ok = bool((os.getenv("VAULT_ENCRYPTION_KEY") or "").strip())
+    static_ip = _get_static_egress_ip()
+    proxy_ok = bool(get_configured_proxy_url())
+    admin_secret_ok = bool((os.getenv("ADMIN_API_SECRET") or "").strip())
+    live_worker_url_ok = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
+    tg_ok = bool((os.getenv("TELEGRAM_BOT_TOKEN") or "").strip())
+    filter_tg_ok = bool((os.getenv("FILTER_BOT_TOKEN") or "").strip())
+    caps = get_billing_capabilities()
+    razorpay_keys_ok = bool(caps.get("razorpay"))
+    razorpay_webhook_ok = bool((os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip())
+    email_otp_ok = _is_email_delivery_configured()
+    upi_id = str(caps.get("upi_id") or "").strip()
+    custom_upi_ok = bool(upi_id and upi_id.lower() != "alphasniper@upi")
+    checks = [
+        {"key": "persistent_db", "label": "Persistent SQLite Volume (/data)", "ok": persistent_db, "detail": db_path},
+        {"key": "vault_encryption", "label": "API Key Vault Encryption", "ok": vault_ok, "detail": "Fernet AES-256 active" if vault_ok else "Using dev fallback key"},
+        {"key": "static_ip_proxy", "label": "Dedicated Static Proxy IP", "ok": bool(static_ip and proxy_ok), "detail": f"{static_ip} (Proxy active)" if (static_ip and proxy_ok) else (static_ip or "Missing SHARK_PROXY_URL / STATIC_EGRESS_IP")},
+        {"key": "worker_bridge", "label": "Worker -> SaaS Execution Bridge", "ok": bool(admin_secret_ok and live_worker_url_ok and worker_metrics.get("running")), "detail": f"Queue={worker_metrics.get('queue_depth', 0)}, Batches={worker_metrics.get('processed_batches', 0)}, ShieldCycles={worker_metrics.get('shield_cycles', 0)}" if (admin_secret_ok and live_worker_url_ok) else "Set LIVE_WORKER_URL & ADMIN_API_SECRET"},
+        {"key": "telegram_outbound", "label": "Customer Telegram Alerts (DM)", "ok": tg_ok, "detail": f"Main DM={'Ready' if tg_ok else 'Missing'} | Filter Bot={'Ready' if filter_tg_ok else 'Optional'}"},
+        {"key": "razorpay_auto", "label": "Razorpay Instant Checkout & Webhook", "ok": bool(razorpay_keys_ok and razorpay_webhook_ok), "detail": "Live UPI/Cards/Webhook active" if (razorpay_keys_ok and razorpay_webhook_ok) else ("Keys set; add RAZORPAY_WEBHOOK_SECRET" if razorpay_keys_ok else "Manual UPI / Coupon active (add RAZORPAY_KEY_ID + SECRET + WEBHOOK_SECRET for instant auto-pay)")},
+        {"key": "manual_upi", "label": "Direct UPI Fallback ID", "ok": custom_upi_ok, "detail": upi_id or "Not configured (add MERCHANT_UPI_ID)"},
+        {"key": "email_otp", "label": "Email Password-Reset OTP", "ok": email_otp_ok, "detail": "SMTP / Resend active" if email_otp_ok else "Add RESEND_API_KEY or SMTP_* (Telegram OTP fallback active)"},
+    ]
+    return {"checks": checks, "core_trading_ready": bool(persistent_db and vault_ok and static_ip and proxy_ok and admin_secret_ok and live_worker_url_ok and worker_metrics.get("running"))}
 
 
 # ── Authenticated Customer APIs ────────────────────────────────────────────────
@@ -684,19 +778,11 @@ async def api_my_accounts_delete(request: web.Request) -> web.Response:
     return json_ok({"deleted": True, "id": acc_id})
 
 
-async def api_my_accounts_test(request: web.Request) -> web.Response:
-    user, err_resp = require_auth(request)
-    if err_resp is not None:
-        return err_resp
-    acc_id_raw = request.match_info.get("id", "")
-    if not acc_id_raw.isdigit():
-        return json_err("Invalid account id.", status=400)
-    acc_id = int(acc_id_raw)
+async def _run_exchange_account_test(acc_id: int, actor_uid: int) -> Tuple[int, Dict[str, Any]]:
     db = get_saas_db()
     acc = db.get_exchange_account(acc_id, include_secrets=True)
-    if not acc or acc["user_id"] != user["id"]:
-        return json_err("Account not found.", status=404)
-
+    if not acc:
+        return 404, {"error": "Account not found."}
     adapter = create_exchange_adapter(
         exchange=acc["exchange"],
         api_key=acc["api_key"],
@@ -705,8 +791,23 @@ async def api_my_accounts_test(request: web.Request) -> web.Response:
     async with aiohttp.ClientSession() as s:
         res = await adapter.test_connection(s)
     db.update_account_test_result(acc_id, "ok" if res.get("ok") else "error", res.get("message", ""))
-    db.log_audit(user["id"], "test_connection", "ok" if res.get("ok") else "error", res.get("message", ""), account_id=acc_id)
-    return json_ok(res, status=200 if res.get("ok") else 400)
+    db.log_audit(actor_uid, "test_connection", "ok" if res.get("ok") else "error", res.get("message", ""), account_id=acc_id)
+    return (200 if res.get("ok") else 400), res
+
+
+async def api_my_accounts_test(request: web.Request) -> web.Response:
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    acc_id_raw = request.match_info.get("id", "")
+    if not acc_id_raw.isdigit():
+        return json_err("Invalid account id.", status=400)
+    acc_id = int(acc_id_raw)
+    acc = get_saas_db().get_exchange_account(acc_id, include_secrets=False)
+    if not acc or acc["user_id"] != user["id"]:
+        return json_err("Account not found.", status=404)
+    st, res = await _run_exchange_account_test(acc_id, user["id"])
+    return json_ok(res, status=st)
 
 
 async def _handle_saas_ledger_calibration(acc_id: int, body: Dict[str, Any], actor_uid: int) -> web.Response:
@@ -903,7 +1004,9 @@ async def api_admin_overview(request: web.Request) -> web.Response:
         "saas_bank_withdrawn_inr": round(saas_bank_total, 2),
         "total_bank_withdrawn_inr": round(worker_bank_total + saas_bank_total, 2),
     }
-    overview["worker"] = signal_worker.get_metrics()
+    worker_metrics = signal_worker.get_metrics()
+    overview["worker"] = worker_metrics
+    overview["readiness"] = _get_saas_system_readiness(worker_metrics)
     overview["static_egress_ip"] = _get_static_egress_ip()
     overview["proxy_configured"] = bool(get_configured_proxy_url())
     return json_ok(overview, request=request)
@@ -1016,9 +1119,137 @@ async def api_admin_toggle_user(request: web.Request) -> web.Response:
     updated = db.update_user_profile(int(uid_raw), is_active=is_active)
     if not updated:
         return json_err("User not found.", status=404)
+    db.log_audit(int(uid_raw), "account", "activated" if is_active else "suspended", f"Admin set user is_active={is_active}")
     from executor import executor
     executor.reload_accounts()
     return json_ok({"user": _sanitize_user(updated)})
+
+
+async def api_admin_revoke_subscription(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    uid = body.get("user_id")
+    if not str(uid).isdigit():
+        return json_err("Valid user_id is required.", status=400)
+    db = get_saas_db()
+    if not db.get_user_by_id(int(uid)):
+        return json_err("User not found.", status=404)
+    sub = db.set_subscription(
+        user_id=int(uid),
+        plan_code="unpaid",
+        status="cancelled",
+        provider="manual",
+        duration_days=0,
+    )
+    db.log_audit(int(uid), "billing", "revoked", f"Admin revoked subscription (by Admin #{(admin_user or {}).get('id') or '?'})")
+    from executor import executor
+    executor.reload_accounts()
+    return json_ok({"subscription": sub, "entitlements": db.get_entitlements(int(uid))})
+
+
+async def api_admin_account_toggle(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    acc_id_raw = request.match_info.get("id", "")
+    if not acc_id_raw.isdigit():
+        return json_err("Invalid account id.", status=400)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    bot_enabled = bool(body.get("bot_enabled", True))
+    db = get_saas_db()
+    acc = db.set_exchange_account_enabled(int(acc_id_raw), bot_enabled)
+    if not acc:
+        return json_err("Exchange account not found.", status=404)
+    db.log_audit(acc["user_id"], "account", "resumed" if bot_enabled else "paused", f"Admin set bot_enabled={bot_enabled} on account #{acc_id_raw}", account_id=int(acc_id_raw))
+    from executor import executor
+    executor.reload_accounts()
+    return json_ok({"account": acc})
+
+
+async def api_admin_account_test(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    acc_id_raw = request.match_info.get("id", "")
+    if not acc_id_raw.isdigit():
+        return json_err("Invalid account id.", status=400)
+    st, res = await _run_exchange_account_test(int(acc_id_raw), int((admin_user or {}).get("id") or 1))
+    return json_ok(res, status=st)
+
+
+async def api_admin_approve_checkout(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    ref_id = (request.match_info.get("ref") or "").strip()
+    if not ref_id:
+        return json_err("Checkout reference_id is required.", status=400)
+    db = get_saas_db()
+    cs = db.get_checkout_session(ref_id)
+    if not cs:
+        return json_err("Checkout session not found.", status=404)
+    if cs.get("status") == "paid":
+        return json_ok({"ok": True, "already_paid": True, "reference_id": ref_id, "entitlements": db.get_entitlements(int(cs["user_id"]))})
+    ev_id = f"manual_approved_{ref_id}"
+    db.record_payment_event_if_new(
+        provider="manual_upi",
+        event_id=ev_id,
+        status="manual.approved",
+        user_id=int(cs["user_id"]),
+        plan_code=str(cs["plan_code"]),
+        amount_minor=int(cs.get("amount_minor") or 0),
+        currency=str(cs.get("currency") or "INR").upper(),
+        raw_payload=json.dumps({"approved_by_admin": (admin_user or {}).get("id"), "reference_id": ref_id}),
+    )
+    act = activate_subscription_for_payment(
+        user_id=int(cs["user_id"]),
+        plan_code=str(cs["plan_code"]),
+        provider="manual_upi",
+        reference_id=ref_id,
+        event_id=ev_id,
+        amount_minor=int(cs.get("amount_minor") or 0),
+        currency=str(cs.get("currency") or "INR").upper(),
+        coupon_code=str(cs.get("coupon_code") or ""),
+        source=f"admin_approved:{(admin_user or {}).get('id') or 'admin'}",
+    )
+    from executor import executor
+    executor.reload_accounts()
+    try:
+        await notify_plan_activated_telegram(int(cs["user_id"]), str(cs["plan_code"]))
+    except Exception:
+        pass
+    return json_ok({"ok": True, "activation": act, "entitlements": db.get_entitlements(int(cs["user_id"]))})
+
+
+async def api_internal_saas_fanout(request: web.Request) -> web.Response:
+    """Internal Worker -> SaaS Web bridge endpoint protected by ADMIN_API_SECRET Bearer token."""
+    expected = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not expected:
+        return json_err("ADMIN_API_SECRET is not configured.", status=503)
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+    if not token or not hmac.compare_digest(token, expected):
+        return json_err("Unauthorized", status=401)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list):
+        return json_err("candidates list is required.", status=400)
+    clean_cands = [c for c in candidates if isinstance(c, dict) and c.get("symbol") and c.get("signal")]
+    shock_ctx = body.get("shock_ctx") if isinstance(body.get("shock_ctx"), dict) else None
+    from saas_worker import signal_worker
+    queued = False
+    if clean_cands:
+        queued = await signal_worker.enqueue_batch(clean_cands, shock_ctx=shock_ctx)
+        logger.info(f"⚡ Internal SaaS signal bridge queued {len(clean_cands)} candidate(s) for multi-tenant execution.")
+    return json_ok({"ok": True, "queued": queued, "count": len(clean_cands), "metrics": signal_worker.get_metrics()})
 
 
 async def api_admin_affiliate_update(request: web.Request) -> web.Response:
@@ -1573,10 +1804,14 @@ def register_saas_routes(app: web.Application) -> None:
     # Admin RBAC
     app.router.add_get("/api/admin/overview", api_admin_overview)
     app.router.add_post("/api/admin/accounts/{id}/ledger", api_admin_account_ledger_update)
+    app.router.add_post("/api/admin/accounts/{id}/toggle", api_admin_account_toggle)
+    app.router.add_post("/api/admin/accounts/{id}/test", api_admin_account_test)
     app.router.add_post("/api/admin/worker-ledger", api_admin_worker_ledger_update)
     app.router.add_post("/api/admin/kill-switch", api_admin_kill_switch)
     app.router.add_post("/api/admin/affiliate", api_admin_affiliate_update)
     app.router.add_post("/api/admin/subscriptions/grant", api_admin_grant_subscription)
+    app.router.add_post("/api/admin/subscriptions/revoke", api_admin_revoke_subscription)
+    app.router.add_post("/api/admin/checkouts/{ref}/approve", api_admin_approve_checkout)
     app.router.add_post("/api/admin/users/{id}/toggle", api_admin_toggle_user)
     app.router.add_post("/api/admin/users/{id}/affiliate", api_admin_user_affiliate_verify)
     app.router.add_post("/api/admin/users/{id}/reset-password", api_admin_reset_user_password)
@@ -1584,3 +1819,6 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/admin/coupons", api_admin_coupons_create)
     app.router.add_post("/api/admin/coupons/{id}/toggle", api_admin_coupons_toggle)
     app.router.add_delete("/api/admin/coupons/{id}", api_admin_coupons_delete)
+
+    # Internal Worker -> SaaS Web Signal Bridge
+    app.router.add_post("/api/internal/saas-fanout", api_internal_saas_fanout)

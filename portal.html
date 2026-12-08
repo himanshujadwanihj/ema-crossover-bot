@@ -627,10 +627,24 @@
             <h2 class="font-bold text-white text-sm">👑 Platform Overview &amp; Emergency Kill Switch</h2>
             <p id="admin-stats-line" class="text-xs text-slate-400 mt-1">Loading...</p>
           </div>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
+            <button type="button" onclick="loadAdminOverview()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold">🔄 Refresh All</button>
             <button onclick="toggleKillSwitch(true)" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">🛑 Pause All Trading</button>
             <button onclick="toggleKillSwitch(false)" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">▶️ Resume All Trading</button>
           </div>
+        </div>
+
+        <div id="admin-kpi-grid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs"></div>
+
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">⚡ Website &amp; SaaS Live Activation Status</h3>
+              <p class="text-[11px] text-slate-400">Real-time health of SQLite storage, Static IP proxy, Worker Signal Bridge, Telegram alerts, Payment Gateway, and Email OTP.</p>
+            </div>
+            <span id="admin-readiness-badge" class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300">Checking...</span>
+          </div>
+          <div id="admin-readiness-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs"></div>
         </div>
 
         <div class="glass rounded-2xl p-5 space-y-3">
@@ -767,14 +781,61 @@
           </form>
         </div>
 
-        <div class="glass rounded-2xl p-5">
-          <h3 class="font-bold text-white text-sm mb-3">👥 Registered Customers, Subscriptions &amp; Partner UIDs</h3>
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="font-bold text-white text-sm">👥 Registered Customers, Subscriptions &amp; Connected Bots</h3>
+              <p class="text-[11px] text-slate-400">Manage customer accounts, grant/revoke plans, verify partner UIDs, suspend abusive users, or test/pause individual exchange bots.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <input id="admin-user-search" type="search" oninput="renderAdminUsersTable()" placeholder="Search name, email, TG, UID..." class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white placeholder-slate-500 w-52" />
+              <select id="admin-user-filter" onchange="renderAdminUsersTable()" class="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white">
+                <option value="all">All Users</option>
+                <option value="paid">Active Plan Only</option>
+                <option value="bots">With Exchange Bot</option>
+                <option value="pending_partner">Pending Partner</option>
+                <option value="suspended">Suspended</option>
+              </select>
+            </div>
+          </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
               <thead class="text-slate-400 border-b border-slate-800">
-                <tr><th class="py-2">ID</th><th>User</th><th>Telegram</th><th>Shark UID / Partner</th><th>Plan / Expiry</th><th>Bots</th><th>Grant / Verify</th></tr>
+                <tr><th class="py-2">ID / Status</th><th>Customer</th><th>Telegram</th><th>Shark UID / Partner</th><th>Subscription</th><th>Connected Exchange Bots</th><th>Admin Actions</th></tr>
               </thead>
               <tbody id="tbl-admin-users" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">💳 Checkouts, Manual UPI Approvals &amp; Payment Events</h3>
+              <p id="admin-revenue-summary" class="text-[11px] text-slate-400 mt-0.5">Loading revenue summary...</p>
+            </div>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Time</th><th>Customer</th><th>Plan</th><th>Provider / Ref</th><th>Amount</th><th>Status</th><th>Action</th></tr>
+              </thead>
+              <tbody id="tbl-admin-checkouts" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div>
+            <h3 class="font-bold text-white text-sm">📜 Platform Audit &amp; Execution Activity Log</h3>
+            <p class="text-[11px] text-slate-400">Latest 30 security, billing, API test, bot toggle, and trade execution events.</p>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Time</th><th>User</th><th>Category</th><th>Status</th><th>Details</th></tr>
+              </thead>
+              <tbody id="tbl-admin-logs" class="divide-y divide-slate-800/70"></tbody>
             </table>
           </div>
         </div>
@@ -1557,7 +1618,13 @@
       } else if (data.mode === 'manual_fallback' && billingCaps.upi_id) {
         const plan = data.plan || plansCatalog[planCode] || {};
         const discLine = data.discount_inr ? ` (Coupon ${escHtml(data.coupon_code)} saved ₹${Number(data.discount_inr).toLocaleString('en-IN')})` : '';
-        msgEl.innerHTML = `💳 <b>Direct UPI Payment:</b> Send <b>₹${Number(plan.price_inr || 0).toLocaleString('en-IN')}</b>${discLine} for <b>${escHtml(plan.name || planCode)}</b> to UPI ID <code class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold">${escHtml(billingCaps.upi_id)}</code> and share screenshot with Admin for instant activation.`;
+        pendingCheckoutRef = data.reference_id || '';
+        const refTag = pendingCheckoutRef ? ` | Ref: <code class="px-1.5 py-0.5 rounded bg-slate-900 text-sky-300 font-mono">${escHtml(pendingCheckoutRef)}</code>` : '';
+        msgEl.innerHTML = `💳 <b>Direct UPI Payment:</b> Send <b>₹${Number(plan.price_inr || 0).toLocaleString('en-IN')}</b>${discLine} for <b>${escHtml(plan.name || planCode)}</b> to UPI ID <code class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold">${escHtml(billingCaps.upi_id)}</code>${refTag}. Waiting automatically for Admin approval!`;
+        if (pendingCheckoutRef) {
+          document.getElementById('payment-verifying-banner')?.classList.remove('hidden');
+          startBackgroundPaymentWatcher(pendingCheckoutRef);
+        }
       } else {
         msgEl.textContent = data.error || 'Checkout unavailable';
       }
@@ -1610,6 +1677,14 @@
       }
     }
 
+    let adminUsersCache = [];
+
+    function fmtAdminUtc(ts) {
+      if (!ts) return '—';
+      const s = String(ts).replace('T', ' ');
+      return s.length >= 16 ? s.slice(0, 16) : s;
+    }
+
     async function loadAdminOverview() {
       const res = await apiFetch('/api/admin/overview');
       if (!res.ok) return;
@@ -1623,37 +1698,178 @@
       if (codeInp) codeInp.value = aff.shark_affiliate_code || '';
       if (reqInp) reqInp.checked = Boolean(aff.require_shark_uid);
 
+      const wm = d.worker || {};
+      const rev = d.revenue_summary || {};
+      const tot = d.ledger_totals || {};
       const ipStat = d.static_egress_ip
         ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
         : 'Static IP: NOT SET (Dynamic)';
-      document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
+      document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} (Paid Customers: ${d.paid_customers ?? 0}) | Signal Subs: ${d.active_signals_subscribers} | Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
+
+      const kpiEl = document.getElementById('admin-kpi-grid');
+      if (kpiEl) {
+        const card = (lbl, val, sub, cls = 'text-white') => `
+          <div class="rounded-xl bg-slate-900/75 border border-slate-800 p-3">
+            <div class="text-[10px] uppercase tracking-wider text-slate-400">${lbl}</div>
+            <div class="text-base font-extrabold font-mono mt-0.5 ${cls}">${val}</div>
+            <div class="text-[10px] text-slate-400 mt-0.5 truncate">${sub}</div>
+          </div>`;
+        kpiEl.innerHTML = [
+          card('Registered Users', d.total_users || 0, `${d.paid_customers ?? 0} paid customer(s)`, 'text-white'),
+          card('Active Subscriptions', (d.active_autotrade_subscribers || 0), `Auto-Trade | Signals: ${d.active_signals_subscribers || 0}`, 'text-sky-300'),
+          card('Revenue Collected', fmtAdminInr(rev.total_collected_inr || 0), `${rev.paid_checkouts || 0} paid • ${rev.pending_checkouts || 0} pending`, 'text-emerald-400'),
+          card('Connected Bots', d.connected_bots || 0, `Shield cycles: ${wm.shield_cycles || 0}`, 'text-indigo-300'),
+          card('Bank Withdrawn', fmtAdminInr(tot.total_bank_withdrawn_inr || 0), `Worker + SaaS combined`, 'text-emerald-300'),
+          card('Engine / Bridge', d.global_trading_paused ? 'PAUSED' : 'LIVE', `Q:${wm.queue_depth || 0} • Batches:${wm.processed_batches || 0}`, d.global_trading_paused ? 'text-rose-400' : 'text-emerald-400'),
+        ].join('');
+      }
+
+      renderAdminReadiness(d.readiness || {});
       renderAdminLedgers(d.worker_accounts || [], d.users || [], d.ledger_totals || {});
       renderAdminCoupons(d.coupons || []);
-      document.getElementById('tbl-admin-users').innerHTML = (d.users || []).map(u => {
+      adminUsersCache = d.users || [];
+      renderAdminUsersTable();
+      renderAdminCheckouts(d.recent_checkouts || [], rev);
+      renderAdminLogs(d.recent_logs || []);
+    }
+
+    function renderAdminReadiness(readiness) {
+      const grid = document.getElementById('admin-readiness-grid');
+      const badge = document.getElementById('admin-readiness-badge');
+      const checks = readiness.checks || [];
+      if (badge) {
+        badge.className = readiness.core_trading_ready
+          ? 'px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300'
+          : 'px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300';
+        badge.textContent = readiness.core_trading_ready ? 'CORE TRADING READY' : 'SETUP ITEMS NEEDED';
+      }
+      if (!grid) return;
+      grid.innerHTML = checks.map(c => `
+        <div class="rounded-xl p-3 border ${c.ok ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-amber-500/10 border-amber-500/30'}">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-bold text-white">${escHtml(c.label)}</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${c.ok ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${c.ok ? 'ACTIVE' : 'NEEDS KEY'}</span>
+          </div>
+          <div class="text-[10px] text-slate-300 mt-1 break-all">${escHtml(c.detail || '')}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderAdminUsersTable() {
+      const q = (document.getElementById('admin-user-search')?.value || '').trim().toLowerCase();
+      const flt = document.getElementById('admin-user-filter')?.value || 'all';
+      const filtered = (adminUsersCache || []).filter(u => {
+        const ent = u.entitlements || {};
+        const hasPaid = Boolean(ent.has_signals || ent.has_autotrade);
+        const accs = u.accounts || [];
+        if (flt === 'paid' && !hasPaid) return false;
+        if (flt === 'bots' && accs.length === 0) return false;
+        if (flt === 'pending_partner' && (u.affiliate_status || 'pending') === 'verified') return false;
+        if (flt === 'suspended' && u.is_active !== 0) return false;
+        if (q) {
+          const hay = [u.id, u.full_name, u.email, u.telegram_chat_id, u.shark_uid, ent.plan_code].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const tb = document.getElementById('tbl-admin-users');
+      if (!tb) return;
+      tb.innerHTML = filtered.map(u => {
         const ent = u.entitlements || {};
         const affSt = u.affiliate_status || 'pending';
         const affCls = affSt === 'verified' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300';
+        const activeUser = u.is_active !== 0;
+        const accsHtml = (u.accounts || []).map(a => `
+          <div class="flex flex-wrap items-center gap-1.5 py-0.5">
+            <span class="font-mono text-[11px] text-slate-200">#${a.id} ${escHtml(a.label)} (${escHtml(a.api_key_masked)})</span>
+            <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${a.bot_enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-700 text-slate-300'}">${a.bot_enabled ? 'ON' : 'PAUSED'}</span>
+            <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${a.last_test_status === 'ok' ? 'bg-sky-500/20 text-sky-300' : 'bg-rose-500/20 text-rose-300'}">${escHtml((a.last_test_status || 'untested').toUpperCase())}</span>
+            <button type="button" onclick="adminTestAccount(${a.id})" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px]">🧪 Test</button>
+            <button type="button" onclick="adminToggleAccount(${a.id}, ${!a.bot_enabled})" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 text-[10px]">${a.bot_enabled ? '⏸ Pause' : '▶ Start'}</button>
+          </div>
+        `).join('') || '<span class="text-slate-500 text-[11px]">No Shark account linked</span>';
+        const isSuspendedBtn = u.role === 'admin' ? '' : (
+          activeUser
+            ? `<button onclick="toggleUserActive(${u.id}, false)" class="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300">🚫 Suspend</button>`
+            : `<button onclick="toggleUserActive(${u.id}, true)" class="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300">✓ Activate</button>`
+        );
+        const revokeBtn = u.role === 'admin' ? '' : `<button onclick="revokeSub(${u.id})" class="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300">✕ Revoke</button>`;
         return `
           <tr>
-            <td class="py-2 font-mono">${u.id}</td>
+            <td class="py-2 font-mono">
+              <div>#${u.id}</div>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${activeUser ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">${activeUser ? 'ACTIVE' : 'SUSPENDED'}</span>
+            </td>
             <td><div class="font-bold text-white">${escHtml(u.full_name || '-')}</div><div class="text-slate-400">${escHtml(u.email || '')}</div></td>
             <td class="font-mono">${escHtml(u.telegram_chat_id || '-')}</td>
             <td>
               <div class="font-mono text-slate-200">${escHtml(u.shark_uid || 'No UID')}</div>
               <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${affCls}">${escHtml(affSt.toUpperCase())}</span>
             </td>
-            <td><span class="font-bold text-sky-300">${escHtml(ent.plan_code)}</span> (${escHtml(ent.status)}, ${ent.days_left}d)</td>
-            <td>${(u.accounts || []).length}</td>
-            <td class="space-x-1 whitespace-nowrap">
-              <button onclick="grantSub(${u.id}, 'signals_monthly')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">Sig 1M</button>
-              <button onclick="grantSub(${u.id}, 'autotrade_monthly')" class="px-2 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300">Auto 1M</button>
-              <button onclick="grantSub(${u.id}, 'autotrade_quarterly')" class="px-2 py-1 rounded bg-sky-600/30 hover:bg-sky-600/50 text-sky-300">Auto 3M</button>
-              <button onclick="verifyUserAffiliate(${u.id}, 'verified')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✓ Partner</button>
-              <button onclick="resetUserPassword(${u.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">🔑 PW</button>
+            <td>
+              <div class="font-bold text-sky-300">${escHtml(ent.plan_code)}</div>
+              <div class="text-[10px] text-slate-400">${escHtml(ent.status)} • ${ent.days_left}d</div>
+            </td>
+            <td>${accsHtml}</td>
+            <td class="space-x-1 space-y-1">
+              <div class="flex flex-wrap gap-1">
+                <button onclick="grantSub(${u.id}, 'signals_monthly')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">Sig 1M</button>
+                <button onclick="grantSub(${u.id}, 'autotrade_monthly')" class="px-2 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300">Auto 1M</button>
+                <button onclick="grantSub(${u.id}, 'autotrade_quarterly')" class="px-2 py-1 rounded bg-sky-600/30 hover:bg-sky-600/50 text-sky-300">Auto 3M</button>
+                ${revokeBtn}
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <button onclick="verifyUserAffiliate(${u.id}, 'verified')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✓ Partner</button>
+                <button onclick="resetUserPassword(${u.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">🔑 PW</button>
+                ${isSuspendedBtn}
+              </div>
             </td>
           </tr>
         `;
-      }).join('');
+      }).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No matching customers found</td></tr>';
+    }
+
+    function renderAdminCheckouts(checkouts, rev) {
+      const sumEl = document.getElementById('admin-revenue-summary');
+      if (sumEl) {
+        sumEl.textContent = `Total Collected: ${fmtAdminInr(rev.total_collected_inr || 0)} (${rev.paid_checkouts || 0} paid, ${rev.pending_checkouts || 0} pending approvals, ₹${Number(rev.total_discount_inr || 0).toLocaleString('en-IN')} coupon discounts)`;
+      }
+      const tb = document.getElementById('tbl-admin-checkouts');
+      if (!tb) return;
+      tb.innerHTML = (checkouts || []).map(c => {
+        const amtInr = Number(c.amount_minor || 0) / 100.0;
+        const st = String(c.status || 'pending').toLowerCase();
+        const stCls = st === 'paid' ? 'bg-emerald-500/20 text-emerald-300' : (st === 'pending' ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-700 text-slate-300');
+        const actionBtn = st === 'pending'
+          ? `<button type="button" onclick="approveCheckoutSession('${escHtml(c.reference_id)}')" class="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">✓ Approve UPI</button>`
+          : '<span class="text-[10px] text-slate-500">—</span>';
+        return `
+          <tr>
+            <td class="py-2 font-mono text-[10px] text-slate-400">${escHtml(fmtAdminUtc(c.created_at))}</td>
+            <td><div class="font-bold text-white">${escHtml(c.full_name || c.email || ('User #' + c.user_id))}</div><div class="text-[10px] text-slate-400">${escHtml(c.email || '')}</div></td>
+            <td class="font-bold text-sky-300">${escHtml(c.plan_code)}${c.coupon_code ? ` <span class="text-[10px] text-emerald-300">(${escHtml(c.coupon_code)})</span>` : ''}</td>
+            <td class="font-mono text-[10px] text-slate-300">${escHtml(c.provider)}<div class="text-slate-500">${escHtml(c.reference_id)}</div></td>
+            <td class="font-mono font-bold text-white">${fmtAdminInr(amtInr)}</td>
+            <td><span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${stCls}">${escHtml(st.toUpperCase())}</span></td>
+            <td>${actionBtn}</td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No checkout sessions or payments yet</td></tr>';
+    }
+
+    function renderAdminLogs(logs) {
+      const tb = document.getElementById('tbl-admin-logs');
+      if (!tb) return;
+      tb.innerHTML = (logs || []).map(l => `
+        <tr>
+          <td class="py-2 font-mono text-[10px] text-slate-400">${escHtml(fmtAdminUtc(l.created_at))}</td>
+          <td><div class="text-white">${escHtml(l.full_name || l.email || ('#' + l.user_id))}</div></td>
+          <td class="font-mono text-sky-300">${escHtml(l.action || '-')}</td>
+          <td class="font-mono">${escHtml(l.status || '-')}</td>
+          <td class="text-slate-300">${escHtml(l.details || '')}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No audit events recorded yet</td></tr>';
     }
 
     let adminLedgerTarget = null;
@@ -1828,6 +2044,58 @@
 
     async function grantSub(userId, planCode) {
       await apiFetch('/api/admin/subscriptions/grant', { method: 'POST', body: JSON.stringify({ user_id: userId, plan_code: planCode, status: 'active' }) });
+      await loadAdminOverview();
+    }
+
+    async function revokeSub(userId) {
+      if (!confirm(`Revoke active subscription for user #${userId} and stop their auto-trading immediately?`)) return;
+      const res = await apiFetch('/api/admin/subscriptions/revoke', { method: 'POST', body: JSON.stringify({ user_id: userId }) });
+      if (!res.ok) {
+        const d = await res.json();
+        alert(d.error || 'Failed to revoke subscription');
+        return;
+      }
+      await loadAdminOverview();
+    }
+
+    async function toggleUserActive(userId, activeVal) {
+      const verb = activeVal ? 'reactivate' : 'suspend';
+      if (!confirm(`Are you sure you want to ${verb} user #${userId}?`)) return;
+      const res = await apiFetch(`/api/admin/users/${userId}/toggle`, { method: 'POST', body: JSON.stringify({ is_active: activeVal }) });
+      if (!res.ok) {
+        const d = await res.json();
+        alert(d.error || 'Failed to update user status');
+        return;
+      }
+      await loadAdminOverview();
+    }
+
+    async function adminToggleAccount(accId, enabledVal) {
+      const res = await apiFetch(`/api/admin/accounts/${accId}/toggle`, { method: 'POST', body: JSON.stringify({ bot_enabled: enabledVal }) });
+      if (!res.ok) {
+        const d = await res.json();
+        alert(d.error || 'Failed to toggle exchange account');
+        return;
+      }
+      await loadAdminOverview();
+    }
+
+    async function adminTestAccount(accId) {
+      const res = await apiFetch(`/api/admin/accounts/${accId}/test`, { method: 'POST' });
+      const d = await res.json();
+      alert(d.ok ? `Account #${accId} connected: ${d.message || 'OK'}` : `Account #${accId} test failed: ${d.message || d.error || 'Error'}`);
+      await loadAdminOverview();
+    }
+
+    async function approveCheckoutSession(refId) {
+      if (!confirm(`Confirm you received UPI payment for ${refId} and activate this customer's plan immediately?`)) return;
+      const res = await apiFetch(`/api/admin/checkouts/${encodeURIComponent(refId)}/approve`, { method: 'POST' });
+      const d = await res.json();
+      if (!res.ok) {
+        alert(d.error || 'Failed to approve checkout');
+        return;
+      }
+      alert('Payment approved & subscription activated!');
       await loadAdminOverview();
     }
 
