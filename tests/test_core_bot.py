@@ -3419,5 +3419,107 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
             wd._worker_proxy_cache.clear()
 
 
+class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase):
+    async def test_fast_withdrawal_2sync_and_user_admin_saas_ledger_routes(self):
+        import json
+        import tempfile
+        import web_dashboard as wd
+        import saas_db as sdb
+        import saas_routes
+        from saas_security import create_access_token
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_ledger = os.path.join(tmpdir, "saas_ledger.json")
+            db_path = os.path.join(tmpdir, "saas_ledger_test.db")
+            store = sdb.SaaSStore(db_path=db_path)
+            orig_singleton = sdb._saas_db_singleton
+            sdb._saas_db_singleton = store
+            try:
+                with patch.object(wd, "LEDGER_FILE", temp_ledger):
+                    # 1. Fast Futures->Bank 2-sync verification (lagging SL cancels cleanly vs real sweep credits)
+                    wd._reconcile_shark_account_state("saas_99", [], 50000.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    wd._reconcile_shark_account_state("saas_99", [], 49600.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    sl_t = [{"symbol": "SOLUSDT", "signal": "BUY", "status": "STOP LOSS HIT", "entry": 100.0, "quantity": 1.0, "pnl_inr": -400.0, "pnl_usd": -4.3, "closed_at": "2026-12-08T04:00:00Z"}]
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_sl = wd._reconcile_shark_account_state("saas_99", sl_t, 49600.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    self.assertEqual(s_sl["bank_withdrawn_inr"], 0.0)
+
+                    wd._reconcile_shark_account_state("saas_99", sl_t, 48100.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_ok = wd._reconcile_shark_account_state("saas_99", sl_t, 48100.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    self.assertAlmostEqual(s_ok["bank_withdrawn_inr"], 1500.0, places=2)
+
+                    # 2. User + Admin SQLite accounts & ownership enforcement on /api/my/accounts/{id}/ledger
+                    admin = store.ensure_admin_user("adm@test.local", "AdminPass123!")
+                    u1 = store.create_user("u1@test.local", "Pass1234!", full_name="Rahul User")
+                    u2 = store.create_user("u2@test.local", "Pass1234!", full_name="Other User")
+                    acc1 = store.upsert_exchange_account(u1["id"], "shark", "k1_1234567890", "s1_1234567890", label="Rahul Main")
+                    tok_adm = create_access_token(admin["id"], role="admin")
+                    tok_u1 = create_access_token(u1["id"], role="customer")
+                    tok_u2 = create_access_token(u2["id"], role="customer")
+
+                    # User 2 cannot calibrate User 1's account (404)
+                    req_forbid = make_mocked_request("POST", f"/api/my/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_u2}"})
+                    req_forbid.match_info["id"] = str(acc1["id"])
+                    req_forbid.json = AsyncMock(return_value={"add_withdrawal_inr": 1000})
+                    r_forbid = await saas_routes.api_my_account_ledger_update(req_forbid)
+                    self.assertEqual(r_forbid.status, 404)
+
+                    # User 1 calibrates their own base capital & bank withdrawal
+                    req_u1 = make_mocked_request("POST", f"/api/my/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_u1}"})
+                    req_u1.match_info["id"] = str(acc1["id"])
+                    req_u1.json = AsyncMock(return_value={"initial_capital_inr": 30000, "add_withdrawal_inr": 1200, "note": "UPI bank sweep"})
+                    r_u1 = await saas_routes.api_my_account_ledger_update(req_u1)
+                    self.assertEqual(r_u1.status, 200)
+                    d_u1 = json.loads(r_u1.text)["ledger"]
+                    self.assertEqual(d_u1["initial_capital_inr"], 30000.0)
+                    self.assertEqual(d_u1["bank_withdrawn_inr"], 1200.0)
+
+                    # 3. Admin /api/my/live-stats + /api/admin/overview + /api/admin/worker-ledger
+                    mock_worker_stats = {
+                        "status": "online",
+                        "mode": "REAL LIVE TRADING (SHARK EXCHANGE)",
+                        "wallet": {"initial_capital_inr": 50000.0, "balance_inr": 48460.82, "funding_balance_inr": 0.0, "bank_withdrawn_inr": 5365.0, "net_trade_pnl_inr": 3610.91, "total_account_value_inr": 53610.91, "total_roi_pct": 7.22, "withdrawal_events": []},
+                        "scorecard": {"wins": 88, "losses": 74, "breakevens": 47, "total_executed": 209, "win_rate_pct": 54.3, "net_trade_pnl_inr": 3610.91, "total_roi_trade_pct": 7.22},
+                        "active_positions": [],
+                        "resting_orders": [],
+                        "recent_executed_trades": [],
+                        "account": {"id": 1, "name": "Main_Account", "all_accounts": [{"id": 1, "name": "Main_Account"}]},
+                    }
+                    with patch.object(wd, "_fetch_worker_live_stats_async", AsyncMock(return_value=(mock_worker_stats, 200))):
+                        # Admin with 0 personal DB accounts automatically views Worker live stats & Bank Withdrawn!
+                        r_adm_live = await saas_routes.api_my_live_stats(
+                            make_mocked_request("GET", "/api/my/live-stats", headers={"Authorization": f"Bearer {tok_adm}"})
+                        )
+                        self.assertEqual(r_adm_live.status, 200)
+                        d_adm_live = json.loads(r_adm_live.text)
+                        self.assertTrue(d_adm_live["connected"])
+                        self.assertEqual(d_adm_live["source"], "worker")
+                        self.assertEqual(d_adm_live["wallet"]["bank_withdrawn_inr"], 5365.0)
+
+                        # Admin overview includes BOTH Worker accounts + SaaS user ledgers + totals
+                        r_ov = await saas_routes.api_admin_overview(
+                            make_mocked_request("GET", "/api/admin/overview", headers={"Authorization": f"Bearer {tok_adm}"})
+                        )
+                        self.assertEqual(r_ov.status, 200)
+                        d_ov = json.loads(r_ov.text)
+                        self.assertEqual(d_ov["ledger_totals"]["worker_bank_withdrawn_inr"], 5365.0)
+                        self.assertEqual(d_ov["ledger_totals"]["saas_bank_withdrawn_inr"], 1200.0)
+                        self.assertEqual(d_ov["ledger_totals"]["total_bank_withdrawn_inr"], 6565.0)
+                        saas_u1_acc = [u for u in d_ov["users"] if u["id"] == u1["id"]][0]["accounts"][0]
+                        self.assertEqual(saas_u1_acc["ledger"]["bank_withdrawn_inr"], 1200.0)
+
+                    # Admin updates SaaS account ledger
+                    req_adm_saas = make_mocked_request("POST", f"/api/admin/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_adm}"})
+                    req_adm_saas.match_info["id"] = str(acc1["id"])
+                    req_adm_saas.json = AsyncMock(return_value={"add_withdrawal_inr": 800, "note": "Admin verified sweep"})
+                    r_adm_saas = await saas_routes.api_admin_account_ledger_update(req_adm_saas)
+                    self.assertEqual(r_adm_saas.status, 200)
+                    self.assertEqual(json.loads(r_adm_saas.text)["ledger"]["bank_withdrawn_inr"], 2000.0)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

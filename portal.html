@@ -365,6 +365,86 @@
 
         <div id="portfolio-notice" class="hidden glass rounded-xl p-4 text-xs text-amber-300"></div>
 
+        <!-- TRANSPARENT CAPITAL & BANK WITHDRAWAL PANEL -->
+        <div id="portal-recon-panel" class="glass rounded-2xl p-5 border border-emerald-500/30 bg-emerald-950/15 space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-base">🏦</span>
+              <span class="font-bold text-white">Transparent Capital &amp; Bank Withdrawal Accounting</span>
+              <span id="portal-recon-source-badge" class="hidden px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">LIVE</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span id="portal-recon-total-value" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono">Total Account Value: ₹0.00</span>
+              <button type="button" id="btn-toggle-portal-ledger" onclick="togglePortalLedgerForm()" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30">⚙️ Base Capital / Bank Withdrawal</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base Capital</div>
+              <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="portal-recon-initial">₹50,000.00</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">Deployed Capital</div>
+            </div>
+            <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Futures Wallet (Live)</div>
+              <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="portal-recon-futures">₹0.00</div>
+              <div class="text-[10px] font-semibold mt-0.5" id="portal-recon-variance">— vs Base</div>
+            </div>
+            <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Funding Wallet (Ready)</div>
+              <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="portal-recon-funding">₹0.00</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">Booked Profit Unwithdrawn</div>
+            </div>
+            <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Withdrawn to Bank</div>
+              <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="portal-recon-bank">₹0.00</div>
+              <div class="text-[10px] text-slate-400 mt-0.5 truncate" id="portal-recon-events">No withdrawals yet</div>
+            </div>
+            <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
+              <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Real Profit Above Base</div>
+              <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="portal-recon-net">₹0.00</div>
+              <div class="text-[10px] text-slate-400 mt-0.5" id="portal-recon-booked">Total Booked: ₹0.00</div>
+            </div>
+          </div>
+
+          <p class="text-[11px] text-slate-300 leading-relaxed" id="portal-recon-explanation">
+            Connect or select your Shark Exchange account to view Futures Margin, Funding Wallet balance, and Bank Withdrawals.
+          </p>
+
+          <div id="portal-recon-events-list" class="hidden flex flex-wrap gap-1.5 pt-1"></div>
+
+          <!-- Inline Base Capital & Bank Withdrawal Calibration Form -->
+          <form id="portal-ledger-form" onsubmit="savePortalLedgerCalibration(event)" class="hidden bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-3 mt-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-white text-xs">🏦 Calibrate Initial Base Capital or Record Bank Withdrawal</div>
+              <button type="button" onclick="togglePortalLedgerForm()" class="text-[11px] text-slate-400 hover:text-white">✕ Close</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Initial Base Capital (₹)</label>
+                <input id="inp-ledger-init-cap" type="number" min="100" step="0.01" placeholder="e.g. 50000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">+ Add Bank Withdrawal (₹)</label>
+                <input id="inp-ledger-add-wd" type="number" min="1" step="0.01" placeholder="e.g. 2000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Or Set Total Bank Withdrawn (₹)</label>
+                <input id="inp-ledger-set-wd" type="number" min="0" step="0.01" placeholder="Leave blank unless correcting" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Withdrawal Note (Optional)</label>
+                <input id="inp-ledger-note" type="text" placeholder="e.g. Profit withdrawn to HDFC" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              </div>
+            </div>
+            <div id="portal-ledger-feedback" class="hidden text-[11px] p-2 rounded-lg"></div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[10px] text-slate-400">Note: Funding → Bank and fast Futures → Bank sweeps also auto-detect automatically between syncs.</span>
+              <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs">Save Ledger Update</button>
+            </div>
+          </form>
+        </div>
+
         <div class="glass rounded-2xl p-5">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h2 class="font-bold text-white text-sm">🟢 Active Open Positions</h2>
@@ -639,6 +719,52 @@
           </div>
         </div>
 
+        <div class="glass rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">🏦 All Accounts Capital &amp; Bank Withdrawal Ledger (Worker + SaaS)</h3>
+              <p id="admin-ledger-totals" class="text-[11px] text-emerald-300 mt-0.5">Loading live capital &amp; bank withdrawal totals...</p>
+            </div>
+            <button type="button" onclick="loadAdminOverview()" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-sky-300 font-semibold">🔄 Sync All Accounts</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Source / Account</th><th>Initial Base</th><th>Futures Wallet</th><th>Funding Wallet</th><th>Bank Withdrawn</th><th>Net Profit (&gt;Base)</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="tbl-admin-ledgers" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+          <form id="admin-ledger-editor" onsubmit="submitAdminLedgerEdit(event)" class="hidden bg-slate-950/85 border border-emerald-500/30 rounded-xl p-3.5 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-white">⚙️ Edit Capital / Bank Withdrawal: <span id="adm-led-target-label" class="text-emerald-300 font-mono"></span></div>
+              <button type="button" onclick="closeAdminLedgerEditor()" class="text-slate-400 hover:text-white text-[11px]">✕ Cancel</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Initial Base Capital (₹)</label>
+                <input id="adm-led-init" type="number" min="100" step="0.01" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">+ Add Bank Withdrawal (₹)</label>
+                <input id="adm-led-add" type="number" min="1" step="0.01" placeholder="e.g. 2000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Or Set Total Bank Withdrawn (₹)</label>
+                <input id="adm-led-set" type="number" min="0" step="0.01" placeholder="Current total" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Note</label>
+                <input id="adm-led-note" type="text" placeholder="e.g. Profit swept to bank" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              </div>
+            </div>
+            <div id="adm-led-msg" class="hidden text-[11px] p-2 rounded-lg"></div>
+            <div class="flex justify-end">
+              <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">Save Account Ledger</button>
+            </div>
+          </form>
+        </div>
+
         <div class="glass rounded-2xl p-5">
           <h3 class="font-bold text-white text-sm mb-3">👥 Registered Customers, Subscriptions &amp; Partner UIDs</h3>
           <div class="overflow-x-auto">
@@ -883,7 +1009,7 @@
       }
 
       renderConnectedAccounts(ov.accounts || []);
-      renderPortfolioAccountSelect(ov.accounts || []);
+      renderPortfolioAccountSelect(ov.accounts || [], ov.worker_accounts || []);
       renderAuditLogs(ov.audit_logs || []);
       if (urlCouponParam && !appliedCoupon && !window.__couponAutoTried) {
         window.__couponAutoTried = true;
@@ -912,8 +1038,11 @@
       if (!window.__initialTabChosen) {
         window.__initialTabChosen = true;
         if (currentUser.role === 'admin') {
-          if (window.location.pathname === '/admin' || urlParams.get('tab') === 'admin' || !(ov.accounts || []).length) {
+          const hasWorkerOrSaas = Boolean((ov.accounts || []).length || (ov.worker_accounts || []).length);
+          if (window.location.pathname === '/admin' || urlParams.get('tab') === 'admin' || !hasWorkerOrSaas) {
             showTab('admin');
+          } else {
+            showTab('portfolio');
           }
         } else {
           if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
@@ -1094,19 +1223,82 @@
       if (res.ok) await bootPortal();
     }
 
-    function renderPortfolioAccountSelect(accounts) {
+    let currentPortfolioLedger = { source: 'saas', id: '', initial: 50000, bank: 0 };
+
+    function renderPortfolioAccountSelect(accounts, workerAccounts = []) {
       const sel = document.getElementById('portfolio-account-select');
       if (!sel) return;
-      if (!accounts || accounts.length <= 1) {
+      const opts = [
+        ...(accounts || []).map((a, idx) => ({
+          val: String(a.id),
+          label: `#${idx + 1} ${a.label || 'Shark'}`,
+        })),
+        ...(workerAccounts || []).map(w => ({
+          val: `worker:${w.worker_id}`,
+          label: `${String(w.worker_id) === '1' ? '👑' : '👤'} Worker #${w.worker_id}: ${w.name}`,
+        })),
+      ];
+      if (!opts.length) {
         sel.classList.add('hidden');
-        sel.innerHTML = accounts && accounts.length === 1
-          ? `<option value="${accounts[0].id}">${escHtml(accounts[0].label || 'Shark Main')}</option>`
-          : '';
+        sel.innerHTML = '';
         return;
       }
       const prev = sel.value;
-      sel.innerHTML = accounts.map((a, idx) => `<option value="${a.id}" ${(prev && prev === String(a.id)) || (!prev && idx === 0) ? 'selected' : ''}>#${idx + 1} ${escHtml(a.label || 'Shark')}</option>`).join('');
-      sel.classList.remove('hidden');
+      sel.innerHTML = opts.map((o, idx) => `<option value="${escHtml(o.val)}" ${(prev && prev === o.val) || (!prev && idx === 0) ? 'selected' : ''}>${escHtml(o.label)}</option>`).join('');
+      if (opts.length > 1) sel.classList.remove('hidden');
+      else sel.classList.add('hidden');
+    }
+
+    function togglePortalLedgerForm() {
+      const f = document.getElementById('portal-ledger-form');
+      if (!f) return;
+      f.classList.toggle('hidden');
+      if (!f.classList.contains('hidden')) {
+        const initEl = document.getElementById('inp-ledger-init-cap');
+        const setEl = document.getElementById('inp-ledger-set-wd');
+        const addEl = document.getElementById('inp-ledger-add-wd');
+        const noteEl = document.getElementById('inp-ledger-note');
+        if (initEl && currentPortfolioLedger.initial) initEl.value = currentPortfolioLedger.initial;
+        if (setEl) setEl.value = '';
+        if (addEl) addEl.value = '';
+        if (noteEl) noteEl.value = '';
+      }
+    }
+
+    async function savePortalLedgerCalibration(e) {
+      e.preventDefault();
+      const fb = document.getElementById('portal-ledger-feedback');
+      const initRaw = (document.getElementById('inp-ledger-init-cap')?.value || '').trim();
+      const addRaw = (document.getElementById('inp-ledger-add-wd')?.value || '').trim();
+      const setRaw = (document.getElementById('inp-ledger-set-wd')?.value || '').trim();
+      const noteVal = (document.getElementById('inp-ledger-note')?.value || '').trim();
+      const payload = { note: noteVal };
+      if (initRaw) payload.initial_capital_inr = parseFloat(initRaw);
+      if (addRaw) payload.add_withdrawal_inr = parseFloat(addRaw);
+      else if (setRaw) payload.bank_withdrawn_inr = parseFloat(setRaw);
+
+      let url = '';
+      if (currentPortfolioLedger.source === 'worker') {
+        url = '/api/admin/worker-ledger';
+        payload.ledger_acc_id = String(currentPortfolioLedger.id || '1');
+      } else {
+        const selVal = document.getElementById('portfolio-account-select')?.value || String(currentPortfolioLedger.id || '');
+        if (!selVal || selVal.startsWith('worker:')) return;
+        url = `/api/my/accounts/${encodeURIComponent(selVal)}/ledger`;
+      }
+      const res = await apiFetch(url, { method: 'POST', body: JSON.stringify(payload) });
+      const data = await res.json();
+      if (fb) {
+        fb.classList.remove('hidden');
+        if (res.ok && data.ok) {
+          fb.className = 'text-[11px] p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+          fb.textContent = `Saved! Base: ₹${Number(data.ledger.initial_capital_inr).toLocaleString('en-IN')} | Bank Withdrawn: ₹${Number(data.ledger.bank_withdrawn_inr).toLocaleString('en-IN')}`;
+          await loadLiveStats();
+        } else {
+          fb.className = 'text-[11px] p-2 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          fb.textContent = data.error || 'Failed to update ledger';
+        }
+      }
     }
 
     async function loadLiveStats() {
@@ -1128,16 +1320,63 @@
         const s = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         return n < 0 ? '-₹' + s : (signed ? '+₹' : '₹') + s;
       };
+      const initCap = Number(w.initial_capital_inr !== undefined ? w.initial_capital_inr : 50000);
+      const futuresBal = Number(w.balance_inr || 0);
+      const capVar = Number(w.capital_variance_inr !== undefined ? w.capital_variance_inr : (futuresBal - initCap));
       const totVal = w.total_account_value_inr !== undefined ? w.total_account_value_inr : (w.equity_inr || 0);
       const netAbove = sc.net_trade_pnl_inr !== undefined ? sc.net_trade_pnl_inr : (w.net_trade_pnl_inr || 0);
       const bankWd = Number(w.bank_withdrawn_inr || 0);
       const fundBal = Number(w.funding_balance_inr || 0);
+      const totalBooked = Number(w.total_booked_profit_inr !== undefined ? w.total_booked_profit_inr : (fundBal + bankWd));
+      const roiPct = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (w.total_roi_pct || 0));
+
+      currentPortfolioLedger = {
+        source: d.source || (sel && sel.value && sel.value.startsWith('worker:') ? 'worker' : 'saas'),
+        id: String(d.ledger_account_id || (d.account && d.account.id) || '').replace(/^saas_/, ''),
+        initial: initCap,
+        bank: bankWd,
+      };
+
       document.getElementById('kpi-equity').textContent = fmtInr(totVal);
-      document.getElementById('kpi-margin').textContent = `Futures: ${fmtInr(w.balance_inr || 0)} | Free: ${fmtInr(w.available_margin_inr || 0)}`;
+      document.getElementById('kpi-margin').textContent = `Futures: ${fmtInr(futuresBal)} | Free: ${fmtInr(w.available_margin_inr || 0)}`;
       document.getElementById('kpi-upnl').textContent = fmtInr(w.unrealized_pnl_inr || 0, (w.unrealized_pnl_inr || 0) >= 0);
       document.getElementById('kpi-open-count').textContent = `${(d.active_positions || []).length} open | Fund: ${fmtInr(fundBal)}`;
       document.getElementById('kpi-winrate').textContent = `${sc.win_rate_pct || 0}% (${sc.wins || 0}W/${sc.losses || 0}L/${sc.breakevens || 0}BE)`;
       document.getElementById('kpi-realized').textContent = `Above Base: ${fmtInr(netAbove, true)} | Bank: ${fmtInr(bankWd)}`;
+
+      const srcBadge = document.getElementById('portal-recon-source-badge');
+      if (srcBadge) {
+        srcBadge.classList.remove('hidden');
+        srcBadge.textContent = d.source === 'worker' ? `WORKER LIVE (${(d.account && d.account.name) || 'MAIN'})` : 'REAL SHARK LEDGER';
+      }
+      document.getElementById('portal-recon-total-value').textContent = `Total Account Value: ${fmtInr(totVal)}`;
+      document.getElementById('portal-recon-initial').textContent = fmtInr(initCap);
+      document.getElementById('portal-recon-futures').textContent = fmtInr(futuresBal);
+      const pVarEl = document.getElementById('portal-recon-variance');
+      pVarEl.className = 'text-[10px] font-semibold mt-0.5 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
+      pVarEl.textContent = capVar >= 0 ? `${fmtInr(capVar, true)} above base` : `${fmtInr(capVar)} below base`;
+      document.getElementById('portal-recon-funding').textContent = fmtInr(fundBal);
+      document.getElementById('portal-recon-bank').textContent = fmtInr(bankWd);
+      const pNetEl = document.getElementById('portal-recon-net');
+      pNetEl.className = 'text-sm font-extrabold font-mono mt-0.5 ' + (netAbove >= 0 ? 'text-emerald-400' : 'text-rose-400');
+      pNetEl.textContent = fmtInr(netAbove, true);
+      document.getElementById('portal-recon-booked').textContent = `Booked (Fund+Bank): ${fmtInr(totalBooked)}`;
+
+      const evs = w.withdrawal_events || [];
+      const pEvEl = document.getElementById('portal-recon-events');
+      const pEvList = document.getElementById('portal-recon-events-list');
+      if (evs.length > 0) {
+        pEvEl.textContent = evs.slice(0, 2).map(ev => `${ev.date}: ₹${Math.round(Number(ev.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
+        pEvList.classList.remove('hidden');
+        pEvList.innerHTML = evs.map(ev => `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300 font-mono" title="${escHtml(ev.note || '')}">🏦 ${escHtml(ev.date)}: ${fmtInr(ev.amount_inr)} — ${escHtml(ev.note || 'Bank Withdrawal')}</span>`).join('');
+      } else {
+        pEvEl.textContent = bankWd > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
+        pEvList.classList.add('hidden');
+        pEvList.innerHTML = '';
+      }
+
+      document.getElementById('portal-recon-explanation').textContent =
+        `Initial Base (${fmtInr(initCap)}) vs Futures (${fmtInr(futuresBal)}, ${capVar >= 0 ? fmtInr(capVar, true) : fmtInr(capVar)}) + Funding (${fmtInr(fundBal)}) + Bank Withdrawn (${fmtInr(bankWd)}) = Total Net Profit Above Base ${fmtInr(netAbove, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${sc.total_executed || 0} closed trades.`;
 
       document.getElementById('tbl-active-positions').innerHTML = (d.active_positions || []).map(p => `
         <tr><td class="py-2 font-bold text-white">${escHtml(p.symbol)}</td><td>${escHtml(p.signal)}</td><td>${escHtml(p.quantity)}</td><td>${escHtml(p.entry)}</td><td>${escHtml(p.mark_price)}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(p.unrealized_pnl_inr, (p.unrealized_pnl_inr || 0) >= 0)}</td><td>${escHtml(p.current_sl)} / ${escHtml(p.tp1)}</td></tr>
@@ -1381,6 +1620,7 @@
         ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
         : 'Static IP: NOT SET (Dynamic)';
       document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
+      renderAdminLedgers(d.worker_accounts || [], d.users || [], d.ledger_totals || {});
       renderAdminCoupons(d.coupons || []);
       document.getElementById('tbl-admin-users').innerHTML = (d.users || []).map(u => {
         const ent = u.entitlements || {};
@@ -1407,6 +1647,126 @@
           </tr>
         `;
       }).join('');
+    }
+
+    let adminLedgerTarget = null;
+
+    function fmtAdminInr(v, signed = false) {
+      if (v === null || v === undefined || v === '') return '—';
+      const n = Number(v || 0);
+      const s = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return n < 0 ? '-₹' + s : (signed ? '+₹' : '₹') + s;
+    }
+
+    function renderAdminLedgers(workerAccs, users, totals) {
+      const totEl = document.getElementById('admin-ledger-totals');
+      if (totEl) {
+        totEl.textContent = `Total Bank Withdrawn: ${fmtAdminInr(totals.total_bank_withdrawn_inr || 0)} (Worker: ${fmtAdminInr(totals.worker_bank_withdrawn_inr || 0)} | SaaS Users: ${fmtAdminInr(totals.saas_bank_withdrawn_inr || 0)})`;
+      }
+      const rows = [];
+      (workerAccs || []).forEach(wa => {
+        const profit = Number(wa.net_profit_above_base_inr || 0);
+        const evTitle = (wa.withdrawal_events || []).map(e => `${e.date}: ₹${e.amount_inr} (${e.note || ''})`).join('\n');
+        rows.push(`
+          <tr>
+            <td class="py-2">
+              <div class="font-bold text-white">${String(wa.worker_id) === '1' ? '👑' : '👤'} Worker #${escHtml(wa.worker_id)}: ${escHtml(wa.name)}</div>
+              <div class="text-[10px] text-slate-400">${wa.online ? '🟢 Online' : '🟡 Offline'} • ${wa.active_count || 0} open • ${wa.total_executed || 0} closed</div>
+            </td>
+            <td class="font-mono text-slate-200">${fmtAdminInr(wa.initial_capital_inr)}</td>
+            <td class="font-mono text-sky-300">${fmtAdminInr(wa.futures_balance_inr)}</td>
+            <td class="font-mono text-teal-300">${fmtAdminInr(wa.funding_balance_inr)}</td>
+            <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(wa.bank_withdrawn_inr)}</td>
+            <td class="font-mono font-bold ${profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtAdminInr(profit, true)} (${Number(wa.roi_pct || 0).toFixed(2)}%)</td>
+            <td class="space-x-1 whitespace-nowrap">
+              <button type="button" onclick="openAdminLedgerEditor('worker', '${escHtml(wa.worker_id)}', '${escHtml(wa.name)}', ${Number(wa.initial_capital_inr || 50000)}, ${Number(wa.bank_withdrawn_inr || 0)})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
+              <a href="/audit?account=${encodeURIComponent(wa.worker_id)}" class="inline-block px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-bold">📊 Audit</a>
+            </td>
+          </tr>
+        `);
+      });
+
+      (users || []).forEach(u => {
+        (u.accounts || []).forEach(a => {
+          const led = a.ledger || {};
+          const fut = led.last_futures_inr;
+          const fund = led.last_funding_inr;
+          const bank = Number(led.bank_withdrawn_inr || 0);
+          const init = Number(led.initial_capital_inr || 50000);
+          const estNet = (fut !== null && fut !== undefined) ? (Number(fut) + Number(fund || 0) + bank - init) : null;
+          const evTitle = (led.withdrawal_events || []).map(e => `${e.date}: ₹${e.amount_inr} (${e.note || ''})`).join('\n');
+          rows.push(`
+            <tr>
+              <td class="py-2">
+                <div class="font-bold text-white">💼 SaaS #${a.id}: ${escHtml(u.full_name || u.email || 'User')}</div>
+                <div class="text-[10px] text-slate-400">${escHtml(a.label || 'Shark')} (${escHtml(a.api_key_masked || '')})</div>
+              </td>
+              <td class="font-mono text-slate-200">${fmtAdminInr(init)}</td>
+              <td class="font-mono text-sky-300">${fmtAdminInr(fut)}</td>
+              <td class="font-mono text-teal-300">${fmtAdminInr(fund)}</td>
+              <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(bank)}</td>
+              <td class="font-mono font-bold ${(estNet || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${estNet === null ? 'Sync pending' : fmtAdminInr(estNet, true)}</td>
+              <td class="space-x-1 whitespace-nowrap">
+                <button type="button" onclick="openAdminLedgerEditor('saas', '${a.id}', '${escHtml((u.full_name || u.email || 'SaaS User') + ' • ' + (a.label || 'Shark'))}', ${init}, ${bank})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
+              </td>
+            </tr>
+          `);
+        });
+      });
+
+      const tb = document.getElementById('tbl-admin-ledgers');
+      if (tb) tb.innerHTML = rows.join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No exchange accounts configured yet</td></tr>';
+    }
+
+    function openAdminLedgerEditor(source, id, label, initCap, bankTotal) {
+      adminLedgerTarget = { source, id };
+      document.getElementById('adm-led-target-label').textContent = `${source.toUpperCase()} #${id} — ${label}`;
+      document.getElementById('adm-led-init').value = initCap || 50000;
+      document.getElementById('adm-led-add').value = '';
+      document.getElementById('adm-led-set').value = '';
+      document.getElementById('adm-led-note').value = '';
+      const msg = document.getElementById('adm-led-msg');
+      if (msg) msg.classList.add('hidden');
+      document.getElementById('admin-ledger-editor').classList.remove('hidden');
+    }
+
+    function closeAdminLedgerEditor() {
+      adminLedgerTarget = null;
+      document.getElementById('admin-ledger-editor').classList.add('hidden');
+    }
+
+    async function submitAdminLedgerEdit(e) {
+      e.preventDefault();
+      if (!adminLedgerTarget) return;
+      const initRaw = (document.getElementById('adm-led-init').value || '').trim();
+      const addRaw = (document.getElementById('adm-led-add').value || '').trim();
+      const setRaw = (document.getElementById('adm-led-set').value || '').trim();
+      const note = (document.getElementById('adm-led-note').value || '').trim();
+      const body = { note };
+      if (initRaw) body.initial_capital_inr = parseFloat(initRaw);
+      if (addRaw) body.add_withdrawal_inr = parseFloat(addRaw);
+      else if (setRaw) body.bank_withdrawn_inr = parseFloat(setRaw);
+
+      let url = '';
+      if (adminLedgerTarget.source === 'worker') {
+        url = '/api/admin/worker-ledger';
+        body.ledger_acc_id = String(adminLedgerTarget.id);
+      } else {
+        url = `/api/admin/accounts/${encodeURIComponent(adminLedgerTarget.id)}/ledger`;
+      }
+      const res = await apiFetch(url, { method: 'POST', body: JSON.stringify(body) });
+      const data = await res.json();
+      const msg = document.getElementById('adm-led-msg');
+      msg.classList.remove('hidden');
+      if (res.ok && data.ok) {
+        msg.className = 'text-[11px] p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        msg.textContent = `Updated! Initial Base: ${fmtAdminInr(data.ledger.initial_capital_inr)} | Bank Withdrawn: ${fmtAdminInr(data.ledger.bank_withdrawn_inr)}`;
+        await loadAdminOverview();
+        await loadLiveStats();
+      } else {
+        msg.className = 'text-[11px] p-2 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        msg.textContent = data.error || 'Failed to save ledger update';
+      }
     }
 
     async function saveAdminAffiliate(e) {

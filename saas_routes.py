@@ -387,20 +387,87 @@ def _compute_next_onboarding_step(user: Dict[str, Any], ent: Dict[str, Any], acc
     return "select_plan"
 
 
+def _attach_ledger_summaries(accounts: list, summaries: dict) -> list:
+    """Attaches cached /data ledger summary to serialized SaaS account dicts cleanly."""
+    for a in accounts:
+        s = summaries.get(f"saas_{a.get('id')}") or {}
+        a["ledger"] = {
+            "initial_capital_inr": s.get("initial_capital_inr", 50000.0),
+            "bank_withdrawn_inr": s.get("bank_withdrawn_inr", 0.0),
+            "last_futures_inr": s.get("last_futures_inr"),
+            "last_funding_inr": s.get("last_funding_inr"),
+            "withdrawal_events": s.get("withdrawal_events") or [],
+        }
+    return accounts
+
+
+def _summarize_worker_payload(w_id: str, name: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    w = (payload or {}).get("wallet") or {}
+    sc = (payload or {}).get("scorecard") or {}
+    return {
+        "worker_id": str(w_id),
+        "ledger_acc_id": str(w_id),
+        "name": name,
+        "online": bool(payload and payload.get("status") == "online"),
+        "initial_capital_inr": float(w.get("initial_capital_inr", 50000.0) or 50000.0),
+        "futures_balance_inr": float(w.get("balance_inr", 0.0) or 0.0),
+        "funding_balance_inr": float(w.get("funding_balance_inr", 0.0) or 0.0),
+        "bank_withdrawn_inr": float(w.get("bank_withdrawn_inr", 0.0) or 0.0),
+        "net_profit_above_base_inr": float(sc.get("net_trade_pnl_inr", w.get("net_trade_pnl_inr", 0.0)) or 0.0),
+        "total_account_value_inr": float(w.get("total_account_value_inr", 0.0) or 0.0),
+        "roi_pct": float(sc.get("total_roi_trade_pct", w.get("total_roi_pct", 0.0)) or 0.0),
+        "total_executed": int(sc.get("total_executed", 0) or 0),
+        "active_count": len((payload or {}).get("active_positions") or []),
+        "withdrawal_events": list(w.get("withdrawal_events") or []),
+    }
+
+
+async def _get_worker_account_names_async() -> list:
+    from web_dashboard import _fetch_worker_live_stats_async
+    d, _ = await _fetch_worker_live_stats_async()
+    all_accs = ((d or {}).get("account") or {}).get("all_accounts") or []
+    return [{"worker_id": str(a.get("id")), "name": str(a.get("name") or f"Account {a.get('id')}")} for a in all_accs if a.get("id") is not None]
+
+
+async def _get_worker_accounts_overview_async() -> list:
+    from web_dashboard import _fetch_worker_live_stats_async
+    d1, _ = await _fetch_worker_live_stats_async()
+    all_accs = ((d1 or {}).get("account") or {}).get("all_accounts") or []
+    if not all_accs:
+        return [_summarize_worker_payload("1", "Main_Account", d1)] if d1 else []
+
+    first_id = str(((d1 or {}).get("account") or {}).get("id") or "1")
+    async def _fetch_one(a: dict):
+        aid = str(a.get("id"))
+        aname = str(a.get("name") or f"Account {aid}")
+        if aid == first_id and d1:
+            return _summarize_worker_payload(aid, aname, d1)
+        payload, _ = await _fetch_worker_live_stats_async(account_param=aid)
+        return _summarize_worker_payload(aid, aname, payload)
+
+    return list(await asyncio.gather(*[_fetch_one(a) for a in all_accs]))
+
+
 # ── Authenticated Customer APIs ────────────────────────────────────────────────
 async def api_my_overview(request: web.Request) -> web.Response:
     user, err_resp = require_auth(request)
     if err_resp is not None:
         return err_resp
+    from web_dashboard import get_all_ledger_summaries
     db = get_saas_db()
     ent = db.get_entitlements(user["id"])
-    accounts = db.get_user_exchange_accounts(user["id"], include_secrets=False)
+    accounts = _attach_ledger_summaries(
+        db.get_user_exchange_accounts(user["id"], include_secrets=False),
+        get_all_ledger_summaries(),
+    )
     logs = db.get_user_audit_logs(user["id"], limit=30)
     latest_checkout = db.get_latest_user_checkout(user["id"])
+    worker_accounts = await _get_worker_account_names_async() if user.get("role") == "admin" else []
     return json_ok({
         "user": _sanitize_user(user),
         "entitlements": ent,
         "accounts": accounts,
+        "worker_accounts": worker_accounts,
         "audit_logs": logs,
         "latest_checkout": latest_checkout,
         "next_step": _compute_next_onboarding_step(user, ent, accounts),
@@ -459,11 +526,33 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
         return err_resp
 
     from executor import executor
-    from web_dashboard import get_real_live_dashboard_payload_async
+    from web_dashboard import get_real_live_dashboard_payload_async, _fetch_worker_live_stats_async
 
-    acc_id_q = request.query.get("account_id")
+    acc_id_q = (request.query.get("account_id") or "").strip()
     db = get_saas_db()
     user_accs = db.get_user_exchange_accounts(user["id"], include_secrets=False)
+
+    # Admin viewing Worker live accounts (explicit worker:<id> or Admin with no personal SaaS accounts)
+    if user.get("role") == "admin" and (
+        acc_id_q.startswith("worker:") or (not acc_id_q and not user_accs)
+    ):
+        w_id = acc_id_q.split(":", 1)[1].strip() if acc_id_q.startswith("worker:") else "1"
+        payload, st_code = await _fetch_worker_live_stats_async(account_param=w_id or "1")
+        if payload is None:
+            return json_ok({
+                "connected": False,
+                "source": "worker",
+                "message": "Live worker stats temporarily unreachable — click Refresh.",
+                "active_positions": [],
+                "resting_orders": [],
+                "recent_executed_trades": [],
+            }, status=st_code if st_code >= 400 else 502)
+        out = dict(payload)
+        out["connected"] = True
+        out["source"] = "worker"
+        out["ledger_account_id"] = str((out.get("account") or {}).get("id") or w_id or "1")
+        return json_ok(out)
+
     if not user_accs:
         return json_ok({
             "connected": False,
@@ -473,7 +562,7 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
             "recent_executed_trades": [],
         })
 
-    target_id = int(acc_id_q) if (acc_id_q and acc_id_q.isdigit()) else user_accs[0]["id"]
+    target_id = int(acc_id_q) if acc_id_q.isdigit() else user_accs[0]["id"]
     if not any(a["id"] == target_id for a in user_accs):
         return json_err("Forbidden: account does not belong to you.", status=403)
 
@@ -486,6 +575,8 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
             s, isolated=True, target_acc_override=target_exec
         )
     payload["connected"] = True
+    payload["source"] = "saas"
+    payload["ledger_account_id"] = f"saas_{target_id}"
     return json_ok(payload)
 
 
@@ -612,6 +703,46 @@ async def api_my_accounts_test(request: web.Request) -> web.Response:
     db.update_account_test_result(acc_id, "ok" if res.get("ok") else "error", res.get("message", ""))
     db.log_audit(user["id"], "test_connection", "ok" if res.get("ok") else "error", res.get("message", ""), account_id=acc_id)
     return json_ok(res, status=200 if res.get("ok") else 400)
+
+
+async def _handle_saas_ledger_calibration(acc_id: int, body: Dict[str, Any], actor_uid: int) -> web.Response:
+    from web_dashboard import calibrate_account_ledger
+    try:
+        summary = calibrate_account_ledger(
+            ledger_acc_id=f"saas_{acc_id}",
+            initial_capital_inr=body.get("initial_capital_inr"),
+            bank_withdrawn_inr=body.get("bank_withdrawn_inr"),
+            add_withdrawal_inr=body.get("add_withdrawal_inr"),
+            withdrawal_note=str(body.get("note") or ""),
+            withdrawal_date=str(body.get("date") or ""),
+        )
+    except (ValueError, TypeError) as ve:
+        return json_err(str(ve), status=400)
+    get_saas_db().log_audit(
+        actor_uid,
+        "ledger",
+        "updated",
+        f"Updated base capital/bank withdrawal for account #{acc_id} (Base=₹{summary['initial_capital_inr']:,.2f}, Bank=₹{summary['bank_withdrawn_inr']:,.2f})",
+        account_id=acc_id,
+    )
+    return json_ok({"ok": True, "ledger": summary})
+
+
+async def api_my_account_ledger_update(request: web.Request) -> web.Response:
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    acc_id_raw = request.match_info.get("id", "")
+    if not acc_id_raw.isdigit():
+        return json_err("Invalid account id.", status=400)
+    acc_id = int(acc_id_raw)
+    acc = get_saas_db().get_exchange_account(acc_id, include_secrets=False)
+    if not acc or (acc["user_id"] != user["id"] and user.get("role") != "admin"):
+        return json_err("Account not found.", status=404)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    return await _handle_saas_ledger_calibration(acc_id, body, user["id"])
 
 
 # ── Billing & Webhooks ─────────────────────────────────────────────────────────
@@ -752,11 +883,74 @@ async def api_admin_overview(request: web.Request) -> web.Response:
     if err_resp is not None:
         return err_resp
     from saas_worker import signal_worker
+    from web_dashboard import get_all_ledger_summaries
     overview = get_saas_db().get_admin_overview_stats()
+    summaries = get_all_ledger_summaries()
+    saas_bank_total = 0.0
+    for u in overview.get("users") or []:
+        _attach_ledger_summaries(u.get("accounts") or [], summaries)
+        for a in u.get("accounts") or []:
+            saas_bank_total += float((a.get("ledger") or {}).get("bank_withdrawn_inr") or 0.0)
+    worker_accounts = await _get_worker_accounts_overview_async()
+    worker_bank_total = sum(float(wa.get("bank_withdrawn_inr") or 0.0) for wa in worker_accounts)
+    overview["worker_accounts"] = worker_accounts
+    overview["ledger_totals"] = {
+        "worker_bank_withdrawn_inr": round(worker_bank_total, 2),
+        "saas_bank_withdrawn_inr": round(saas_bank_total, 2),
+        "total_bank_withdrawn_inr": round(worker_bank_total + saas_bank_total, 2),
+    }
     overview["worker"] = signal_worker.get_metrics()
     overview["static_egress_ip"] = _get_static_egress_ip()
     overview["proxy_configured"] = bool(get_configured_proxy_url())
     return json_ok(overview, request=request)
+
+
+async def api_admin_account_ledger_update(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    acc_id_raw = request.match_info.get("id", "")
+    if not acc_id_raw.isdigit():
+        return json_err("Invalid account id.", status=400)
+    acc_id = int(acc_id_raw)
+    acc = get_saas_db().get_exchange_account(acc_id, include_secrets=False)
+    if not acc:
+        return json_err("SaaS exchange account not found.", status=404)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    return await _handle_saas_ledger_calibration(acc_id, body, int((admin_user or {}).get("id") or acc["user_id"]))
+
+
+async def api_admin_worker_ledger_update(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not admin_secret:
+        return json_err("ADMIN_API_SECRET is not configured for remote worker ledger updates.", status=503)
+    worker_base = (
+        os.getenv("LIVE_WORKER_URL")
+        or "https://worker-production-e82be7c6.up.railway.app"
+    ).strip().rstrip("/")
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+            async with s.post(
+                f"{worker_base}/api/admin/ledger",
+                json=body,
+                headers={"Authorization": f"Bearer {admin_secret}"},
+            ) as resp:
+                data = await resp.json()
+                if resp.status != 200:
+                    return json_err(data.get("error") or "Worker rejected ledger update.", status=resp.status)
+    except Exception as e:
+        return json_err(f"Failed to update worker ledger: {e}", status=502)
+    import web_dashboard as wd
+    wd._worker_proxy_cache.clear()
+    return json_ok(data)
 
 
 async def api_admin_kill_switch(request: web.Request) -> web.Response:
@@ -1364,6 +1558,7 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_put("/api/my/accounts/{id}", api_my_accounts_update)
     app.router.add_delete("/api/my/accounts/{id}", api_my_accounts_delete)
     app.router.add_post("/api/my/accounts/{id}/test", api_my_accounts_test)
+    app.router.add_post("/api/my/accounts/{id}/ledger", api_my_account_ledger_update)
 
     # Billing & Webhooks
     app.router.add_post("/api/billing/validate-coupon", api_billing_validate_coupon)
@@ -1373,6 +1568,8 @@ def register_saas_routes(app: web.Application) -> None:
 
     # Admin RBAC
     app.router.add_get("/api/admin/overview", api_admin_overview)
+    app.router.add_post("/api/admin/accounts/{id}/ledger", api_admin_account_ledger_update)
+    app.router.add_post("/api/admin/worker-ledger", api_admin_worker_ledger_update)
     app.router.add_post("/api/admin/kill-switch", api_admin_kill_switch)
     app.router.add_post("/api/admin/affiliate", api_admin_affiliate_update)
     app.router.add_post("/api/admin/subscriptions/grant", api_admin_grant_subscription)
