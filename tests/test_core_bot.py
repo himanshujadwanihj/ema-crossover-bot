@@ -3367,6 +3367,17 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     finally:
                         executor.is_configured = orig_cfg_exec
 
+                    # 6. Worker /anuj client_dashboard.html regression checks (IST times, Profit Factor, wrapped bank payouts)
+                    r_w_anuj = await wd.client_dashboard_handler(make_mocked_request("GET", "/anuj"))
+                    self.assertEqual(r_w_anuj.status, 200)
+                    self.assertIn("ANUJ SHARMA", r_w_anuj.text)
+                    self.assertIn("c.time_ist", r_w_anuj.text)
+                    self.assertIn('leading-snug break-words" id="recon-withdrawal-events"', r_w_anuj.text)
+                    self.assertNotIn('truncate" id="recon-withdrawal-events"', r_w_anuj.text)
+                    self.assertIn("kpi-profit-factor", r_w_anuj.text)
+                    self.assertIn("kpi-bank-card1", r_w_anuj.text)
+                    self.assertIn("Latest ${closed.length} of ${totalExec} Trades", r_w_anuj.text)
+
 
 if __name__ == "__main__":
     unittest.main()
