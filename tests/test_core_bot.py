@@ -3657,11 +3657,16 @@ class TestSaaSActivationControlsAndBridge(unittest.IsolatedAsyncioTestCase):
                     finally:
                         saas_worker.signal_worker._queue = orig_q
 
-                    # 5. Admin Portal HTML contains upgraded widgets
+                    # 5. Admin Portal HTML contains upgraded widgets & softened software-only copy + WhatsApp /contact
                     r_p = await saas_routes.portal_handler(make_mocked_request("GET", "/admin"))
                     self.assertEqual(r_p.status, 200)
-                    for marker in ("admin-kpi-grid", "admin-readiness-grid", "tbl-admin-checkouts", "tbl-admin-logs", "admin-user-search"):
+                    for marker in ("admin-kpi-grid", "admin-readiness-grid", "tbl-admin-checkouts", "tbl-admin-logs", "admin-user-search", "wa.me/918006223423"):
                         self.assertIn(marker, r_p.text)
+                    self.assertNotIn("Copy-Trading", r_p.text)
+                    r_cnt = await saas_routes.legal_page_handler(make_mocked_request("GET", "/contact"))
+                    self.assertEqual(r_cnt.status, 200)
+                    self.assertIn("8006223423", r_cnt.text)
+                    self.assertIn("https://wa.me/918006223423", r_cnt.text)
             finally:
                 saas_routes._worker_admin_overview_cache.clear()
                 saas_routes._worker_admin_overview_cache.update(orig_cache)

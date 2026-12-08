@@ -1647,7 +1647,7 @@ _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
         <h3>2. Non-Custodial Funds &amp; API Permissions</h3>
         <p>All funds stay inside your own exchange account at all times. You must keep <b>Withdrawals disabled</b> on API keys connected to our portal and whitelist only the server IP displayed inside your setup dashboard.</p>
         <h3>3. Fixed Execution Parameters &amp; Market Risk</h3>
-        <p>Automated execution uses system-defined risk rules (10x fixed leverage, 4.0% free wallet margin per setup, 1 exchange account per subscription). Trading futures and digital assets carries substantial market risk and possible capital loss. Past backtests or signals do not guarantee future profits.</p>
+        <p>Automated workflow execution applies system-defined risk controls (10x fixed leverage cap, 4.0% free wallet margin per setup, 1 exchange account per subscription). Automated market execution carries substantial market risk and possible capital loss. Historical backtests or indicator alerts do not guarantee future performance.</p>
         <h3>4. Subscriptions &amp; Auto-Stop</h3>
         <p>Subscriptions cover fixed terms (Signals Monthly ₹1,000/30d, Auto-Trade Monthly ₹1,800/30d, Auto-Trade Quarterly ₹4,800/90d). Automated signal delivery and new order execution stop automatically upon expiry unless renewed.</p>
         """,
@@ -1687,7 +1687,7 @@ _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
         <div class="info-box">
           <p><b>Business / Brand Name:</b> {biz}</p>
           <p><b>Support Email:</b> <a href="mailto:{email}">{email}</a></p>
-          <p><b>Support Phone:</b> {phone}</p>
+          <p><b>WhatsApp / Support Phone:</b> {phone_html}</p>
           <p><b>Operating Address:</b> {addr}</p>
           <p><b>Telegram Bot Support:</b> @Alpha_Crypto_SignalBot</p>
           <p><b>Support Hours:</b> Monday – Saturday, 10:00 AM – 7:00 PM IST</p>
@@ -1702,9 +1702,18 @@ def _render_legal_page(path: str) -> web.Response:
     title, raw_body = _LEGAL_SECTIONS.get(canon, _LEGAL_SECTIONS["/terms"])
     biz = html.escape((os.getenv("BUSINESS_NAME") or "AlphaSniper Software").strip())
     email = html.escape((os.getenv("SUPPORT_EMAIL") or os.getenv("ADMIN_EMAIL") or "support@alphasniper.app").strip())
-    phone = html.escape((os.getenv("SUPPORT_PHONE") or "Email / Telegram Ticket Support").strip())
+    phone_raw = (os.getenv("SUPPORT_PHONE") or "+91 8006223423").strip()
+    phone_digits = re.sub(r"\D+", "", phone_raw)
+    if len(phone_digits) == 10:
+        wa_digits = "91" + phone_digits
+    else:
+        wa_digits = phone_digits
+    if wa_digits:
+        phone_html = f'{html.escape(phone_raw)} (<a href="https://wa.me/{wa_digits}" target="_blank" rel="noopener noreferrer">Chat on WhatsApp ↗</a>)'
+    else:
+        phone_html = html.escape(phone_raw)
     addr = html.escape((os.getenv("BUSINESS_ADDRESS") or "India (Online SaaS Software Operations)").strip())
-    body_html = raw_body.format(biz=biz, email=email, phone=phone, addr=addr)
+    body_html = raw_body.format(biz=biz, email=email, phone=html.escape(phone_raw), phone_html=phone_html, addr=addr)
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
