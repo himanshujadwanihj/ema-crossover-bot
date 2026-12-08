@@ -224,6 +224,7 @@
         <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
           <div class="text-[10px] text-slate-400 uppercase">Bank Withdrawn</div>
           <div class="text-sm font-bold text-emerald-400 font-mono" id="recon-bank">₹0.00</div>
+          <div class="text-[10px] text-slate-400 mt-0.5 truncate" id="recon-withdrawal-events">No withdrawals yet</div>
         </div>
         <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
           <div class="text-[10px] text-emerald-300 uppercase">Net Profit (&gt;Base)</div>
@@ -561,6 +562,16 @@
       document.getElementById('recon-futures').textContent = formatCurrencyINR(bal);
       document.getElementById('recon-funding').textContent = formatCurrencyINR(fundingBal);
       document.getElementById('recon-bank').textContent = formatCurrencyINR(bankWithdrawn);
+      const reconEvEl = document.getElementById('recon-withdrawal-events');
+      if (reconEvEl) {
+        const evs = wallet.withdrawal_events || [];
+        if (evs.length > 0) {
+          reconEvEl.textContent = evs.map(ev => `${ev.date}: ₹${Math.round(Number(ev.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
+          reconEvEl.title = evs.map(ev => `${ev.date} — ${formatCurrencyINR(ev.amount_inr)} (${ev.note || ''})`).join('\n');
+        } else {
+          reconEvEl.textContent = bankWithdrawn > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
+        }
+      }
       const reconNetEl = document.getElementById('recon-net');
       reconNetEl.textContent = formatCurrencyINR(netProfit, true);
       reconNetEl.className = 'text-sm font-extrabold font-mono ' + (netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400');

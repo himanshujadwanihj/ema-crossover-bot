@@ -3194,5 +3194,116 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             executor.accounts = orig_accounts
 
 
+class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
+    async def test_fast_futures_bank_sweep_2sync_and_admin_ledger_api(self):
+        import json
+        import tempfile
+        import web_dashboard as wd
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_ledger = os.path.join(tmpdir, "ledger_fast.json")
+            with patch.object(wd, "LEDGER_FILE", temp_ledger):
+                # 1. Baseline snapshot for Account 3 (₹50,000 Futures, ₹0 Funding)
+                s0 = wd._reconcile_shark_account_state(
+                    ledger_acc_id="3",
+                    live_closed_trades=[],
+                    futures_balance_inr=50000.0,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    fees_paid_inr=10.0,
+                )
+                self.assertEqual(s0["bank_withdrawn_inr"], 0.0)
+
+                # 2. Drop of ₹400 appears without closed trade yet (delayed SL test) -> held as pending
+                s_lag1 = wd._reconcile_shark_account_state(
+                    ledger_acc_id="3",
+                    live_closed_trades=[],
+                    futures_balance_inr=49600.0,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    fees_paid_inr=10.0,
+                )
+                self.assertEqual(s_lag1["bank_withdrawn_inr"], 0.0)
+
+                # Next sync (>5s later) returns the -₹400 closed SL -> candidate clears cleanly
+                delayed_sl = [{
+                    "symbol": "SOLUSDT", "signal": "BUY", "status": "STOP LOSS HIT",
+                    "entry": 100.0, "quantity": 1.0, "pnl_inr": -400.0, "pnl_usd": -4.3,
+                    "closed_at": "2026-12-08T04:00:00Z",
+                }]
+                with patch("web_dashboard.time.time", return_value=9999999999.0):
+                    s_lag2 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="3",
+                        live_closed_trades=delayed_sl,
+                        futures_balance_inr=49600.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        fees_paid_inr=10.0,
+                    )
+                self.assertEqual(s_lag2["bank_withdrawn_inr"], 0.0)
+
+                # 3. Genuine fast Futures->Funding->Bank withdrawal of ₹1,800 (completed between syncs)
+                s_fast1 = wd._reconcile_shark_account_state(
+                    ledger_acc_id="3",
+                    live_closed_trades=delayed_sl,
+                    futures_balance_inr=47800.0,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=92.5,
+                    fees_paid_inr=10.0,
+                )
+                self.assertEqual(s_fast1["bank_withdrawn_inr"], 0.0)
+
+                # Sync N+1 (>5s later) with another +₹300 WIN closed (balance now 48100): still verifies ₹1,800!
+                win_after = delayed_sl + [{
+                    "symbol": "ETHUSDT", "signal": "BUY", "status": "TAKE PROFIT (WIN)",
+                    "entry": 2000.0, "quantity": 0.1, "pnl_inr": 300.0, "pnl_usd": 3.2,
+                    "closed_at": "2026-12-08T05:00:00Z",
+                }]
+                with patch("web_dashboard.time.time", return_value=9999999999.0):
+                    s_fast2 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="3",
+                        live_closed_trades=win_after,
+                        futures_balance_inr=48100.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        fees_paid_inr=10.0,
+                    )
+                self.assertAlmostEqual(s_fast2["bank_withdrawn_inr"], 1800.0, places=2)
+                self.assertEqual(len(s_fast2["withdrawal_events"]), 1)
+
+                # 4. Protected /api/admin/ledger fail-closed check & valid calibration
+                with patch.dict(os.environ, {"ADMIN_API_SECRET": ""}, clear=False):
+                    r503 = await wd.api_admin_ledger_handler(make_mocked_request("POST", "/api/admin/ledger"))
+                    self.assertEqual(r503.status, 503)
+
+                with patch.dict(os.environ, {"ADMIN_API_SECRET": "sec_worker_123"}):
+                    r401 = await wd.api_admin_ledger_handler(
+                        make_mocked_request("POST", "/api/admin/ledger", headers={"Authorization": "Bearer wrong"})
+                    )
+                    self.assertEqual(r401.status, 401)
+
+                    req_ok = make_mocked_request(
+                        "POST", "/api/admin/ledger", headers={"Authorization": "Bearer sec_worker_123"}
+                    )
+                    req_ok.json = AsyncMock(return_value={
+                        "ledger_acc_id": "3",
+                        "initial_capital_inr": 35000,
+                        "add_withdrawal_inr": 500,
+                        "note": "Manual HDFC payout",
+                    })
+                    r200 = await wd.api_admin_ledger_handler(req_ok)
+                    self.assertEqual(r200.status, 200)
+                    d200 = json.loads(r200.text)["ledger"]
+                    self.assertEqual(d200["initial_capital_inr"], 35000.0)
+                    self.assertAlmostEqual(d200["bank_withdrawn_inr"], 2300.0, places=2)
+                    self.assertEqual(wd.get_all_ledger_summaries()["3"]["bank_withdrawn_inr"], 2300.0)
+
+
 if __name__ == "__main__":
     unittest.main()
