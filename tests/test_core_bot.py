@@ -3308,6 +3308,65 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(r_tx_unauth.status, 401)
 
+                    # 5. Public Audit /api/live-stats strictly forces Account 1 & hides Anuj/other accounts;
+                    #    isolated=1 allows personal view; Admin Bearer + all_accounts=1 exposes all accounts.
+                    captured_calls = []
+
+                    async def _fake_payload_builder(sess, account_identifier=None, isolated=False, include_all_accounts=False):
+                        captured_calls.append((account_identifier, isolated, include_all_accounts))
+                        accs = [{"id": 1, "name": "Main_Account"}, {"id": 2, "name": "Anuj Sharma"}]
+                        sel = accs[1] if str(account_identifier) == "2" else accs[0]
+                        return {
+                            "status": "online",
+                            "mode": "REAL LIVE TRADING (SHARK EXCHANGE)",
+                            "wallet": {"balance_inr": 48460.82, "bank_withdrawn_inr": 5365.0},
+                            "account": {
+                                "id": sel["id"],
+                                "name": sel["name"],
+                                "all_accounts": accs if (include_all_accounts and not isolated) else [sel],
+                            },
+                        }
+
+                    import config as cfg
+                    from executor import executor
+                    orig_cfg_exec = executor.is_configured
+                    executor.is_configured = lambda: True
+                    try:
+                        with patch.object(cfg, "PAPER_TRADING_ENABLED", False), \
+                             patch.object(wd, "get_real_live_dashboard_payload_async", _fake_payload_builder):
+                            # Public /api/live-stats -> Account 1 only, single all_accounts entry
+                            r_pub = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                            d_pub = json.loads(r_pub.text)
+                            self.assertEqual(captured_calls[-1], ("1", False, False))
+                            self.assertEqual(d_pub["account"]["id"], 1)
+                            self.assertEqual(d_pub["account"]["all_accounts"], [{"id": 1, "name": "Main_Account"}])
+
+                            # Public ?account=2 without isolated/admin -> STILL forced to Account 1!
+                            r_spoof = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats?account=2"))
+                            d_spoof = json.loads(r_spoof.text)
+                            self.assertEqual(captured_calls[-1], ("1", False, False))
+                            self.assertEqual(d_spoof["account"]["id"], 1)
+
+                            # Isolated personal view (/anuj) -> allowed cleanly without listing other accounts
+                            r_iso = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats?account=2&isolated=1"))
+                            d_iso = json.loads(r_iso.text)
+                            self.assertEqual(captured_calls[-1], ("2", True, False))
+                            self.assertEqual(d_iso["account"]["all_accounts"], [{"id": 2, "name": "Anuj Sharma"}])
+
+                            # Admin Bearer + all_accounts=1 -> enumerates ALL worker accounts for /admin
+                            r_adm = await wd.api_live_stats_handler(
+                                make_mocked_request(
+                                    "GET",
+                                    "/api/live-stats?account=1&all_accounts=1",
+                                    headers={"Authorization": "Bearer sec_worker_123"},
+                                )
+                            )
+                            d_adm = json.loads(r_adm.text)
+                            self.assertEqual(captured_calls[-1], ("1", False, True))
+                            self.assertEqual(len(d_adm["account"]["all_accounts"]), 2)
+                    finally:
+                        executor.is_configured = orig_cfg_exec
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -923,7 +923,12 @@ async def fetch_live_market_price(session, symbol: str) -> float:
 
     return 0.0
 
-async def get_real_live_dashboard_payload_async(session, account_identifier: str = None, isolated: bool = False) -> dict:
+async def get_real_live_dashboard_payload_async(
+    session,
+    account_identifier: str = None,
+    isolated: bool = False,
+    include_all_accounts: bool = False,
+) -> dict:
     """Extracts 100% genuine real-time data from Shark Exchange Native API for specified account."""
     global _last_real_stats_cache
     now_t = time.time()
@@ -935,7 +940,8 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
             account_identifier = "2"
     target_acc = executor.get_account(account_identifier) or executor.primary
     acc_pos_idx = next((i + 1 for i, a in enumerate(executor.accounts) if a is target_acc), 1)
-    acc_key = f"{target_acc.name}_{'iso' if isolated else 'adm'}"
+    mode_tag = "iso" if isolated else ("adm" if include_all_accounts else "pub")
+    acc_key = f"{target_acc.name}_{mode_tag}"
 
     if isinstance(_last_real_stats_cache, dict) and acc_key in _last_real_stats_cache:
         cached_t, cached_payload = _last_real_stats_cache[acc_key]
@@ -1197,9 +1203,9 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
                 "api_status": st,
                 "api_raw_balance": raw_total,
                 "all_accounts": (
-                    [{"id": acc_pos_idx, "name": target_acc.name}]
-                    if isolated
-                    else [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
+                    [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
+                    if (include_all_accounts and not isolated)
+                    else [{"id": acc_pos_idx, "name": target_acc.name}]
                 ),
             }
         }
@@ -1213,17 +1219,26 @@ async def get_real_live_dashboard_payload_async(session, account_identifier: str
 
 
 async def api_live_stats_handler(request: web.Request) -> web.Response:
-    """Returns real-time performance JSON with CORS enabled (Direct Shark Live Sync with Account Filter)."""
+    """Returns real-time performance JSON with CORS enabled; public Audit strictly exposes Main_Account (Acc 1)."""
+    is_admin_bearer = _has_valid_admin_bearer(request)
     account_param = request.query.get("account") or request.query.get("acc")
     isolated_q = str(request.query.get("isolated") or "").lower() in ("1", "true", "yes")
     referer = str(request.headers.get("Referer") or "").lower()
     isolated = isolated_q or any(k in referer for k in ("/anuj", "/client", "/portfolio", "client_dashboard"))
+    include_all = is_admin_bearer and str(request.query.get("all_accounts") or "").lower() in ("1", "true", "yes")
+    if not isolated and not is_admin_bearer:
+        account_param = "1"
     from config import PAPER_TRADING_ENABLED
     from executor import executor
     if not PAPER_TRADING_ENABLED and executor.is_configured():
         import aiohttp
         async with aiohttp.ClientSession() as s:
-            data = await get_real_live_dashboard_payload_async(s, account_identifier=account_param, isolated=isolated)
+            data = await get_real_live_dashboard_payload_async(
+                s,
+                account_identifier=account_param,
+                isolated=isolated,
+                include_all_accounts=include_all,
+            )
     else:
         data = get_live_performance_payload()
 
@@ -1510,13 +1525,21 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
         }, status=500)
 
 
+def _has_valid_admin_bearer(request: web.Request) -> bool:
+    """Returns True when request carries a valid Bearer ADMIN_API_SECRET header."""
+    admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not admin_secret:
+        return False
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    return bool(auth_hdr.startswith("Bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret))
+
+
 def _check_admin_bearer_secret(request: web.Request) -> web.Response:
     """Validates strict Bearer ADMIN_API_SECRET on internal admin endpoints."""
     admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
     if not admin_secret:
         return web.json_response({"error": "ADMIN_API_SECRET not configured"}, status=503)
-    auth_hdr = (request.headers.get("Authorization") or "").strip()
-    if not (auth_hdr.startswith("Bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret)):
+    if not _has_valid_admin_bearer(request):
         return web.json_response({"error": "Unauthorized"}, status=401)
     return None
 
