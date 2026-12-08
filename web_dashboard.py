@@ -1355,6 +1355,13 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
     return web.json_response(data, status=status_code, headers=headers)
 
 
+_NO_CACHE_HTML_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 async def index_handler(request: web.Request) -> web.Response:
     """Serves index.html directly from local directory."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1362,7 +1369,7 @@ async def index_handler(request: web.Request) -> web.Response:
     if os.path.exists(html_path):
         with open(html_path, "r", encoding="utf-8") as f:
             html_content = f.read()
-        return web.Response(text=html_content, content_type="text/html")
+        return web.Response(text=html_content, content_type="text/html", headers=_NO_CACHE_HTML_HEADERS)
     return web.Response(text="<h1>AlphaSniper Live Engine Online</h1><p>index.html not found</p>", content_type="text/html")
 
 
@@ -1383,7 +1390,7 @@ async def client_dashboard_handler(request: web.Request) -> web.Response:
     if os.path.exists(html_path):
         with open(html_path, "r", encoding="utf-8") as f:
             html_content = f.read()
-        return web.Response(text=html_content, content_type="text/html")
+        return web.Response(text=html_content, content_type="text/html", headers=_NO_CACHE_HTML_HEADERS)
     return web.Response(text="<h1>Personal Client Dashboard</h1><p>client_dashboard.html not found</p>", content_type="text/html")
 
 
