@@ -178,9 +178,9 @@
             <div class="mt-1.5 flex flex-wrap gap-2 text-[11px]">
               <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Gate (60–72/100 + &gt;77 Override) &amp; Strict 2★ (ADX&ge;24, Vol&ge;1x, MACD)</span>
               <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Same-Dir At-Risk (BE Exempt)</span>
-              <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze &amp; ±1.8% BTC Gate</span>
+              <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze &amp; BTC 1.5%/2.2% Shock</span>
               <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.90R / +1.15R Auto-BE &amp; 100% Target</span>
-              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-SL Daily Circuit Breaker (IST Midnight)</span>
+              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-Consecutive-SL Breaker (60m Cooldown)</span>
             </div>
           </div>
         </div>
@@ -192,11 +192,11 @@
           <span class="text-2xl animate-pulse">⏸️</span>
           <div>
             <div class="text-sm font-bold text-amber-400">Risk Circuit Breaker Active: Trading Paused</div>
-            <div class="text-xs text-slate-300" id="cb-banner-desc">5 Stop Losses hit today on broker. New entries paused until 12:00 AM IST midnight for capital preservation. Active positions remain protected by brackets.</div>
+            <div class="text-xs text-slate-300" id="cb-banner-desc">5 consecutive Stop Losses hit on broker. New entries paused for 60 minutes for capital preservation. Active positions remain protected by brackets.</div>
           </div>
         </div>
         <div class="text-right">
-          <span class="text-xs text-slate-400">Reset Countdown (IST Midnight):</span>
+          <span class="text-xs text-slate-400">Auto-Resume Countdown:</span>
           <div class="text-base font-mono font-bold text-amber-300" id="cb-banner-timer">00h 00m 00s</div>
         </div>
       </div>
@@ -653,9 +653,9 @@
           </div>
           <!-- Item 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-rose-400 font-bold text-sm mb-1">5. 5-SL Daily Risk Circuit Breaker</div>
+            <div class="text-rose-400 font-bold text-sm mb-1">5. 5-Consecutive-SL Risk Circuit Breaker</div>
             <div class="text-slate-400 leading-relaxed">
-              Tied strictly to real broker executions (multi-account deduplicated). If 5 stop losses occur in an IST day, new entries pause until 12:00 AM IST midnight.
+              Tied strictly to real broker executions (multi-account deduplicated). If 5 consecutive stop losses occur without a win/BE, new entries auto-pause for 60 minutes.
             </div>
           </div>
           <!-- Item 6 -->
@@ -1314,9 +1314,9 @@
 
           <!-- Shield 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-SL Daily Risk Circuit Breaker</div>
+            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-Consecutive-SL Risk Circuit Breaker</div>
             <div class="text-slate-300 leading-relaxed">
-              Strictly bound to real broker executions (multi-account deduplicated within 180s): hitting 5 stop losses in an IST day pauses fresh entries until 12:00 AM IST midnight.
+              Strictly bound to real broker executions (multi-account deduplicated within 180s): hitting 5 consecutive stop losses pauses fresh entries for 60 minutes (any win/BE resets streak).
             </div>
           </div>
 
@@ -1682,8 +1682,8 @@
             <div class="text-slate-400">Dynamic 4.0% free-margin sizing with liquidation-clamped SL and +0.90R/+1.15R auto-breakeven (0.12% CTC) makes account liquidation mathematically impossible.</div>
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
-            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-SL Daily Breaker</div>
-            <div class="text-slate-400">If 5 stop losses occur in an IST day, new execution pauses until 12:00 AM IST midnight for algorithmic capital preservation.</div>
+            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-Consecutive-SL Breaker</div>
+            <div class="text-slate-400">If 5 consecutive stop losses occur without a win/BE, new execution pauses automatically for 60 minutes for capital preservation.</div>
           </div>
         </div>
       </div>
@@ -2201,7 +2201,7 @@
           }
           const descEl = document.getElementById('cb-banner-desc');
           if (descEl && cb.reason) {
-            descEl.innerText = `${cb.reason}. New entries paused until 12:00 AM IST midnight for capital preservation. Active positions remain protected by brackets.`;
+            descEl.innerText = `${cb.reason}. New entries paused during 60m cooldown for capital preservation. Active positions remain protected by brackets.`;
           }
         } else {
           cbBanner.classList.add('hidden');
