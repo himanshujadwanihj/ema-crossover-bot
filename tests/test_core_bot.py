@@ -3517,6 +3517,21 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                     r_adm_saas = await saas_routes.api_admin_account_ledger_update(req_adm_saas)
                     self.assertEqual(r_adm_saas.status, 200)
                     self.assertEqual(json.loads(r_adm_saas.text)["ledger"]["bank_withdrawn_inr"], 2000.0)
+
+                    # 4. /anuj redirect preserves ?next=/anuj and unlocks for Admin or SHARK_ACC2_CHAT_ID owner
+                    from aiohttp import web as aiohttp_web
+                    with self.assertRaises(aiohttp_web.HTTPFound) as ctx_unauth:
+                        await wd.client_dashboard_handler(make_mocked_request("GET", "/anuj"))
+                    self.assertEqual(ctx_unauth.exception.location, "/login?next=/anuj")
+
+                    anuj_u = store.create_user("anuj@test.local", "Pass1234!", full_name="Anuj", telegram_chat_id="1010973596")
+                    tok_anuj = create_access_token(anuj_u["id"], role="customer")
+                    with patch.dict(os.environ, {"SHARK_ACC2_CHAT_ID": "1010973596"}):
+                        r_anuj = await wd.client_dashboard_handler(
+                            make_mocked_request("GET", "/anuj", headers={"Authorization": f"Bearer {tok_anuj}"})
+                        )
+                        self.assertEqual(r_anuj.status, 200)
+                        self.assertIn("ANUJ SHARMA", r_anuj.text)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 

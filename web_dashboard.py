@@ -1329,7 +1329,8 @@ async def client_dashboard_handler(request: web.Request) -> web.Response:
     from saas_routes import get_auth_user
     user = get_auth_user(request)
     if not user:
-        raise web.HTTPFound("/login")
+        next_path = request.path if request.path in ("/anuj", "/client", "/portfolio") else "/client"
+        raise web.HTTPFound(f"/login?next={next_path}")
     allowed_legacy = (os.getenv("SHARK_ACC2_CHAT_ID") or "").strip()
     is_acc2_owner = bool(allowed_legacy and str(user.get("telegram_chat_id") or "") == allowed_legacy)
     if user.get("role") != "admin" and not is_acc2_owner:
