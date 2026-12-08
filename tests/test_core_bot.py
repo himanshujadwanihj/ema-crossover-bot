@@ -3378,6 +3378,15 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("kpi-bank-card1", r_w_anuj.text)
                     self.assertIn("Latest ${closed.length} of ${totalExec} Trades", r_w_anuj.text)
 
+                    # 7. Worker Owner Dashboard includes Algo vs Manual comparison tab & /algo-vs-manual route
+                    r_w_idx = await wd.index_handler(make_mocked_request("GET", "/algo-vs-manual"))
+                    self.assertEqual(r_w_idx.status, 200)
+                    self.assertIn("tab-algo-vs-manual", r_w_idx.text)
+                    self.assertIn("avm-live-net-profit", r_w_idx.text)
+                    self.assertIn("Outperforms Manual Trading", r_w_idx.text)
+                    w_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
+                    self.assertIn("/algo-vs-manual", w_routes)
+
 
 if __name__ == "__main__":
     unittest.main()

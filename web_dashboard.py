@@ -1605,6 +1605,7 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
 def setup_web_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", index_handler)
+    app.router.add_get("/algo-vs-manual", index_handler)
     app.router.add_get("/index.html", index_handler)
     app.router.add_get("/client", client_dashboard_handler)
     app.router.add_get("/anuj", client_dashboard_handler)

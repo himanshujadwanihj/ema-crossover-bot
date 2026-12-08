@@ -103,6 +103,9 @@
         <span class="w-2 h-2 rounded-full bg-white animate-pulse"></span>
         🦈 Real Live Trading (Shark Exchange)
       </button>
+      <button onclick="switchTab('tab-algo-vs-manual')" id="btn-tab-algo-vs-manual" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        ⚖️ Why Algo vs Manual
+      </button>
       <button onclick="switchTab('tab-kpi')" id="btn-tab-kpi" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
         📊 Overview & KPIs
       </button>
@@ -1847,6 +1850,178 @@
       </div>
     </div>
 
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 8: WHY ALGO VS MANUAL TRADING (OWNER INSTITUTIONAL COMPARISON)
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-algo-vs-manual" class="hidden space-y-6">
+      <!-- HERO BANNER -->
+      <div class="glass-card rounded-2xl p-6 border-l-4 border-l-sky-500 bg-gradient-to-r from-slate-900/95 via-slate-900/80 to-sky-950/25">
+        <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div class="space-y-2 max-w-3xl">
+            <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+              ⚖️ OWNER EXECUTION ARCHITECTURE • ALGO VS MANUAL TRADING
+            </div>
+            <h2 class="text-2xl md:text-3xl font-extrabold text-white tracking-tight">
+              Why <span class="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-sky-400">AlphaSniper Quant Algo</span> Outperforms Manual Trading
+            </h2>
+            <p class="text-xs md:text-sm text-slate-300 leading-relaxed">
+              Most retail futures accounts fail not because traders lack chart knowledge, but because human emotions—FOMO chasing, revenge doubling after losses, widening stop-losses, and cutting winners early—destroy mathematical edge. AlphaSniper enforces institutional execution rules 24/7 with zero hesitation.
+            </p>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5 shrink-0 text-xs">
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Live Owner Profit (&gt;Base)</div>
+              <div class="text-base font-extrabold font-mono text-emerald-400 mt-0.5" id="avm-live-net-profit">₹0.00</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Verified Bank Withdrawn</div>
+              <div class="text-base font-extrabold font-mono text-emerald-300 mt-0.5" id="avm-live-bank">₹0.00</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Executed Live Trades</div>
+              <div class="text-base font-extrabold font-mono text-sky-300 mt-0.5" id="avm-live-trades">0 Trades</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Live Win Rate &amp; PF</div>
+              <div class="text-base font-extrabold font-mono text-amber-300 mt-0.5" id="avm-live-pf-wr">0.0% • 0.00 PF</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SIDE-BY-SIDE COMPARISON TABLE -->
+      <div class="glass-card rounded-2xl p-6 border border-slate-800">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4 pb-3 border-b border-slate-800/80">
+          <div>
+            <h3 class="text-lg font-extrabold text-white">⚔️ Head-to-Head Comparison: Manual Trader vs AlphaSniper Algo</h3>
+            <p class="text-xs text-slate-400 mt-0.5">Every rule listed below is enforced live in production on Shark Exchange orderbooks.</p>
+          </div>
+          <span class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            Zero Emotions • 100% Rule-Bound
+          </span>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead>
+              <tr class="border-b border-slate-700/80 text-slate-400 uppercase tracking-wider">
+                <th class="py-3 px-3 font-semibold w-48">Execution Dimension</th>
+                <th class="py-3 px-3 font-semibold text-rose-300">❌ Manual Human Trading</th>
+                <th class="py-3 px-3 font-semibold text-emerald-300">✅ AlphaSniper Quant Algo</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/70">
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">1. Emotion &amp; Revenge Trading</td>
+                <td class="py-3 px-3 text-slate-300">After 2–3 losses, traders increase leverage/lot size to "recover fast", causing tilted drawdown spirals.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5-SL Daily Circuit Breaker</span> locks new entries until 12:00 AM IST midnight automatically.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">2. Position Sizing Discipline</td>
+                <td class="py-3 px-3 text-slate-300">Arbitrary 15%–50% margin per conviction call or averaging down into losing positions until liquidation.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">4.0% dynamic free-margin sizing</strong> (Min ₹500 floor, 20% portfolio concentration cap) with 10x Isolated cap. Never averages down losers.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">3. Stop Loss Integrity</td>
+                <td class="py-3 px-3 text-slate-300">Mental stops skipped, or SL dragged wider right before trigger hoping price "will come back".</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Instant exchange-side SL order</strong> bounded strictly per asset volatility (0.50%–1.75% + ATR floor) + continuous Auto-Heal bracket watchdog.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">4. Letting Winners Turn Red</td>
+                <td class="py-3 px-3 text-slate-300">Exiting at +0.4R out of fear, or refusing to book at target and watching +1.4R reverse into a full -1R stop-loss.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Fee-Buffered Auto-BE (Entry ± 0.12% CTC)</strong> arms at +0.90R (1.5R) / +1.15R (2.2R Runaway) / +0.50R Overnight, and books 100% profit at Target.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">5. Entry Price &amp; FOMO</td>
+                <td class="py-3 px-3 text-slate-300">Market-buying green candle spikes after breakout already moved, paying maximum taker fees &amp; getting wicked out.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Patient Retest Limit Entries</strong> with automatic 30-min (45m ETH 15M) unfilled cancellation guard—zero loss if price runs away without pullback.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">6. 24×7 Global Market Coverage</td>
+                <td class="py-3 px-3 text-slate-300">Humans sleep, work, or miss London/NY overlap moves; overnight open trades cause anxiety or morning liquidations.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">24/7 algorithmic surveillance</strong> across Top 25 Crypto + XAU/XAG/CL/NATGAS with dedicated Night Shield (+0.50R BE protection during 12:30–05:30 IST).</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">7. Volatility &amp; Squeeze Traps</td>
+                <td class="py-3 px-3 text-slate-300">Shorting overcrowded lows right into a short-squeeze, or buying alts while BTC dumps violently.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">±1.8% BTC Shock Gate + Funding Squeeze Shield</strong> + 7-dimension Multi-Factor AI Quality gate (60–72/100) before order placement.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">8. Correlated Portfolio Risk</td>
+                <td class="py-3 px-3 text-slate-300">Opening 8–12 correlated altcoin longs at once; one sudden BTC wick liquidates the entire basket together.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Directional Risk Slot Cap</strong>: max 5 at-risk LONGs + 5 at-risk SHORTs concurrently (BE-protected trades exempt from risk slots).</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">9. Execution Speed &amp; Consistency</td>
+                <td class="py-3 px-3 text-slate-300">Manual limit + SL + TP entry takes 15–45s per pair; fatigue causes typos (wrong qty, wrong side, missed SL).</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Millisecond async execution</strong> with exact step-size precision, hybrid limit parity sync, and zero human input mistakes.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">10. Net Accounting &amp; Profit Sweeps</td>
+                <td class="py-3 px-3 text-slate-300">Tracking only gross wins while ignoring commissions, 18% GST, funding fees, and mixing principal with profit.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">100% Real Exchange Reconciliation</strong>: tracks Initial Base vs Futures + Funding + Bank Withdrawals = genuine Net Profit above Base.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4 BEHAVIORAL FAILURE SCENARIOS SOLVED -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-rose-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">🔥 Trap #1: The Manual Revenge Spiral</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-SL Circuit Breaker</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> After two quick stop-outs on choppy CPI/news days, a human trader doubles position size to break even by evening—wiping 3 weeks of steady gains in one session.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 stop-losses in a day automatically triggers cooldown until 12:00 AM IST midnight.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-amber-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">💸 Trap #2: Profitable Trades Turning Red</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 0.12% CTC Auto-BE</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Watching a position hit +1.1R while away from the screen, only to come back an hour later stopped out for a full -1.0R loss plus taker commissions &amp; GST.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Engine monitors every tick and shifts SL to Entry ± 0.12% Cost-to-Cover once +0.90R / +1.15R (+0.50R overnight) is crossed—protecting fees and capital automatically.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-sky-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">🌙 Trap #3: Overnight Liquidation Stress</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Hard Brackets + Night Shield</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Checking charts at 3 AM, sleeping without stop-losses, or waking up to surprise overnight Asian/US volatility spikes.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Every trade carries exchange-resting SL + TP orders, tightens BE trigger to +0.50R during Night Pause (12:30–05:30 IST), and blocks low-conviction overnight chop.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-purple-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">📉 Trap #4: Hidden Fee &amp; Capital Illusions</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Full Bank-Sweep Ledger</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Counting winning screenshots without subtracting broker commissions, 18% GST, funding rates, and withdrawn profits vs original deposit.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Live Audit continuously computes <span class="font-mono text-white">(Futures + Funding + Bank Withdrawn + Floating) − Initial Base</span> so every rupee of profit is 100% genuine.
+          </p>
+        </div>
+      </div>
+    </div>
+
   </main>
 
   <footer class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-12 border-t border-slate-800/80 pt-6 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 gap-4">
@@ -1862,7 +2037,7 @@
 
   <script>
     function switchTab(tabId) {
-      const tabs = ['tab-live', 'tab-kpi', 'tab-backtest', 'tab-forward', 'tab-strategy', 'tab-risk', 'tab-calc', 'tab-benefits'];
+      const tabs = ['tab-live', 'tab-algo-vs-manual', 'tab-kpi', 'tab-backtest', 'tab-forward', 'tab-strategy', 'tab-risk', 'tab-calc', 'tab-benefits'];
       tabs.forEach(t => {
         const el = document.getElementById(t);
         const btn = document.getElementById('btn-' + t);
@@ -2133,6 +2308,11 @@
       };
       setTxt('banner-profit-badge', `${fmtInr(netProfit, true)} NET PROFIT ABOVE BASE`,
         'px-2 py-0.5 rounded text-[10px] font-bold border ' + (isNetProf ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30'));
+      setTxt('avm-live-net-profit', fmtInr(netProfit, true),
+        'text-base font-extrabold font-mono mt-0.5 ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400'));
+      setTxt('avm-live-bank', fmtInr(bankWithdrawn, false));
+      setTxt('avm-live-trades', `${sc.total_executed || 0} Trades`);
+      setTxt('avm-live-pf-wr', `${Number(sc.win_rate_pct || 0).toFixed(1)}% • ${Number(sc.profit_factor || 0).toFixed(2)} PF`);
       setTxt('recon-total-value', 'Total Account Value: ' + fmtInr(totalAccVal, false));
       setTxt('recon-initial-capital', fmtInr(initCap, false));
       setTxt('recon-futures-balance', fmtInr(futuresBal, false));
@@ -2302,6 +2482,13 @@
           homeLink.innerHTML = '← Back to Website / Portal';
         }
         if (adminLink) adminLink.href = '/admin';
+      }
+      const pathLower = (window.location.pathname || '').toLowerCase();
+      const tabQ = (new URLSearchParams(window.location.search).get('tab') || '').trim().toLowerCase();
+      if (pathLower.includes('algo-vs-manual') || tabQ === 'algo-vs-manual' || tabQ === 'why-algo') {
+        switchTab('tab-algo-vs-manual');
+      } else if (tabQ && document.getElementById('tab-' + tabQ)) {
+        switchTab('tab-' + tabQ);
       }
       startLiveCountdown();
       fetchLiveStats();
