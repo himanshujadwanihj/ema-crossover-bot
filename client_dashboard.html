@@ -383,8 +383,13 @@
   </main>
 
   <script>
-    // Strictly Locked to Account 2 (Anuj Sharma) — ignores any ?account=1 override
+    // Locked strictly to non-admin client accounts (default '2' on /anuj or /client, or ?account=2..10; never '1')
     function getTargetAccount() {
+      const p = (window.location.pathname || '').toLowerCase();
+      if (p.includes('/anuj')) return '2';
+      const q = (new URLSearchParams(window.location.search).get('account') || '').trim();
+      const n = parseInt(q, 10);
+      if (/^\d+$/.test(q) && n >= 2 && n <= 10) return String(n);
       return '2';
     }
 
@@ -430,7 +435,7 @@
         const host = (window.location.hostname || '').toLowerCase();
         const isLocalOrRailway = host.includes('railway.app') || host === 'localhost' || host === '127.0.0.1';
         const apiBase = isLocalOrRailway ? '' : 'https://worker-production-e82be7c6.up.railway.app';
-        const response = await fetch(`${apiBase}/api/live-stats?account=2&isolated=1&t=${Date.now()}`);
+        const response = await fetch(`${apiBase}/api/live-stats?account=${encodeURIComponent(currentAccount)}&isolated=1&t=${Date.now()}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         renderDashboard(data);

@@ -3135,5 +3135,184 @@ class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
                 self.assertEqual(s1_pag["total_executed"], 109)
 
 
+class TestMultiAccountWorkerSupport(unittest.TestCase):
+    def test_get_shark_accounts_loads_1_to_6_and_telegram_isolation(self):
+        import config as cfg
+        import telegram_bot as tb
+        import web_dashboard as wd
+        from executor import executor
+
+        env_patch = {
+            "SHARK_ACC1_NAME": "Main_Account",
+            "SHARK_ACC1_API_KEY": "key_1_1234567890",
+            "SHARK_ACC1_API_SECRET": "sec_1_1234567890",
+            "SHARK_ACC1_CHAT_ID": "771305593",
+            "SHARK_ACC2_NAME": "Anuj Sharma",
+            "SHARK_ACC2_API_KEY": "key_2_1234567890",
+            "SHARK_ACC2_API_SECRET": "sec_2_1234567890",
+            "SHARK_ACC2_CHAT_ID": "1010973596",
+            "SHARK_ACC3_NAME": "Rahul Verma",
+            "SHARK_ACC3_API_KEY": "key_3_1234567890",
+            "SHARK_ACC3_API_SECRET": "sec_3_1234567890",
+            "SHARK_ACC3_CHAT_ID": "3030303030",
+            "SHARK_ACC4_NAME": "Amit Patel",
+            "SHARK_ACC4_API_KEY": "key_4_1234567890",
+            "SHARK_ACC4_API_SECRET": "sec_4_1234567890",
+            "SHARK_ACC4_CHAT_ID": "4040404040",
+            "SHARK_ACC5_NAME": "Neha Singh",
+            "SHARK_ACC5_API_KEY": "key_5_1234567890",
+            "SHARK_ACC5_API_SECRET": "sec_5_1234567890",
+            "SHARK_ACC5_CHAT_ID": "5050505050",
+            "SHARK_ACC6_NAME": "Vikram Rao",
+            "SHARK_ACC6_API_KEY": "key_6_1234567890",
+            "SHARK_ACC6_API_SECRET": "sec_6_1234567890",
+            "SHARK_ACC6_CHAT_ID": "6060606060",
+        }
+        with patch.object(cfg, "SHARK_ACC1_API_KEY", ""), patch.object(cfg, "SHARK_ACC1_API_SECRET", ""), \
+             patch.object(cfg, "SHARK_ACC2_API_KEY", ""), patch.object(cfg, "SHARK_ACC2_API_SECRET", ""), \
+             patch.object(cfg, "SHARK_ACC3_API_KEY", ""), patch.object(cfg, "SHARK_ACC3_API_SECRET", ""), \
+             patch.dict(os.environ, env_patch, clear=False):
+            accs = cfg.get_shark_accounts()
+            self.assertEqual([a["id"] for a in accs], [1, 2, 3, 4, 5, 6])
+            self.assertEqual(accs[2]["name"], "Rahul Verma")
+            self.assertEqual(accs[5]["name"], "Vikram Rao")
+
+        orig_accounts = list(executor.accounts)
+        try:
+            mock_accs = [
+                MagicMock(telegram_chat_id="771305593", is_configured=lambda: True),
+                MagicMock(telegram_chat_id="1010973596", is_configured=lambda: True),
+                MagicMock(telegram_chat_id="3030303030", is_configured=lambda: True),
+                MagicMock(telegram_chat_id="4040404040", is_configured=lambda: True),
+            ]
+            for idx_m, n_str in enumerate(("Main_Account", "Anuj Sharma", "Rahul Verma", "Amit Patel")):
+                mock_accs[idx_m].name = n_str
+                mock_accs[idx_m].account_id = None
+                mock_accs[idx_m].user_id = None
+            executor.accounts = mock_accs
+
+            self.assertEqual(tb.resolve_user_account_context("771305593"), (1, True))
+            self.assertEqual(tb.resolve_user_account_context("3030303030"), (3, False))
+            self.assertEqual(tb.resolve_user_account_context("4040404040"), (4, False))
+
+            tag3, footer3 = tb._format_account_tag_and_footer(mock_accs[2], 3, False, "front")
+            self.assertIn("RAHUL VERMA", tag3)
+            self.assertNotIn("ANUJ", tag3)
+            self.assertIn("Strict Personal Isolation", footer3)
+
+            kb_adm = tb.get_account_keyboard(acc_idx=3, view="front", is_admin=True)
+            btn_texts = [b.text for row in kb_adm.inline_keyboard for b in row]
+            self.assertTrue(any("3. Rahul Verma" in t for t in btn_texts))
+            self.assertTrue(any("4. Amit Patel" in t for t in btn_texts))
+
+            self.assertEqual(wd._resolve_ledger_account_id(mock_accs[2], executor), "3")
+            self.assertEqual(wd._resolve_ledger_account_id(mock_accs[3], executor), "4")
+        finally:
+            executor.accounts = orig_accounts
+
+
+class TestSaaSCouponSystem(unittest.IsolatedAsyncioTestCase):
+    async def test_coupon_crud_validation_free_activation_and_razorpay_discount(self):
+        import json
+        import tempfile
+        import saas_db as sdb
+        import billing
+        import saas_routes
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test_coupons.db")
+            store = sdb.SaaSStore(db_path=db_path)
+            orig_singleton = sdb._saas_db_singleton
+            sdb._saas_db_singleton = store
+            try:
+                # 1. Starter coupons auto-seeded once
+                codes = {c["code"] for c in store.list_coupons()}
+                self.assertTrue({"VIP100", "LAUNCH50", "SAVE500"}.issubset(codes))
+
+                admin = store.ensure_admin_user("admin@test.local", "AdminPass123!")
+                u1 = store.create_user("u1@test.local", "Pass1234!", full_name="Friend One")
+                u2 = store.create_user("u2@test.local", "Pass1234!", full_name="Friend Two")
+
+                # 2. Custom coupon creation + expiry + plan scoping + usage cap
+                c_exp = store.create_coupon("EXPIRED20", "percent", 20, expires_at="2020-01-01T00:00:00+00:00")
+                ev_exp = store.validate_coupon_for_user("EXPIRED20", u1["id"], "autotrade_monthly")
+                self.assertFalse(ev_exp["valid"])
+                self.assertIn("expired", ev_exp["error"].lower())
+
+                c_vip = store.create_coupon("TEAM4FREE", "percent", 100, applicable_plans="autotrade_monthly", max_uses=1, per_user_limit=1, note="1 free seat")
+                self.assertTrue(store.validate_coupon_for_user("TEAM4FREE", u1["id"], "autotrade_monthly")["is_free"])
+                self.assertFalse(store.validate_coupon_for_user("TEAM4FREE", u1["id"], "signals_monthly")["valid"])
+
+                # 3. 100% Free Coupon activates immediately via create_checkout_link without Razorpay keys
+                sess = MagicMock()
+                res_free = await billing.create_checkout_link(sess, u1, "autotrade_monthly", "razorpay", coupon_code="team4free")
+                self.assertTrue(res_free["ok"])
+                self.assertTrue(res_free["activated_immediately"])
+                self.assertEqual(res_free["final_inr"], 0)
+                self.assertTrue(store.get_entitlements(u1["id"])["has_autotrade"])
+
+                # Usage limit 1 now exhausted for u2!
+                ev_u2 = store.validate_coupon_for_user("TEAM4FREE", u2["id"], "autotrade_monthly")
+                self.assertFalse(ev_u2["valid"])
+                self.assertIn("limit", ev_u2["error"].lower())
+
+                # 4. Partial discount (50% OFF ₹1,800 -> ₹900) through Razorpay link creation + idempotent webhook claim
+                class _FakeResp:
+                    status = 201
+                    async def json(self):
+                        return {"id": "plink_test_900", "short_url": "https://rzp.io/i/test900"}
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *a): pass
+
+                fake_sess = MagicMock()
+                fake_sess.post = MagicMock(return_value=_FakeResp())
+                with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_key", "RAZORPAY_KEY_SECRET": "rzp_test_sec"}):
+                    res_50 = await billing.create_checkout_link(fake_sess, u2, "autotrade_monthly", "razorpay", coupon_code="LAUNCH50")
+                self.assertTrue(res_50["ok"])
+                self.assertEqual(res_50["original_inr"], 1800)
+                self.assertEqual(res_50["discount_inr"], 900)
+                self.assertEqual(res_50["final_inr"], 900)
+                posted_payload = fake_sess.post.call_args.kwargs["json"]
+                self.assertEqual(posted_payload["amount"], 90000)
+
+                # Idempotent activation (1st succeeds & increments used_count once, 2nd is ignored)
+                act1 = billing.activate_subscription_for_payment(u2["id"], "autotrade_monthly", "razorpay", reference_id="plink_test_900", source="webhook")
+                act2 = billing.activate_subscription_for_payment(u2["id"], "autotrade_monthly", "razorpay", reference_id="plink_test_900", source="poller")
+                self.assertEqual(act1["status"], "activated")
+                self.assertEqual(act2["status"], "already_activated")
+                launch_row = [c for c in store.list_coupons() if c["code"] == "LAUNCH50"][0]
+                self.assertEqual(launch_row["used_count"], 1)
+
+                # 5. SaaS API route handlers (validate-coupon + admin create/toggle/delete)
+                from saas_security import create_access_token
+                tok_admin = create_access_token(admin["id"], role="admin")
+                tok_u2 = create_access_token(u2["id"], role="customer")
+                req_val = make_mocked_request("POST", "/api/billing/validate-coupon", headers={"Authorization": f"Bearer {tok_u2}"})
+                req_val.json = AsyncMock(return_value={"code": "SAVE500"})
+                resp_val = await saas_routes.api_billing_validate_coupon(req_val)
+                val_json = json.loads(resp_val.text)
+                self.assertTrue(val_json["valid"])
+                self.assertEqual(val_json["estimates"]["autotrade_monthly"]["final_inr"], 1300)
+                self.assertEqual(val_json["estimates"]["autotrade_quarterly"]["final_inr"], 4300)
+                self.assertFalse(val_json["estimates"]["signals_monthly"]["valid"])
+
+                req_create = make_mocked_request("POST", "/api/admin/coupons", headers={"Authorization": f"Bearer {tok_admin}"})
+                req_create.json = AsyncMock(return_value={"code": "FRIEND25", "discount_type": "percent", "discount_value": 25, "max_uses": 4})
+                resp_create = await saas_routes.api_admin_coupons_create(req_create)
+                self.assertEqual(resp_create.status, 201)
+                created_id = json.loads(resp_create.text)["coupon"]["id"]
+
+                # Pause & delete
+                self.assertFalse(store.toggle_coupon(created_id, False)["is_active"])
+                self.assertFalse(store.validate_coupon_for_user("FRIEND25", u2["id"], "autotrade_monthly")["valid"])
+                self.assertTrue(store.delete_coupon(created_id))
+                self.assertFalse(store.delete_coupon(created_id))
+                self.assertEqual(c_exp["code"], "EXPIRED20")
+                self.assertEqual(c_vip["code"], "TEAM4FREE")
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

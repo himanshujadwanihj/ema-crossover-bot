@@ -48,6 +48,7 @@ async def create_checkout_link(
     plan_code: str,
     provider: str = "razorpay",
     base_url: str = "",
+    coupon_code: str = "",
 ) -> Dict[str, Any]:
     if plan_code not in PLAN_ENTITLEMENTS or plan_code in ("free_trial", "unpaid"):
         return {"ok": False, "error": f"Invalid purchasable plan: {plan_code}"}
@@ -58,7 +59,68 @@ async def create_checkout_link(
             "ok": False,
             "error": f"Unsupported payment provider '{prov}'. Only Razorpay India (INR: UPI / Cards / NetBanking) is enabled.",
         }
+    db = get_saas_db()
+    original_inr = int(round(float(meta["price_inr"])))
+    discount_inr = 0
+    final_inr = original_inr
+    norm_coupon = ""
+    if (coupon_code or "").strip():
+        cpn_eval = db.validate_coupon_for_user(coupon_code, user["id"], plan_code)
+        if not cpn_eval.get("valid"):
+            return {"ok": False, "error": cpn_eval.get("error", "Invalid coupon code.")}
+        norm_coupon = str(cpn_eval["code"])
+        discount_inr = int(cpn_eval["discount_inr"])
+        final_inr = int(cpn_eval["final_inr"])
+
+    # 100% Free coupon redemption -> instant activation with zero payment gateway step
+    if final_inr == 0 and norm_coupon:
+        free_ref = f"cpn_{norm_coupon}_{user['id']}_{int(time.time() * 1000)}"
+        claimed = db.claim_coupon_redemption(norm_coupon, user["id"], plan_code, reference_id=free_ref)
+        if not claimed:
+            return {"ok": False, "error": "Coupon could not be redeemed (usage limit reached or already used)."}
+        db.record_payment_event_if_new(
+            provider="coupon",
+            event_id=free_ref,
+            status="coupon.redeemed_100pct",
+            user_id=int(user["id"]),
+            plan_code=plan_code,
+            amount_minor=0,
+            currency="INR",
+            raw_payload=json.dumps({"coupon_code": norm_coupon, "original_inr": original_inr, "discount_inr": discount_inr}),
+        )
+        act_res = activate_subscription_for_payment(
+            user_id=int(user["id"]),
+            plan_code=plan_code,
+            provider="coupon",
+            reference_id=free_ref,
+            event_id=free_ref,
+            amount_minor=0,
+            currency="INR",
+            coupon_code=norm_coupon,
+            source=f"coupon:{norm_coupon}",
+        )
+        return {
+            "ok": True,
+            "provider": "coupon",
+            "activated_immediately": True,
+            "free_by_coupon": True,
+            "coupon_code": norm_coupon,
+            "original_inr": original_inr,
+            "discount_inr": discount_inr,
+            "final_inr": 0,
+            "plan_code": plan_code,
+            "reference_id": free_ref,
+            "subscription": act_res.get("subscription"),
+        }
+
     clean_base = (os.getenv("PUBLIC_BASE_URL", "").strip() or base_url).rstrip("/")
+    discounted_plan_meta = {
+        **meta,
+        "original_price_inr": original_inr,
+        "discount_inr": discount_inr,
+        "price_inr": final_inr,
+        "coupon_code": norm_coupon,
+    }
 
     key_id = (os.getenv("RAZORPAY_KEY_ID") or "").strip()
     key_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
@@ -67,20 +129,30 @@ async def create_checkout_link(
             "ok": False,
             "mode": "manual_fallback",
             "error": "Razorpay keys not configured yet. Ask admin to activate via Admin Grant or set RAZORPAY_KEY_ID/RAZORPAY_KEY_SECRET.",
-            "plan": meta,
+            "plan": discounted_plan_meta,
+            "coupon_code": norm_coupon,
+            "original_inr": original_inr,
+            "discount_inr": discount_inr,
+            "final_inr": final_inr,
         }
-    amount_paise = int(meta["price_inr"] * 100)
+    amount_paise = max(100, int(final_inr * 100))
+    desc = f"AlphaSniper {meta['name']}" + (f" (Coupon {norm_coupon}: -₹{discount_inr})" if norm_coupon else "")
     payload: Dict[str, Any] = {
         "amount": amount_paise,
         "currency": "INR",
         "accept_partial": False,
-        "description": f"AlphaSniper {meta['name']}",
+        "description": desc[:250],
         "customer": {
             "name": user.get("full_name") or f"User {user['id']}",
             "email": user.get("email") or f"user{user['id']}@alphasniper.in",
         },
         "notify": {"sms": False, "email": bool(user.get("email"))},
-        "notes": {"user_id": str(user["id"]), "plan_code": plan_code},
+        "notes": {
+            "user_id": str(user["id"]),
+            "plan_code": plan_code,
+            "coupon_code": norm_coupon,
+            "discount_inr": str(discount_inr),
+        },
     }
     if clean_base:
         payload["callback_url"] = f"{clean_base}/portal?payment=success"
@@ -96,7 +168,7 @@ async def create_checkout_link(
         if resp.status in (200, 201) and data.get("short_url"):
             ref_id = str(data.get("id") or "")
             if ref_id:
-                get_saas_db().create_checkout_session(
+                db.create_checkout_session(
                     user_id=user["id"],
                     plan_code=plan_code,
                     provider="razorpay",
@@ -104,8 +176,19 @@ async def create_checkout_link(
                     checkout_url=data["short_url"],
                     amount_minor=amount_paise,
                     currency="INR",
+                    coupon_code=norm_coupon,
+                    discount_inr=discount_inr,
                 )
-            return {"ok": True, "provider": "razorpay", "checkout_url": data["short_url"], "reference_id": ref_id}
+            return {
+                "ok": True,
+                "provider": "razorpay",
+                "checkout_url": data["short_url"],
+                "reference_id": ref_id,
+                "coupon_code": norm_coupon,
+                "original_inr": original_inr,
+                "discount_inr": discount_inr,
+                "final_inr": final_inr,
+            }
         return {"ok": False, "provider": "razorpay", "error": str(data)}
 
 
@@ -118,18 +201,25 @@ def activate_subscription_for_payment(
     provider_customer_id: str = "",
     amount_minor: int = 0,
     currency: str = "INR",
+    coupon_code: str = "",
     source: str = "webhook",
 ) -> Dict[str, Any]:
     """
     Atomically activates a paid subscription once even if both webhook and background poller fire.
     """
     db = get_saas_db()
+    resolved_coupon = (coupon_code or "").strip()
     if reference_id:
         existing_cs = db.get_checkout_session(reference_id)
         if existing_cs is not None:
+            if not resolved_coupon:
+                resolved_coupon = (existing_cs.get("coupon_code") or "").strip()
             claimed = db.claim_pending_checkout_activation(reference_id)
             if claimed is None:
                 return {"status": "already_activated", "reference_id": reference_id, "user_id": user_id, "plan_code": plan_code}
+
+    if resolved_coupon and provider != "coupon":
+        db.claim_coupon_redemption(resolved_coupon, int(user_id), plan_code, reference_id=reference_id or event_id)
 
     sub = db.set_subscription(
         user_id=user_id,
@@ -140,8 +230,9 @@ def activate_subscription_for_payment(
         provider_sub_id=reference_id or event_id,
     )
     ref_label = event_id or reference_id or source
-    db.log_audit(user_id, "billing", "active", f"Activated {plan_code} via {provider} ({source}: {ref_label})")
-    return {"status": "activated", "user_id": int(user_id), "plan_code": plan_code, "reference_id": reference_id, "subscription": sub}
+    cpn_note = f", coupon={resolved_coupon}" if resolved_coupon else ""
+    db.log_audit(user_id, "billing", "active", f"Activated {plan_code} via {provider} ({source}: {ref_label}{cpn_note})")
+    return {"status": "activated", "user_id": int(user_id), "plan_code": plan_code, "reference_id": reference_id, "coupon_code": resolved_coupon, "subscription": sub}
 
 
 async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
@@ -303,6 +394,7 @@ def process_webhook_event(
                 provider_customer_id=provider_cust_id,
                 amount_minor=amount_minor,
                 currency=currency,
+                coupon_code=str(notes.get("coupon_code") or ""),
                 source="webhook",
             )
             return 200, {

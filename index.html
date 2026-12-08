@@ -148,7 +148,10 @@
               Fresh Live Session: Real-time broker execution tracking directly on Shark Exchange orderbook. Zero paper simulation — 100% genuine broker balance and fills.
             </p>
           </div>
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-3 flex-wrap">
+            <select id="account-selector" onchange="onAccountSwitch(this.value)" class="hidden px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-700 text-sky-300 focus:outline-none focus:border-sky-500">
+              <option value="1">👑 1. Main_Account</option>
+            </select>
             <div class="text-right">
               <div class="text-xs text-slate-400">Hourly Auto-Refresh</div>
               <div class="text-sm font-mono font-bold text-sky-400" id="live-countdown">Next in: 59m 50s</div>
@@ -1952,15 +1955,23 @@
       }, 1000);
     }
 
+    let activeAccountId = (new URLSearchParams(window.location.search).get('account') || '').trim();
+
+    function onAccountSwitch(val) {
+      activeAccountId = String(val || '1').trim();
+      fetchLiveStats(true);
+    }
+
     async function fetchLiveStats(isManual = false) {
       const btn = document.getElementById('btn-refresh-live');
       if (btn) btn.innerText = 'Syncing...';
 
+      const accQ = activeAccountId ? `?account=${encodeURIComponent(activeAccountId)}` : '';
       const host = (window.location.hostname || '').toLowerCase();
       const useSameOrigin = window.location.protocol.startsWith('http') && !host.includes('github.io');
       const endpoints = useSameOrigin
-        ? [window.location.origin + '/api/live-stats', 'https://worker-production-e82be7c6.up.railway.app/api/live-stats']
-        : ['https://worker-production-e82be7c6.up.railway.app/api/live-stats'];
+        ? [window.location.origin + '/api/live-stats' + accQ, 'https://worker-production-e82be7c6.up.railway.app/api/live-stats' + accQ]
+        : ['https://worker-production-e82be7c6.up.railway.app/api/live-stats' + accQ];
 
       let data = null;
       for (const ep of endpoints) {
@@ -1977,6 +1988,14 @@
 
       if (data) {
         countdownSecs = 3600;
+        const accMeta = data.account || {};
+        const accList = accMeta.all_accounts || [];
+        const sel = document.getElementById('account-selector');
+        if (sel && accList.length > 1) {
+          const curId = String(activeAccountId || accMeta.id || '1');
+          sel.innerHTML = accList.map(a => `<option value="${a.id}" ${String(a.id) === curId ? 'selected' : ''}>${Number(a.id) === 1 ? '👑' : '👤'} ${a.id}. ${a.name}</option>`).join('');
+          sel.classList.remove('hidden');
+        }
         renderLiveDashboard(data);
       }
     }

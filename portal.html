@@ -366,9 +366,12 @@
         <div id="portfolio-notice" class="hidden glass rounded-xl p-4 text-xs text-amber-300"></div>
 
         <div class="glass rounded-2xl p-5">
-          <div class="flex items-center justify-between mb-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h2 class="font-bold text-white text-sm">🟢 Active Open Positions</h2>
-            <button onclick="loadLiveStats()" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-sky-300">🔄 Refresh</button>
+            <div class="flex items-center gap-2">
+              <select id="portfolio-account-select" onchange="loadLiveStats()" class="hidden px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-sky-300 font-semibold"></select>
+              <button onclick="loadLiveStats()" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-sky-300">🔄 Refresh</button>
+            </div>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
@@ -501,6 +504,23 @@
           <div>💳 <b>Razorpay India Checkout (INR):</b> Pay securely via <b>UPI, Debit/Credit Cards, NetBanking &amp; Wallets</b>. Your plan unlocks automatically in seconds.</div>
           <span class="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">INR Only • Razorpay India</span>
         </div>
+
+        <!-- DISCOUNT COUPON REDEMPTION BOX -->
+        <div class="glass rounded-2xl p-4 border border-emerald-500/25 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-bold text-white">🎟️ Have a Discount / Promo Coupon Code?</div>
+              <div class="text-[11px] text-slate-400">Apply a promo code to get instant flat ₹ / % OFF or 100% free activation.</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <input id="coupon-code-input" type="text" placeholder="Enter coupon (e.g. VIP100)" class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-mono uppercase w-48" />
+              <button type="button" onclick="applyCouponCode()" class="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold">Apply</button>
+              <button type="button" id="btn-clear-coupon" onclick="clearAppliedCoupon()" class="hidden px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold">✕ Clear</button>
+            </div>
+          </div>
+          <div id="coupon-feedback" class="hidden p-2 rounded-lg text-[11px]"></div>
+        </div>
+
         <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
         <div id="billing-msg" class="hidden glass rounded-xl p-4 text-xs text-sky-300"></div>
       </div>
@@ -558,6 +578,67 @@
           </form>
         </div>
 
+        <div class="glass rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">🎟️ Discount Coupons &amp; Promo Codes Manager</h3>
+              <p class="text-[11px] text-slate-400">Create % OFF, flat ₹ OFF, or 100% Free VIP coupons and share direct invite links (<code class="text-sky-300">/portal?coupon=CODE</code>).</p>
+            </div>
+          </div>
+          <form onsubmit="createAdminCoupon(event)" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs bg-slate-900/60 border border-slate-800 rounded-xl p-3.5">
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Coupon Code</label>
+              <div class="flex gap-1">
+                <input id="cpn-code" type="text" required placeholder="FRIEND100" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono uppercase" />
+                <button type="button" onclick="generateRandomCouponCode()" title="Generate random code" class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold">🎲</button>
+              </div>
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Type</label>
+              <select id="cpn-type" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white">
+                <option value="percent">% OFF</option>
+                <option value="flat_inr">Flat ₹ OFF</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Value (% or ₹)</label>
+              <input id="cpn-value" type="number" min="1" step="1" value="50" required class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono" />
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Valid Plans</label>
+              <select id="cpn-plans" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white">
+                <option value="all">All Plans</option>
+                <option value="autotrade_monthly,autotrade_quarterly">Auto-Trade (1M &amp; 3M)</option>
+                <option value="autotrade_monthly">Auto-Trade 1M Only</option>
+                <option value="autotrade_quarterly">Auto-Trade 3M Only</option>
+                <option value="signals_monthly">Signals 1M Only</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Max Uses (0=∞)</label>
+              <input id="cpn-max-uses" type="number" min="0" value="5" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono" />
+            </div>
+            <div>
+              <label class="block text-[11px] text-slate-400 mb-1">Expiry (Days)</label>
+              <input id="cpn-days" type="number" min="1" placeholder="Optional" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono" />
+            </div>
+            <div class="col-span-2 sm:col-span-3 lg:col-span-5">
+              <input id="cpn-note" type="text" placeholder="Optional note (e.g. Discount for 4 partner accounts)" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white" />
+            </div>
+            <div>
+              <button type="submit" class="w-full py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">+ Create Coupon</button>
+            </div>
+          </form>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr><th class="py-2">Code</th><th>Discount</th><th>Plans</th><th>Usage</th><th>Status / Note</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="tbl-admin-coupons" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="glass rounded-2xl p-5">
           <h3 class="font-bold text-white text-sm mb-3">👥 Registered Customers, Subscriptions &amp; Partner UIDs</h3>
           <div class="overflow-x-auto">
@@ -580,7 +661,9 @@
     let plansCatalog = {};
     let billingCaps = {};
     let affiliateCfg = {};
+    let appliedCoupon = null; // { code, estimates }
     const urlRefParam = (new URLSearchParams(window.location.search).get('ref') || '').trim();
+    const urlCouponParam = (new URLSearchParams(window.location.search).get('coupon') || '').trim().toUpperCase();
 
     function escHtml(v) {
       return String(v == null ? '' : v)
@@ -800,7 +883,16 @@
       }
 
       renderConnectedAccounts(ov.accounts || []);
+      renderPortfolioAccountSelect(ov.accounts || []);
       renderAuditLogs(ov.audit_logs || []);
+      if (urlCouponParam && !appliedCoupon && !window.__couponAutoTried) {
+        window.__couponAutoTried = true;
+        const cInp = document.getElementById('coupon-code-input');
+        if (cInp) {
+          cInp.value = urlCouponParam;
+          await applyCouponCode(true);
+        }
+      }
       renderPlans(ent);
       renderOnboardingWizard(ov);
 
@@ -817,21 +909,29 @@
         document.getElementById('payment-verifying-banner').classList.add('hidden');
       }
 
-      if (!window.__initialTabChosen && currentUser.role !== 'admin') {
+      if (!window.__initialTabChosen) {
         window.__initialTabChosen = true;
-        if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
-          const pm = plansCatalog[window.__pendingSelectedPlan];
-          showTab('billing');
-          const msgEl = document.getElementById('billing-msg');
-          if (msgEl) {
-            msgEl.classList.remove('hidden');
-            msgEl.innerHTML = `👇 <b>Selected Plan: ${escHtml(pm.name)} (₹${Number(pm.price_inr).toLocaleString('en-IN')})</b> — Click <b>Pay ₹${Number(pm.price_inr).toLocaleString('en-IN')} (Razorpay UPI / Card)</b> on the card above to activate.`;
+        if (currentUser.role === 'admin') {
+          if (window.location.pathname === '/admin' || urlParams.get('tab') === 'admin' || !(ov.accounts || []).length) {
+            showTab('admin');
           }
-          window.__pendingSelectedPlan = '';
-        } else if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
-          showTab('setup');
-        } else if (ov.next_step === 'select_plan') {
-          showTab('billing');
+        } else {
+          if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
+            const pm = plansCatalog[window.__pendingSelectedPlan];
+            showTab('billing');
+            const msgEl = document.getElementById('billing-msg');
+            if (msgEl) {
+              msgEl.classList.remove('hidden');
+              msgEl.innerHTML = `👇 <b>Selected Plan: ${escHtml(pm.name)} (₹${Number(pm.price_inr).toLocaleString('en-IN')})</b> — Click <b>Pay ₹${Number(pm.price_inr).toLocaleString('en-IN')} (Razorpay UPI / Card)</b> on the card above to activate.`;
+            }
+            window.__pendingSelectedPlan = '';
+          } else if (urlCouponParam && !ent.has_autotrade) {
+            showTab('billing');
+          } else if (ov.next_step === 'connect_exchange' || ov.next_step === 'test_connection' || ov.next_step === 'link_telegram') {
+            showTab('setup');
+          } else if (ov.next_step === 'select_plan') {
+            showTab('billing');
+          }
         }
       }
       await loadLiveStats();
@@ -994,8 +1094,25 @@
       if (res.ok) await bootPortal();
     }
 
+    function renderPortfolioAccountSelect(accounts) {
+      const sel = document.getElementById('portfolio-account-select');
+      if (!sel) return;
+      if (!accounts || accounts.length <= 1) {
+        sel.classList.add('hidden');
+        sel.innerHTML = accounts && accounts.length === 1
+          ? `<option value="${accounts[0].id}">${escHtml(accounts[0].label || 'Shark Main')}</option>`
+          : '';
+        return;
+      }
+      const prev = sel.value;
+      sel.innerHTML = accounts.map((a, idx) => `<option value="${a.id}" ${(prev && prev === String(a.id)) || (!prev && idx === 0) ? 'selected' : ''}>#${idx + 1} ${escHtml(a.label || 'Shark')}</option>`).join('');
+      sel.classList.remove('hidden');
+    }
+
     async function loadLiveStats() {
-      const res = await apiFetch('/api/my/live-stats');
+      const sel = document.getElementById('portfolio-account-select');
+      const accQ = (sel && sel.value) ? ('?account_id=' + encodeURIComponent(sel.value)) : '';
+      const res = await apiFetch('/api/my/live-stats' + accQ);
       const d = await res.json();
       const notice = document.getElementById('portfolio-notice');
       if (!d.connected) {
@@ -1047,12 +1164,24 @@
       const isPublic = Boolean(opts.publicMode);
       const isCurrent = Boolean(opts.isCurrent);
       const badgeTxt = PLAN_SAVINGS_BADGES[k];
-      const savingsBadge = badgeTxt ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badgeTxt}</span>` : '';
+      const est = (!isPublic && appliedCoupon && appliedCoupon.estimates) ? appliedCoupon.estimates[k] : null;
+      const hasDiscount = Boolean(est && est.valid && est.discount_inr > 0);
+      const origPrice = Number(p.price_inr);
+      const finalPrice = hasDiscount ? Number(est.final_inr) : origPrice;
+      const savingsBadge = hasDiscount
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/25 text-emerald-300 border border-emerald-500/40">🎟️ ${escHtml(est.code)}: ${est.is_free ? 'FREE (100% OFF)' : ('SAVE ₹' + Number(est.discount_inr).toLocaleString('en-IN'))}</span>`
+        : (badgeTxt ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">${badgeTxt}</span>` : '');
+      const priceHtml = hasDiscount
+        ? `<div class="text-2xl font-black text-emerald-400 mt-2"><span class="line-through text-base text-slate-500 font-semibold mr-2">₹${origPrice.toLocaleString('en-IN')}</span>${finalPrice === 0 ? 'FREE (₹0)' : ('₹' + finalPrice.toLocaleString('en-IN'))} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>`
+        : `<div class="text-2xl font-black text-emerald-400 mt-2">₹${origPrice.toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>`;
+      const payLabel = isCurrent
+        ? 'Active Plan'
+        : (finalPrice === 0 ? `Activate Free with ${escHtml(est.code)} 🎁` : `Pay ₹${finalPrice.toLocaleString('en-IN')} (Razorpay UPI / Card)`);
       const actionHtml = isPublic
         ? `<button type="button" onclick="choosePublicPlan('${k}')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${k === 'autotrade_monthly' ? 'bg-sky-500 hover:bg-sky-400 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'}">Choose ${escHtml(p.name.split(' (')[0])} →</button>
            <div class="text-[11px] text-center text-slate-400">Razorpay India • UPI / Cards / NetBanking</div>`
-        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500 hover:bg-sky-400 text-white'}">${isCurrent ? 'Active Plan' : 'Pay ₹' + Number(p.price_inr).toLocaleString('en-IN') + ' (Razorpay UPI / Card)'}</button>
-           <div class="text-[11px] text-center text-slate-400">UPI • Debit/Credit Card • NetBanking (INR)</div>`;
+        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : (finalPrice === 0 ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950' : 'bg-sky-500 hover:bg-sky-400 text-white')}">${payLabel}</button>
+           <div class="text-[11px] text-center text-slate-400">${finalPrice === 0 ? 'Instant Activation • Zero Payment Required' : 'UPI • Debit/Credit Card • NetBanking (INR)'}</div>`;
       return `
         <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_quarterly' ? 'border-emerald-500/50' : '')}">
           <div>
@@ -1061,7 +1190,7 @@
               ${savingsBadge}
             </div>
             <h3 class="text-lg font-extrabold text-white mt-1">${escHtml(p.name)}</h3>
-            <div class="text-2xl font-black text-emerald-400 mt-2">₹${Number(p.price_inr).toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>
+            ${priceHtml}
             <ul class="text-xs text-slate-300 mt-3 space-y-1.5">
               <li>✅ Filtered Telegram Signals (@Alpha_Crypto_SignalBot)</li>
               <li>${p.autotrade ? '✅' : '❌'} Shark Exchange Automated Execution</li>
@@ -1081,23 +1210,88 @@
 
     function renderPlans(ent) {
       const grid = document.getElementById('plans-grid');
+      const curEnt = ent || window.currentEntitlements || {};
       grid.innerHTML = PLAN_DISPLAY_ORDER.map(k => {
         const p = plansCatalog[k];
         if (!p) return '';
-        const isCurrent = ent.plan_code === k && ent.status === 'active';
+        const isCurrent = curEnt.plan_code === k && curEnt.status === 'active';
         return buildPlanCardHtml(k, p, { publicMode: false, isCurrent });
       }).join('');
     }
 
+    async function applyCouponCode(silent = false) {
+      const inp = document.getElementById('coupon-code-input');
+      const fb = document.getElementById('coupon-feedback');
+      const clr = document.getElementById('btn-clear-coupon');
+      const code = (inp ? inp.value : '').trim().toUpperCase();
+      if (!code) {
+        clearAppliedCoupon();
+        return;
+      }
+      const res = await apiFetch('/api/billing/validate-coupon', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.valid) {
+        appliedCoupon = null;
+        if (clr) clr.classList.add('hidden');
+        if (fb && !silent) {
+          fb.className = 'p-2 rounded-lg text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30';
+          fb.textContent = data.error || 'Invalid coupon code.';
+          fb.classList.remove('hidden');
+        }
+        renderPlans(window.currentEntitlements);
+        return;
+      }
+      appliedCoupon = { code: data.code, estimates: data.estimates || {} };
+      if (inp) inp.value = data.code;
+      if (clr) clr.classList.remove('hidden');
+      if (fb) {
+        const valDesc = data.discount_type === 'percent' ? `${data.discount_value}% OFF` : `₹${data.discount_value} OFF`;
+        fb.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        fb.innerHTML = `✅ Coupon <b>${escHtml(data.code)}</b> applied (<b>${escHtml(valDesc)}</b>) — plan prices updated below!`;
+        fb.classList.remove('hidden');
+      }
+      renderPlans(window.currentEntitlements);
+    }
+
+    function clearAppliedCoupon() {
+      appliedCoupon = null;
+      const inp = document.getElementById('coupon-code-input');
+      const fb = document.getElementById('coupon-feedback');
+      const clr = document.getElementById('btn-clear-coupon');
+      if (inp) inp.value = '';
+      if (fb) fb.classList.add('hidden');
+      if (clr) clr.classList.add('hidden');
+      renderPlans(window.currentEntitlements);
+    }
+
     async function startCheckout(planCode, provider) {
-      const res = await apiFetch('/api/billing/checkout', { method: 'POST', body: JSON.stringify({ plan_code: planCode, provider }) });
+      const couponCode = appliedCoupon ? appliedCoupon.code : '';
+      const res = await apiFetch('/api/billing/checkout', {
+        method: 'POST',
+        body: JSON.stringify({ plan_code: planCode, provider, coupon_code: couponCode }),
+      });
       const data = await res.json();
       const msgEl = document.getElementById('billing-msg');
       msgEl.classList.remove('hidden');
+      if (data.ok && data.activated_immediately) {
+        clearAppliedCoupon();
+        const ent = data.entitlements || {};
+        msgEl.innerHTML = `🎁 <b>Coupon ${escHtml(data.coupon_code || '')} Redeemed!</b> Saved ₹${Number(data.discount_inr || 0).toLocaleString('en-IN')} — <b>${escHtml(ent.plan_name || planCode)}</b> activated immediately! Opening Setup...`;
+        window.__initialTabChosen = false;
+        await bootPortal();
+        if (data.next_step === 'connect_exchange' || data.next_step === 'test_connection' || data.next_step === 'link_telegram') {
+          showTab('setup');
+        } else {
+          showTab('portfolio');
+        }
+        return;
+      }
       if (data.ok && data.checkout_url) {
         pendingCheckoutRef = data.reference_id || '';
         const safePayUrl = safeHttpUrl(data.checkout_url);
-        // Mobile-friendly: navigate directly on mobile/blocked popups so Razorpay always opens
         const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
         if (isMobile || !safePayUrl) {
           if (safePayUrl) window.location.href = safePayUrl;
@@ -1107,15 +1301,17 @@
             window.location.href = safePayUrl;
           }
         }
+        const discTxt = data.discount_inr ? ` (Coupon <b>${escHtml(data.coupon_code)}</b> applied: ₹${Number(data.original_inr).toLocaleString('en-IN')} → <b>₹${Number(data.final_inr).toLocaleString('en-IN')}</b>)` : '';
         const openBtn = safePayUrl
           ? ` <a href="${escHtml(safePayUrl)}" target="_blank" rel="noopener noreferrer" class="underline font-bold text-sky-200 ml-1">Open Payment Link ↗</a>`
           : '';
-        msgEl.innerHTML = '⏳ <b>Checkout opened.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.' + openBtn;
+        msgEl.innerHTML = '⏳ <b>Checkout opened' + discTxt + '.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.' + openBtn;
         document.getElementById('payment-verifying-banner').classList.remove('hidden');
         startBackgroundPaymentWatcher(pendingCheckoutRef);
       } else if (data.mode === 'manual_fallback' && billingCaps.upi_id) {
         const plan = data.plan || plansCatalog[planCode] || {};
-        msgEl.innerHTML = `💳 <b>Direct UPI Payment:</b> Send <b>₹${Number(plan.price_inr || 0).toLocaleString('en-IN')}</b> for <b>${escHtml(plan.name || planCode)}</b> to UPI ID <code class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold">${escHtml(billingCaps.upi_id)}</code> and share screenshot with Admin for instant activation.`;
+        const discLine = data.discount_inr ? ` (Coupon ${escHtml(data.coupon_code)} saved ₹${Number(data.discount_inr).toLocaleString('en-IN')})` : '';
+        msgEl.innerHTML = `💳 <b>Direct UPI Payment:</b> Send <b>₹${Number(plan.price_inr || 0).toLocaleString('en-IN')}</b>${discLine} for <b>${escHtml(plan.name || planCode)}</b> to UPI ID <code class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold">${escHtml(billingCaps.upi_id)}</code> and share screenshot with Admin for instant activation.`;
       } else {
         msgEl.textContent = data.error || 'Checkout unavailable';
       }
@@ -1185,6 +1381,7 @@
         ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
         : 'Static IP: NOT SET (Dynamic)';
       document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} | Active Signal Subs: ${d.active_signals_subscribers} | Active Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
+      renderAdminCoupons(d.coupons || []);
       document.getElementById('tbl-admin-users').innerHTML = (d.users || []).map(u => {
         const ent = u.entitlements || {};
         const affSt = u.affiliate_status || 'pending';
@@ -1275,6 +1472,94 @@
       });
       const d = await res.json();
       alert(res.ok ? `Password updated for user #${userId}` : (d.error || 'Failed to reset password'));
+    }
+
+    function generateRandomCouponCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let out = 'ALPHA';
+      for (let i = 0; i < 5; i++) out += chars[Math.floor(Math.random() * chars.length)];
+      const el = document.getElementById('cpn-code');
+      if (el) el.value = out;
+    }
+
+    function renderAdminCoupons(coupons) {
+      const tb = document.getElementById('tbl-admin-coupons');
+      if (!tb) return;
+      tb.innerHTML = (coupons || []).map(c => {
+        const valStr = c.discount_type === 'percent'
+          ? (Number(c.discount_value) >= 100 ? '100% FREE' : `${c.discount_value}% OFF`)
+          : `₹${Number(c.discount_value).toLocaleString('en-IN')} OFF`;
+        const usageStr = `${c.used_count || 0} / ${c.max_uses > 0 ? c.max_uses : '∞'}`;
+        const expStr = c.expires_at ? c.expires_at.slice(0, 10) : 'No expiry';
+        let stBadge = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">ACTIVE</span>';
+        if (!c.is_active) stBadge = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-700 text-slate-300">PAUSED</span>';
+        else if (c.is_expired) stBadge = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300">EXPIRED</span>';
+        else if (c.is_exhausted) stBadge = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">USED UP</span>';
+        return `
+          <tr>
+            <td class="py-2 font-mono font-bold text-white">${escHtml(c.code)}</td>
+            <td class="font-bold text-emerald-400">${escHtml(valStr)}</td>
+            <td class="text-slate-300">${escHtml(c.applicable_plans)}</td>
+            <td class="font-mono text-slate-200">${usageStr}</td>
+            <td><div>${stBadge} <span class="text-[10px] text-slate-400 ml-1">${escHtml(expStr)}</span></div><div class="text-[10px] text-slate-500">${escHtml(c.note || '')}</div></td>
+            <td class="space-x-1 whitespace-nowrap">
+              <button type="button" onclick="copyCouponInvite('${escHtml(c.code)}')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300">📋 Link</button>
+              <button type="button" onclick="toggleAdminCoupon(${c.id}, ${!c.is_active})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">${c.is_active ? '⏸ Pause' : '▶ Enable'}</button>
+              <button type="button" onclick="deleteAdminCoupon(${c.id}, '${escHtml(c.code)}')" class="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300">🗑</button>
+            </td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="6" class="py-4 text-slate-500 text-center">No coupons created yet</td></tr>';
+    }
+
+    async function createAdminCoupon(e) {
+      e.preventDefault();
+      const res = await apiFetch('/api/admin/coupons', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: document.getElementById('cpn-code').value,
+          discount_type: document.getElementById('cpn-type').value,
+          discount_value: parseFloat(document.getElementById('cpn-value').value),
+          applicable_plans: document.getElementById('cpn-plans').value,
+          max_uses: parseInt(document.getElementById('cpn-max-uses').value || '0', 10),
+          per_user_limit: 1,
+          valid_days: document.getElementById('cpn-days').value ? parseInt(document.getElementById('cpn-days').value, 10) : null,
+          note: document.getElementById('cpn-note').value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Failed to create coupon');
+        return;
+      }
+      document.getElementById('cpn-code').value = '';
+      document.getElementById('cpn-note').value = '';
+      await loadAdminOverview();
+    }
+
+    function copyCouponInvite(code) {
+      const refCode = (affiliateCfg.shark_affiliate_code || '').trim();
+      const q = '?coupon=' + encodeURIComponent(code) + (refCode ? '&ref=' + encodeURIComponent(refCode) : '');
+      const url = `${window.location.origin}/portal${q}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => alert(`Copied invite link for ${code}:\n${url}`));
+      } else {
+        prompt(`Copy invite link for ${code}:`, url);
+      }
+    }
+
+    async function toggleAdminCoupon(couponId, activeVal) {
+      await apiFetch(`/api/admin/coupons/${couponId}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify({ is_active: activeVal }),
+      });
+      await loadAdminOverview();
+    }
+
+    async function deleteAdminCoupon(couponId, code) {
+      if (!confirm(`Delete coupon ${code}?`)) return;
+      await apiFetch(`/api/admin/coupons/${couponId}`, { method: 'DELETE' });
+      await loadAdminOverview();
     }
 
     function copyStaticIp() {

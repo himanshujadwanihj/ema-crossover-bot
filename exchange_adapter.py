@@ -129,6 +129,21 @@ SUPPORTED_EXCHANGES: Dict[str, Dict[str, Any]] = {
 }
 
 
+def get_configured_proxy_url(proxy_url: Optional[str] = None) -> Optional[str]:
+    """Resolves the static-IP outbound proxy URL from explicit arg or standard env vars."""
+    for candidate in (
+        proxy_url,
+        os.getenv("SHARK_PROXY_URL"),
+        os.getenv("OUTBOUND_PROXY_URL"),
+        os.getenv("FIXIE_URL"),
+        os.getenv("QUOTAGUARDSTATIC_URL"),
+    ):
+        val = (candidate or "").strip()
+        if val:
+            return val
+    return None
+
+
 class ExchangeAdapter(ABC):
     """Normalized async contract implemented by all supported derivatives exchanges."""
 
@@ -144,7 +159,7 @@ class ExchangeAdapter(ABC):
         self.api_key = (api_key or "").strip()
         self.api_secret = (api_secret or "").strip()
         self.base_url = (base_url or "").strip().rstrip("/")
-        self.proxy_url = (proxy_url or os.getenv("SHARK_PROXY_URL") or os.getenv("OUTBOUND_PROXY_URL") or "").strip() or None
+        self.proxy_url = get_configured_proxy_url(proxy_url)
 
     def is_configured(self) -> bool:
         return len(self.api_key) > 10 and len(self.api_secret) > 10

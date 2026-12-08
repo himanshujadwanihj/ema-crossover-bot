@@ -12,13 +12,17 @@ Manages:
 """
 
 import os
+import re
+import hmac
 import json
+import hashlib
+import secrets
 import sqlite3
 import logging
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 from saas_security import get_vault, hash_password, mask_secret
 
@@ -253,6 +257,51 @@ class SaaSStore:
                         value TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        otp_hash TEXT NOT NULL DEFAULT '',
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        expires_at TEXT NOT NULL,
+                        used_at TEXT DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_prt_user
+                        ON password_reset_tokens(user_id, used_at);
+
+                    CREATE TABLE IF NOT EXISTS coupons (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        code TEXT NOT NULL UNIQUE,
+                        discount_type TEXT NOT NULL DEFAULT 'percent',
+                        discount_value REAL NOT NULL DEFAULT 0.0,
+                        applicable_plans TEXT NOT NULL DEFAULT 'all',
+                        max_uses INTEGER NOT NULL DEFAULT 0,
+                        used_count INTEGER NOT NULL DEFAULT 0,
+                        per_user_limit INTEGER NOT NULL DEFAULT 1,
+                        expires_at TEXT DEFAULT '',
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        note TEXT DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS coupon_redemptions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        coupon_id INTEGER NOT NULL REFERENCES coupons(id) ON DELETE CASCADE,
+                        coupon_code TEXT NOT NULL,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        plan_code TEXT NOT NULL,
+                        discount_inr INTEGER NOT NULL DEFAULT 0,
+                        final_amount_inr INTEGER NOT NULL DEFAULT 0,
+                        reference_id TEXT NOT NULL DEFAULT '',
+                        redeemed_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_cr_coupon_user
+                        ON coupon_redemptions(coupon_id, user_id);
                     """
                 )
                 # Non-destructive column upgrades for existing SQLite databases
@@ -260,12 +309,41 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN referred_by TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN shark_uid TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN affiliate_status TEXT DEFAULT 'pending'",
+                    "ALTER TABLE checkout_sessions ADD COLUMN coupon_code TEXT DEFAULT ''",
+                    "ALTER TABLE checkout_sessions ADD COLUMN discount_inr INTEGER DEFAULT 0",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
                 ):
                     try:
                         conn.execute(col_sql)
                     except sqlite3.OperationalError:
                         pass
+
+                # Seed starter discount coupons once on fresh installs (non-destructive if deleted later)
+                seeded_row = conn.execute(
+                    "SELECT value FROM platform_settings WHERE key = 'coupons_seeded_v1'"
+                ).fetchone()
+                if not seeded_row:
+                    now_s = _utc_now_iso()
+                    starter_coupons = (
+                        ("VIP100", "percent", 100.0, "all", 5, 1, "", 1, "Starter: 100% Free VIP Access (up to 5 accounts)"),
+                        ("LAUNCH50", "percent", 50.0, "all", 25, 1, "", 1, "Starter: 50% Launch Discount"),
+                        ("SAVE500", "flat_inr", 500.0, "autotrade_monthly,autotrade_quarterly", 20, 1, "", 1, "Starter: Flat ₹500 OFF on Auto-Trade"),
+                    )
+                    for sc in starter_coupons:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO coupons (
+                                code, discount_type, discount_value, applicable_plans, max_uses,
+                                used_count, per_user_limit, expires_at, is_active, note, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], now_s, now_s),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('coupons_seeded_v1', '1', ?)",
+                        (now_s,),
+                    )
 
     # ── Platform Settings (Kill Switch, Egress Config, Affiliate Config) ────────
     def get_setting(self, key: str, default: str = "") -> str:
@@ -484,7 +562,128 @@ class SaaSStore:
             )
             if cur.rowcount <= 0:
                 return None
+            # Invalidate any remaining unused reset tokens once password is updated
+            conn.execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at = ''",
+                (now, int(user_id)),
+            )
         return self.get_user_by_id(user_id)
+
+    def resolve_user_by_identifier(self, identifier: str) -> Optional[Dict[str, Any]]:
+        """Finds a user by email address or numeric Telegram Chat ID."""
+        ident = (identifier or "").strip()
+        if not ident:
+            return None
+        if "@" in ident:
+            return self.get_user_by_email(ident.lower())
+        cleaned_tg = ident.lstrip("@")
+        if cleaned_tg.lstrip("-").isdigit():
+            return self.get_user_by_telegram(cleaned_tg)
+        return None
+
+    @staticmethod
+    def _hash_reset_secret(value: str) -> str:
+        return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
+
+    def create_password_reset(self, user_id: int, ttl_minutes: int = 20) -> Tuple[str, str]:
+        """Creates a persistent single-use reset token + 6-digit OTP (stored hashed)."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(minutes=max(5, int(ttl_minutes)))).isoformat()
+        raw_token = secrets.token_urlsafe(32)
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        t_hash = self._hash_reset_secret(raw_token)
+        o_hash = self._hash_reset_secret(otp_code)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at = ''",
+                (now_iso, int(user_id)),
+            )
+            conn.execute(
+                "DELETE FROM password_reset_tokens WHERE expires_at < ?",
+                (now_iso,),
+            )
+            conn.execute(
+                """
+                INSERT INTO password_reset_tokens (user_id, token_hash, otp_hash, attempts, expires_at, used_at, created_at)
+                VALUES (?, ?, ?, 0, ?, '', ?)
+                """,
+                (int(user_id), t_hash, o_hash, expires_iso, now_iso),
+            )
+        return raw_token, otp_code
+
+    def consume_password_reset_by_token(self, raw_token: str) -> Optional[int]:
+        """Atomically consumes a reset link token if valid and unexpired; returns user_id."""
+        tok = (raw_token or "").strip()
+        if not tok:
+            return None
+        t_hash = self._hash_reset_secret(tok)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?",
+                (t_hash,),
+            ).fetchone()
+            if not row or row["used_at"]:
+                return None
+            exp_dt = _parse_iso(row["expires_at"])
+            if not exp_dt or exp_dt <= now_dt:
+                return None
+            cur = conn.execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at = ''",
+                (now_iso, row["id"]),
+            )
+            if cur.rowcount <= 0:
+                return None
+            return int(row["user_id"])
+
+    def consume_password_reset_by_otp(
+        self, user_id: int, otp_code: str, max_attempts: int = 5
+    ) -> Optional[int]:
+        """Verifies & consumes a 6-digit reset OTP with brute-force attempt lock; returns user_id."""
+        code = (otp_code or "").strip()
+        if not code:
+            return None
+        provided_hash = self._hash_reset_secret(code)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, otp_hash, attempts, expires_at
+                FROM password_reset_tokens
+                WHERE user_id = ? AND used_at = ''
+                ORDER BY id DESC LIMIT 1
+                """,
+                (int(user_id),),
+            ).fetchone()
+            if not row:
+                return None
+            exp_dt = _parse_iso(row["expires_at"])
+            if not exp_dt or exp_dt <= now_dt or int(row["attempts"]) >= max_attempts:
+                conn.execute("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
+                return None
+            if not hmac.compare_digest(provided_hash, row["otp_hash"] or ""):
+                new_attempts = int(row["attempts"]) + 1
+                if new_attempts >= max_attempts:
+                    conn.execute(
+                        "UPDATE password_reset_tokens SET attempts = ?, used_at = ? WHERE id = ?",
+                        (new_attempts, now_iso, row["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE password_reset_tokens SET attempts = ? WHERE id = ?",
+                        (new_attempts, row["id"]),
+                    )
+                return None
+            cur = conn.execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at = ''",
+                (now_iso, row["id"]),
+            )
+            if cur.rowcount <= 0:
+                return None
+            return int(user_id)
 
     def ensure_admin_user(
         self,
@@ -1028,20 +1227,256 @@ class SaaSStore:
         checkout_url: str = "",
         amount_minor: int = 0,
         currency: str = "INR",
+        coupon_code: str = "",
+        discount_inr: int = 0,
     ) -> Dict[str, Any]:
         now = _utc_now_iso()
         ref = str(reference_id).strip()
+        norm_cpn = self.normalize_coupon_code(coupon_code) if coupon_code else ""
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO checkout_sessions (user_id, plan_code, provider, reference_id, checkout_url, amount_minor, currency, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                INSERT INTO checkout_sessions (
+                    user_id, plan_code, provider, reference_id, checkout_url,
+                    amount_minor, currency, coupon_code, discount_inr, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 ON CONFLICT(reference_id) DO UPDATE SET updated_at = excluded.updated_at
                 """,
-                (int(user_id), plan_code, provider, ref, checkout_url, int(amount_minor), currency, now, now),
+                (int(user_id), plan_code, provider, ref, checkout_url, int(amount_minor), currency, norm_cpn, int(discount_inr), now, now),
             )
             row = conn.execute("SELECT * FROM checkout_sessions WHERE reference_id = ?", (ref,)).fetchone()
             return dict(row) if row else {}
+
+    # ── Discount Coupons & Promo Redemption ────────────────────────────────────
+    @staticmethod
+    def normalize_coupon_code(raw_code: str) -> str:
+        return re.sub(r"[^A-Z0-9_-]", "", str(raw_code or "").strip().upper())[:32]
+
+    @staticmethod
+    def _evaluate_coupon_row(row: Dict[str, Any], plan_code: str, user_used_count: int) -> Dict[str, Any]:
+        if plan_code not in PLAN_ENTITLEMENTS or plan_code in ("unpaid", "free_trial"):
+            return {"valid": False, "error": f"Coupons cannot be applied to plan '{plan_code}'."}
+        if not int(row.get("is_active") or 0):
+            return {"valid": False, "error": "This coupon is currently paused or inactive."}
+
+        exp_iso = (row.get("expires_at") or "").strip()
+        if exp_iso:
+            exp_dt = _parse_iso(exp_iso)
+            if exp_dt and exp_dt <= datetime.now(timezone.utc):
+                return {"valid": False, "error": "This coupon has expired."}
+
+        max_uses = int(row.get("max_uses") or 0)
+        used_cnt = int(row.get("used_count") or 0)
+        if max_uses > 0 and used_cnt >= max_uses:
+            return {"valid": False, "error": "Coupon usage limit has been reached."}
+
+        per_user_lim = int(row.get("per_user_limit") or 0)
+        if per_user_lim > 0 and int(user_used_count) >= per_user_lim:
+            return {"valid": False, "error": "You have already redeemed this coupon."}
+
+        app_plans = (row.get("applicable_plans") or "all").strip()
+        if app_plans.lower() != "all":
+            allowed = {p.strip() for p in app_plans.split(",") if p.strip()}
+            if plan_code not in allowed:
+                return {"valid": False, "error": f"Coupon {row['code']} is not valid for this plan."}
+
+        original_inr = int(round(float(PLAN_ENTITLEMENTS[plan_code]["price_inr"])))
+        d_type = (row.get("discount_type") or "percent").strip().lower()
+        d_val = float(row.get("discount_value") or 0.0)
+        if d_type == "percent":
+            raw_disc = int(round(original_inr * (min(100.0, max(0.0, d_val)) / 100.0)))
+        else:
+            raw_disc = int(round(max(0.0, d_val)))
+        discount_inr = max(0, min(original_inr, raw_disc))
+        final_inr = max(0, original_inr - discount_inr)
+
+        return {
+            "valid": True,
+            "coupon_id": int(row["id"]),
+            "code": row["code"],
+            "discount_type": d_type,
+            "discount_value": d_val,
+            "applicable_plans": app_plans,
+            "plan_code": plan_code,
+            "original_inr": original_inr,
+            "discount_inr": discount_inr,
+            "final_inr": final_inr,
+            "is_free": final_inr == 0,
+            "max_uses": max_uses,
+            "used_count": used_cnt,
+            "per_user_limit": per_user_lim,
+            "expires_at": exp_iso,
+            "note": row.get("note") or "",
+        }
+
+    def create_coupon(
+        self,
+        code: str,
+        discount_type: str = "percent",
+        discount_value: float = 0.0,
+        applicable_plans: str = "all",
+        max_uses: int = 0,
+        per_user_limit: int = 1,
+        valid_days: Optional[int] = None,
+        expires_at: str = "",
+        note: str = "",
+        is_active: bool = True,
+    ) -> Dict[str, Any]:
+        norm_code = self.normalize_coupon_code(code)
+        if len(norm_code) < 3:
+            raise ValueError("Coupon code must be at least 3 alphanumeric characters.")
+        d_type = (discount_type or "percent").strip().lower()
+        if d_type not in ("percent", "flat_inr"):
+            raise ValueError("discount_type must be 'percent' or 'flat_inr'.")
+        d_val = float(discount_value)
+        if d_type == "percent" and (d_val <= 0 or d_val > 100):
+            raise ValueError("Percentage discount must be between 1 and 100.")
+        if d_type == "flat_inr" and d_val <= 0:
+            raise ValueError("Flat INR discount must be greater than 0.")
+
+        app_plans_clean = (applicable_plans or "all").strip()
+        if app_plans_clean.lower() != "all":
+            valid_picks = [p.strip() for p in app_plans_clean.split(",") if p.strip() in PUBLIC_PLAN_CODES]
+            if not valid_picks:
+                raise ValueError("Select 'all' or at least one valid public plan.")
+            app_plans_clean = ",".join(valid_picks)
+        else:
+            app_plans_clean = "all"
+
+        exp_iso = (expires_at or "").strip()
+        if not exp_iso and valid_days is not None and int(valid_days) > 0:
+            exp_iso = (datetime.now(timezone.utc) + timedelta(days=int(valid_days))).isoformat()
+
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO coupons (
+                        code, discount_type, discount_value, applicable_plans, max_uses, used_count,
+                        per_user_limit, expires_at, is_active, note, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        norm_code, d_type, d_val, app_plans_clean,
+                        max(0, int(max_uses or 0)), max(0, int(per_user_limit if per_user_limit is not None else 1)),
+                        exp_iso, 1 if is_active else 0, str(note or "")[:200], now, now,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"Coupon code '{norm_code}' already exists.")
+            row = conn.execute("SELECT * FROM coupons WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._hydrate_coupon(dict(row))
+
+    @staticmethod
+    def _hydrate_coupon(row: Dict[str, Any]) -> Dict[str, Any]:
+        exp_iso = (row.get("expires_at") or "").strip()
+        exp_dt = _parse_iso(exp_iso) if exp_iso else None
+        is_expired = bool(exp_dt and exp_dt <= datetime.now(timezone.utc))
+        max_u = int(row.get("max_uses") or 0)
+        used_c = int(row.get("used_count") or 0)
+        is_exhausted = bool(max_u > 0 and used_c >= max_u)
+        return {
+            **row,
+            "is_active": bool(row.get("is_active")),
+            "is_expired": is_expired,
+            "is_exhausted": is_exhausted,
+        }
+
+    def list_coupons(self, include_inactive: bool = True) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            q = "SELECT * FROM coupons" + ("" if include_inactive else " WHERE is_active = 1") + " ORDER BY id DESC"
+            rows = conn.execute(q).fetchall()
+            return [self._hydrate_coupon(dict(r)) for r in rows]
+
+    def toggle_coupon(self, coupon_id: int, is_active: bool) -> Optional[Dict[str, Any]]:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE coupons SET is_active = ?, updated_at = ? WHERE id = ?",
+                (1 if is_active else 0, now, int(coupon_id)),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM coupons WHERE id = ?", (int(coupon_id),)).fetchone()
+            return self._hydrate_coupon(dict(row)) if row else None
+
+    def delete_coupon(self, coupon_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM coupons WHERE id = ?", (int(coupon_id),))
+            return cur.rowcount > 0
+
+    def validate_coupon_for_user(self, code: str, user_id: int, plan_code: str) -> Dict[str, Any]:
+        norm_code = self.normalize_coupon_code(code)
+        if not norm_code:
+            return {"valid": False, "error": "Enter a valid coupon code."}
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM coupons WHERE code = ?", (norm_code,)).fetchone()
+            if not row:
+                return {"valid": False, "error": f"Coupon code '{norm_code}' does not exist."}
+            user_cnt = conn.execute(
+                "SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_id = ? AND user_id = ?",
+                (int(row["id"]), int(user_id)),
+            ).fetchone()[0]
+            return self._evaluate_coupon_row(dict(row), plan_code, int(user_cnt))
+
+    def claim_coupon_redemption(
+        self,
+        code: str,
+        user_id: int,
+        plan_code: str,
+        reference_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically validates and increments coupon usage once per reference_id."""
+        norm_code = self.normalize_coupon_code(code)
+        ref_clean = str(reference_id or "").strip()
+        if not norm_code:
+            return None
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            if ref_clean:
+                dup = conn.execute(
+                    "SELECT * FROM coupon_redemptions WHERE reference_id = ?",
+                    (ref_clean,),
+                ).fetchone()
+                if dup:
+                    return dict(dup)
+            row = conn.execute("SELECT * FROM coupons WHERE code = ?", (norm_code,)).fetchone()
+            if not row:
+                return None
+            user_cnt = conn.execute(
+                "SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_id = ? AND user_id = ?",
+                (int(row["id"]), int(user_id)),
+            ).fetchone()[0]
+            ev = self._evaluate_coupon_row(dict(row), plan_code, int(user_cnt))
+            if not ev.get("valid"):
+                return None
+
+            cur = conn.execute(
+                """
+                UPDATE coupons
+                SET used_count = used_count + 1, updated_at = ?
+                WHERE id = ? AND is_active = 1 AND (max_uses = 0 OR used_count < max_uses)
+                """,
+                (now, int(row["id"])),
+            )
+            if cur.rowcount <= 0:
+                return None
+            conn.execute(
+                """
+                INSERT INTO coupon_redemptions (
+                    coupon_id, coupon_code, user_id, plan_code, discount_inr, final_amount_inr, reference_id, redeemed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(row["id"]), norm_code, int(user_id), plan_code,
+                    int(ev["discount_inr"]), int(ev["final_inr"]), ref_clean, now,
+                ),
+            )
+            return ev
 
     def get_checkout_session(self, reference_id: str) -> Optional[Dict[str, Any]]:
         if not reference_id:
@@ -1138,6 +1573,7 @@ class SaaSStore:
             "global_trading_paused": self.is_global_trading_paused(),
             "affiliate": self.get_affiliate_config(),
             "users": users,
+            "coupons": self.list_coupons(include_inactive=True),
             "recent_logs": [dict(r) for r in recent_logs],
             "recent_payments": [dict(r) for r in recent_payments],
         }

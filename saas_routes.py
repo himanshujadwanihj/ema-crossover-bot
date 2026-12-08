@@ -10,7 +10,12 @@ import os
 import re
 import html
 import json
+import time
+import asyncio
 import logging
+import ipaddress
+import collections
+from urllib.parse import urlparse
 from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
@@ -18,7 +23,7 @@ from aiohttp import web
 
 from saas_db import PLAN_ENTITLEMENTS, PUBLIC_PLAN_CODES, get_saas_db
 from saas_security import create_access_token, verify_access_token, verify_password, verify_telegram_login
-from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter
+from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter, get_configured_proxy_url
 from billing import (
     get_billing_capabilities,
     create_checkout_link,
@@ -31,29 +36,93 @@ logger = logging.getLogger("saas_routes")
 
 AUTH_COOKIE_NAME = "alphasniper_token"
 
+# ── Simple In-Memory Rate Limiter ──────────────────────────────────────────────
+_rate_buckets: Dict[str, list] = collections.defaultdict(list)
+_RATE_LIMITS = {
+    "/api/auth/login": (10, 60),
+    "/api/auth/signup": (5, 60),
+    "/api/auth/forgot-password": (3, 60),
+    "/api/auth/reset-password": (5, 60),
+}
 
-def _cors_headers() -> Dict[str, str]:
-    return {
-        "Access-Control-Allow-Origin": "*",
+
+def _check_rate_limit(request: web.Request, extra_key: str = "") -> Optional[web.Response]:
+    path = request.path
+    limits = _RATE_LIMITS.get(path)
+    if not limits:
+        return None
+    max_hits, window_secs = limits
+    ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote or "unknown"
+    key = f"{ip}:{path}:{extra_key}" if extra_key else f"{ip}:{path}"
+    now = time.time()
+    _rate_buckets[key] = [t for t in _rate_buckets[key] if now - t < window_secs]
+    if len(_rate_buckets[key]) >= max_hits:
+        return json_err("Too many attempts. Please wait a minute and try again.", status=429, request=request)
+    _rate_buckets[key].append(now)
+    return None
+
+
+def _is_https_request(request: web.Request) -> bool:
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    return fwd_proto == "https" or request.scheme == "https"
+
+
+def _allowed_cors_origins(request: Optional[web.Request] = None) -> set:
+    origins = set()
+    pub = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if pub:
+        origins.add(pub)
+    extra = (os.getenv("CORS_ALLOWED_ORIGINS") or "").strip()
+    for part in extra.split(","):
+        c = part.strip().rstrip("/")
+        if c:
+            origins.add(c)
+    if request is not None and request.host:
+        scheme = "https" if _is_https_request(request) else (request.scheme or "http")
+        origins.add(f"{scheme}://{request.host}")
+    return origins
+
+
+def _cors_headers(request_origin: str = "", request: Optional[web.Request] = None) -> Dict[str, str]:
+    req_orig = (request_origin or (request.headers.get("Origin", "") if request is not None else "")).strip().rstrip("/")
+    allowed_set = _allowed_cors_origins(request)
+    headers: Dict[str, str] = {
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Cache-Control": "no-cache, no-store, must-revalidate",
     }
+    if req_orig and (not allowed_set or req_orig in allowed_set):
+        headers["Access-Control-Allow-Origin"] = req_orig
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
+    elif allowed_set:
+        # Use canonical PUBLIC_BASE_URL if configured, without wildcard + credentials conflict
+        pub = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+        headers["Access-Control-Allow-Origin"] = pub or next(iter(allowed_set))
+        headers["Vary"] = "Origin"
+    else:
+        headers["Access-Control-Allow-Origin"] = "*"
+    return headers
 
 
-def json_ok(data: Any, status: int = 200) -> web.Response:
-    return web.json_response(data, status=status, headers=_cors_headers())
+def json_ok(data: Any, status: int = 200, request: Optional[web.Request] = None) -> web.Response:
+    return web.json_response(data, status=status, headers=_cors_headers(request=request))
 
 
-def json_err(message: str, status: int = 400, extra: Optional[Dict[str, Any]] = None) -> web.Response:
+def json_err(
+    message: str,
+    status: int = 400,
+    extra: Optional[Dict[str, Any]] = None,
+    request: Optional[web.Request] = None,
+) -> web.Response:
     payload: Dict[str, Any] = {"error": message}
     if extra:
         payload.update(extra)
-    return web.json_response(payload, status=status, headers=_cors_headers())
+    return web.json_response(payload, status=status, headers=_cors_headers(request=request))
 
 
 async def options_preflight_handler(request: web.Request) -> web.Response:
-    return web.Response(status=204, headers=_cors_headers())
+    return web.Response(status=204, headers=_cors_headers(request.headers.get("Origin", ""), request=request))
 
 
 def _extract_token(request: web.Request) -> str:
@@ -63,8 +132,8 @@ def _extract_token(request: web.Request) -> str:
     cookie_tok = (request.cookies.get(AUTH_COOKIE_NAME) or "").strip()
     if cookie_tok:
         return cookie_tok
-    q_tok = (request.query.get("token") or "").strip()
-    return q_tok
+    # Token-in-query removed for security (prevents token leakage in logs/referrer)
+    return ""
 
 
 def get_auth_user(request: web.Request) -> Optional[Dict[str, Any]]:
@@ -122,7 +191,19 @@ async def _read_json_body(request: web.Request) -> Tuple[Optional[Dict[str, Any]
 
 
 def _get_static_egress_ip() -> str:
-    return (os.getenv("STATIC_EGRESS_IP") or "").strip()
+    explicit = (os.getenv("STATIC_EGRESS_IP") or "").strip()
+    if explicit:
+        return explicit
+    proxy_url = get_configured_proxy_url()
+    if proxy_url:
+        try:
+            host = (urlparse(proxy_url).hostname or "").strip()
+            if host:
+                ipaddress.ip_address(host)
+                return host
+        except Exception:
+            pass
+    return ""
 
 
 # ── Portal Page ────────────────────────────────────────────────────────────────
@@ -149,6 +230,9 @@ def _normalize_telegram_chat_id(raw: Any) -> Tuple[Optional[str], Optional[str]]
 
 # ── Auth Handlers ──────────────────────────────────────────────────────────────
 async def api_auth_signup(request: web.Request) -> web.Response:
+    rl = _check_rate_limit(request)
+    if rl is not None:
+        return rl
     body, err = await _read_json_body(request)
     if err is not None:
         return err
@@ -189,12 +273,15 @@ async def api_auth_signup(request: web.Request) -> web.Response:
     )
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
-    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, status=201)
-    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, samesite="Lax", max_age=72 * 3600)
+    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, status=201, request=request)
+    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
 
 
 async def api_auth_login(request: web.Request) -> web.Response:
+    rl = _check_rate_limit(request)
+    if rl is not None:
+        return rl
     body, err = await _read_json_body(request)
     if err is not None:
         return err
@@ -204,14 +291,14 @@ async def api_auth_login(request: web.Request) -> web.Response:
     db = get_saas_db()
     user = db.get_user_by_email(email)
     if not user or not verify_password(password, user.get("password_hash", "")):
-        return json_err("Invalid email or password.", status=401)
+        return json_err("Invalid email or password.", status=401, request=request)
     if not user.get("is_active", 1):
-        return json_err("Account has been suspended by administrator.", status=403)
+        return json_err("Account has been suspended by administrator.", status=403, request=request)
 
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
-    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent})
-    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, samesite="Lax", max_age=72 * 3600)
+    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, request=request)
+    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
 
 
@@ -227,7 +314,7 @@ async def api_auth_telegram(request: web.Request) -> web.Response:
         if tok
     )
     if not verified:
-        return json_err("Invalid or expired Telegram authentication payload.", status=401)
+        return json_err("Invalid or expired Telegram authentication payload.", status=401, request=request)
 
     tg_id = str(body.get("id") or "").strip()
     uname = str(body.get("username") or "").strip()
@@ -248,12 +335,12 @@ async def api_auth_telegram(request: web.Request) -> web.Response:
             trial_days=trial_days,
         )
     elif not user.get("is_active", 1):
-        return json_err("Account suspended by administrator.", status=403)
+        return json_err("Account suspended by administrator.", status=403, request=request)
 
     token = create_access_token(user["id"], role=user["role"], email=user.get("email") or "")
     ent = db.get_entitlements(user["id"])
-    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent})
-    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, samesite="Lax", max_age=72 * 3600)
+    resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, request=request)
+    resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
 
 
@@ -528,6 +615,45 @@ async def api_my_accounts_test(request: web.Request) -> web.Response:
 
 
 # ── Billing & Webhooks ─────────────────────────────────────────────────────────
+async def api_billing_validate_coupon(request: web.Request) -> web.Response:
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    code = (body.get("code") or body.get("coupon_code") or "").strip()
+    plan_code = (body.get("plan_code") or "").strip()
+    db = get_saas_db()
+    if plan_code:
+        ev = db.validate_coupon_for_user(code, user["id"], plan_code)
+        status_code = 200 if ev.get("valid") else 400
+        return json_ok({"ok": bool(ev.get("valid")), **ev}, status=status_code, request=request)
+
+    estimates: Dict[str, Any] = {}
+    first_valid = None
+    first_err = "Coupon cannot be applied to any public plan."
+    for p_code in PUBLIC_PLAN_CODES:
+        ev = db.validate_coupon_for_user(code, user["id"], p_code)
+        estimates[p_code] = ev
+        if ev.get("valid") and first_valid is None:
+            first_valid = ev
+        elif not ev.get("valid") and first_err == "Coupon cannot be applied to any public plan.":
+            first_err = ev.get("error", first_err)
+    if first_valid is None:
+        return json_ok({"ok": False, "valid": False, "error": first_err, "estimates": estimates}, status=400, request=request)
+    return json_ok({
+        "ok": True,
+        "valid": True,
+        "code": first_valid["code"],
+        "discount_type": first_valid["discount_type"],
+        "discount_value": first_valid["discount_value"],
+        "applicable_plans": first_valid["applicable_plans"],
+        "note": first_valid.get("note", ""),
+        "estimates": estimates,
+    }, request=request)
+
+
 async def api_billing_checkout(request: web.Request) -> web.Response:
     user, err_resp = require_auth(request)
     if err_resp is not None:
@@ -537,13 +663,24 @@ async def api_billing_checkout(request: web.Request) -> web.Response:
         return err
     plan_code = (body.get("plan_code") or "autotrade_monthly").strip()
     provider = (body.get("provider") or "razorpay").strip().lower()
+    coupon_code = (body.get("coupon_code") or "").strip()
     if provider != "razorpay":
         return json_err("Only Razorpay India (INR: UPI / Cards / NetBanking) checkout is enabled.", status=400)
     fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
     scheme = fwd_proto or request.scheme or "https"
     base_url = f"{scheme}://{request.host}" if request.host else ""
     async with aiohttp.ClientSession() as s:
-        res = await create_checkout_link(s, user, plan_code=plan_code, provider=provider, base_url=base_url)
+        res = await create_checkout_link(s, user, plan_code=plan_code, provider=provider, base_url=base_url, coupon_code=coupon_code)
+    if res.get("activated_immediately"):
+        from executor import executor
+        executor.reload_accounts()
+        await notify_plan_activated_telegram(user["id"], plan_code)
+        db = get_saas_db()
+        ent = db.get_entitlements(user["id"])
+        accounts = db.get_user_exchange_accounts(user["id"], include_secrets=False)
+        res["entitlements"] = ent
+        res["accounts_count"] = len(accounts)
+        res["next_step"] = _compute_next_onboarding_step(user, ent, accounts)
     return json_ok(res, status=200 if res.get("ok") or res.get("mode") == "manual_fallback" else 400)
 
 
@@ -617,7 +754,9 @@ async def api_admin_overview(request: web.Request) -> web.Response:
     from saas_worker import signal_worker
     overview = get_saas_db().get_admin_overview_stats()
     overview["worker"] = signal_worker.get_metrics()
-    return json_ok(overview)
+    overview["static_egress_ip"] = _get_static_egress_ip()
+    overview["proxy_configured"] = bool(get_configured_proxy_url())
+    return json_ok(overview, request=request)
 
 
 async def api_admin_kill_switch(request: web.Request) -> web.Response:
@@ -761,6 +900,314 @@ async def api_admin_reset_user_password(request: web.Request) -> web.Response:
     return json_ok({"ok": True, "user_id": int(uid_raw)})
 
 
+async def api_admin_coupons_list(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    return json_ok({"coupons": get_saas_db().list_coupons(include_inactive=True)}, request=request)
+
+
+async def api_admin_coupons_create(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    db = get_saas_db()
+    try:
+        valid_days_raw = body.get("valid_days")
+        valid_days = int(valid_days_raw) if str(valid_days_raw or "").strip().isdigit() else None
+        cpn = db.create_coupon(
+            code=str(body.get("code") or ""),
+            discount_type=str(body.get("discount_type") or "percent"),
+            discount_value=float(body.get("discount_value") or 0),
+            applicable_plans=str(body.get("applicable_plans") or "all"),
+            max_uses=int(body.get("max_uses") or 0),
+            per_user_limit=int(body.get("per_user_limit") if body.get("per_user_limit") is not None else 1),
+            valid_days=valid_days,
+            expires_at=str(body.get("expires_at") or ""),
+            note=str(body.get("note") or ""),
+            is_active=bool(body.get("is_active", True)),
+        )
+    except (ValueError, TypeError) as ve:
+        return json_err(str(ve), status=400, request=request)
+    if admin_user and admin_user.get("id"):
+        db.log_audit(admin_user["id"], "coupon", "created", f"Admin created coupon {cpn['code']} ({cpn['discount_type']}={cpn['discount_value']}, plans={cpn['applicable_plans']})")
+    return json_ok({"coupon": cpn}, status=201, request=request)
+
+
+async def api_admin_coupons_toggle(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    cid_raw = request.match_info.get("id", "")
+    if not cid_raw.isdigit():
+        return json_err("Invalid coupon id.", status=400, request=request)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    cpn = get_saas_db().toggle_coupon(int(cid_raw), bool(body.get("is_active", True)))
+    if not cpn:
+        return json_err("Coupon not found.", status=404, request=request)
+    return json_ok({"coupon": cpn}, request=request)
+
+
+async def api_admin_coupons_delete(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    cid_raw = request.match_info.get("id", "")
+    if not cid_raw.isdigit():
+        return json_err("Invalid coupon id.", status=400, request=request)
+    ok = get_saas_db().delete_coupon(int(cid_raw))
+    if not ok:
+        return json_err("Coupon not found.", status=404, request=request)
+    return json_ok({"ok": True, "deleted_id": int(cid_raw)}, request=request)
+
+
+# ── Self-Service Password Management ──────────────────────────────────────────
+def _is_email_delivery_configured() -> bool:
+    return bool((os.getenv("RESEND_API_KEY") or "").strip() or (os.getenv("SMTP_HOST") or "").strip())
+
+
+def _send_smtp_sync(smtp_host: str, smtp_port: int, smtp_user: str, smtp_pass: str, msg) -> None:
+    import smtplib
+    if smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+            if smtp_user and smtp_pass:
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.starttls()
+            if smtp_user and smtp_pass:
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+
+
+async def _send_password_reset_email(
+    to_email: str,
+    full_name: str,
+    reset_link: str,
+    otp_code: str,
+) -> bool:
+    biz_name = (os.getenv("BUSINESS_NAME") or "AlphaSniper").strip()
+    subject = f"{otp_code} is your {biz_name} password reset code"
+    text_body = (
+        f"Hi {full_name or 'there'},\n\n"
+        f"Your 6-digit password reset OTP is: {otp_code}\n\n"
+        f"Or open this link directly to set a new password:\n{reset_link}\n\n"
+        f"This code and link expire in 20 minutes and can only be used once.\n\n"
+        f"If you did not request a password reset, please ignore this email.\n\n"
+        f"— {biz_name} Team"
+    )
+    resend_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    if resend_key:
+        from_addr = (os.getenv("RESEND_FROM") or os.getenv("SUPPORT_EMAIL") or "onboarding@resend.dev").strip()
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(
+                    "https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                    json={"from": from_addr, "to": [to_email], "subject": subject, "text": text_body},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status in (200, 201):
+                        logger.info(f"Password reset email sent via Resend to {to_email}")
+                        return True
+                    err_txt = await resp.text()
+                    logger.warning(f"Resend API failed ({resp.status}) for {to_email}: {err_txt[:200]}")
+        except Exception as e_res:
+            logger.warning(f"Resend request error for {to_email}: {e_res}")
+
+    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
+    if smtp_host:
+        try:
+            from email.mime.text import MIMEText
+            smtp_port = int(os.getenv("SMTP_PORT", "587"))
+            smtp_user = (os.getenv("SMTP_USER") or "").strip()
+            smtp_pass = (os.getenv("SMTP_PASS") or "").strip()
+            from_email = smtp_user or (os.getenv("SUPPORT_EMAIL") or "noreply@alphasniper.app").strip()
+            msg = MIMEText(text_body, "plain", "utf-8")
+            msg["Subject"] = subject
+            msg["From"] = from_email
+            msg["To"] = to_email
+            await asyncio.to_thread(_send_smtp_sync, smtp_host, smtp_port, smtp_user, smtp_pass, msg)
+            logger.info(f"Password reset email sent via SMTP to {to_email}")
+            return True
+        except Exception as e_smtp:
+            logger.warning(f"SMTP reset email error for {to_email}: {e_smtp}")
+    return False
+
+
+async def _send_password_reset_telegram(
+    tg_chat_id: str,
+    full_name: str,
+    reset_link: str,
+    otp_code: str,
+) -> bool:
+    if not tg_chat_id:
+        return False
+    biz_name = (os.getenv("BUSINESS_NAME") or "AlphaSniper").strip()
+    msg = (
+        f"🔐 <b>{html.escape(biz_name)} Password Reset</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Hi {html.escape(full_name or 'Trader')},\n\n"
+        f"Your 6-digit Reset OTP is: <code>{otp_code}</code>\n"
+        f"⏱️ Valid for <b>20 minutes</b> (single-use).\n\n"
+        f"Or open this direct reset link:\n{html.escape(reset_link)}\n\n"
+        f"<i>If you didn't request this, ignore this message — your account stays protected.</i>"
+    )
+    try:
+        from telegram_bot import send_text_to_chat
+        await send_text_to_chat(str(tg_chat_id), msg)
+        return True
+    except Exception as e_tg:
+        logger.warning(f"Failed sending Telegram password reset OTP to {tg_chat_id}: {e_tg}")
+        return False
+
+
+async def api_auth_forgot_password(request: web.Request) -> web.Response:
+    """
+    Issues a persistent DB-backed reset token + 6-digit OTP and delivers it via:
+    - Telegram DM (@Alpha_Crypto_SignalBot) if the user has a linked Telegram Chat ID
+    - Email (Resend HTTPS API or SMTP) if configured
+    """
+    rl = _check_rate_limit(request)
+    if rl is not None:
+        return rl
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+
+    identifier = (body.get("identifier") or body.get("email") or "").strip()
+    is_email = "@" in identifier and "." in identifier.split("@")[-1]
+    is_tg = bool(re.fullmatch(r"-?\d{5,15}", identifier.lstrip("@")))
+    if not identifier or (not is_email and not is_tg):
+        return json_err("Enter your registered Email Address or numeric Telegram Chat ID.", status=400, request=request)
+
+    db = get_saas_db()
+    user = db.resolve_user_by_identifier(identifier)
+    email_configured = _is_email_delivery_configured()
+
+    if user and user.get("is_active", 1):
+        raw_token, otp_code = db.create_password_reset(user["id"], ttl_minutes=20)
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+        scheme = fwd_proto or request.scheme or "https"
+        req_base = f"{scheme}://{request.host}" if request.host else ""
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/") or req_base
+        reset_link = f"{base_url}/portal?reset_token={raw_token}" if base_url else f"/portal?reset_token={raw_token}"
+
+        tg_cid = (user.get("telegram_chat_id") or "").strip()
+        user_email = (user.get("email") or "").strip().lower()
+        sent_channels = []
+        if tg_cid:
+            if await _send_password_reset_telegram(tg_cid, user.get("full_name", ""), reset_link, otp_code):
+                sent_channels.append("telegram")
+        if user_email and email_configured:
+            if await _send_password_reset_email(user_email, user.get("full_name", ""), reset_link, otp_code):
+                sent_channels.append("email")
+        db.log_audit(
+            user["id"],
+            "auth",
+            "reset_requested",
+            f"Password reset OTP requested (delivered: {', '.join(sent_channels) or 'none'}). ",
+        )
+
+    if email_configured:
+        msg = (
+            "If an active account matches, a 6-digit reset OTP and direct reset link have been sent "
+            "to your registered Email and/or linked Telegram (@Alpha_Crypto_SignalBot)."
+        )
+    else:
+        msg = (
+            "If your account has Telegram linked, a 6-digit reset OTP and link have been sent directly to you "
+            "by @Alpha_Crypto_SignalBot in Telegram. Enter the 6-digit code below (valid for 20 min). "
+            "If Telegram is not linked to your account yet, contact Admin via @Alpha_Crypto_SignalBot for a manual reset."
+        )
+    return json_ok({"ok": True, "email_configured": email_configured, "message": msg}, request=request)
+
+
+async def api_auth_reset_password(request: web.Request) -> web.Response:
+    """Resets password via either email/Telegram magic reset token OR 6-digit OTP."""
+    rl = _check_rate_limit(request)
+    if rl is not None:
+        return rl
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+
+    reset_token = (body.get("token") or "").strip()
+    otp_code = (body.get("otp") or body.get("code") or "").strip()
+    identifier = (body.get("identifier") or body.get("email") or "").strip()
+    new_password = body.get("new_password") or ""
+
+    if len(new_password) < 6:
+        return json_err("New password must be at least 6 characters.", status=400, request=request)
+    if len(new_password.encode("utf-8")) > 72:
+        return json_err("Password cannot exceed 72 characters.", status=400, request=request)
+
+    db = get_saas_db()
+    target_uid: Optional[int] = None
+    if reset_token:
+        target_uid = db.consume_password_reset_by_token(reset_token)
+    elif otp_code and identifier:
+        if not re.fullmatch(r"\d{6}", otp_code):
+            return json_err("Enter the valid 6-digit numeric reset OTP.", status=400, request=request)
+        candidate = db.resolve_user_by_identifier(identifier)
+        if candidate and candidate.get("is_active", 1):
+            target_uid = db.consume_password_reset_by_otp(candidate["id"], otp_code)
+    else:
+        return json_err("Provide either a reset token link OR your Email/Telegram ID + 6-digit OTP.", status=400, request=request)
+
+    if target_uid is None:
+        return json_err("Invalid or expired reset link/OTP. Please request a fresh code.", status=400, request=request)
+
+    updated = db.reset_user_password(target_uid, new_password)
+    if not updated:
+        return json_err("User not found.", status=404, request=request)
+
+    db.log_audit(target_uid, "auth", "password_reset", "Password reset via self-service token/OTP.")
+    return json_ok({
+        "ok": True,
+        "message": "Password reset successfully! You can now log in with your new password.",
+    }, request=request)
+
+
+async def api_auth_change_password(request: web.Request) -> web.Response:
+    """Self-service password change for authenticated users."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+
+    current_password = body.get("current_password") or ""
+    new_password = body.get("new_password") or ""
+
+    if len(new_password) < 6:
+        return json_err("New password must be at least 6 characters.", status=400, request=request)
+    if len(new_password.encode("utf-8")) > 72:
+        return json_err("Password cannot exceed 72 characters.", status=400, request=request)
+
+    existing_hash = (user.get("password_hash") or "").strip()
+    if existing_hash:
+        if not current_password:
+            return json_err("Current password is required.", status=400, request=request)
+        if not verify_password(current_password, existing_hash):
+            return json_err("Current password is incorrect.", status=401, request=request)
+
+    db = get_saas_db()
+    updated = db.reset_user_password(user["id"], new_password)
+    if not updated:
+        return json_err("Failed to update password.", status=500, request=request)
+
+    db.log_audit(user["id"], "auth", "password_changed", "Password changed by user.")
+    return json_ok({"ok": True, "message": "Password updated successfully."}, request=request)
+
+
 _LEGAL_SECTIONS: Dict[str, Tuple[str, str]] = {
     "/terms": (
         "Terms & Conditions",
@@ -899,6 +1346,12 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/auth/login", api_auth_login)
     app.router.add_post("/api/auth/telegram", api_auth_telegram)
     app.router.add_post("/api/auth/logout", api_auth_logout)
+    app.router.add_post("/api/auth/forgot-password", api_auth_forgot_password)
+    app.router.add_post("/api/auth/reset-password", api_auth_reset_password)
+    app.router.add_post("/api/auth/change-password", api_auth_change_password)
+
+    # NOTE: /client and /portfolio routes in web_dashboard.py should also require auth.
+    # Unauthenticated access to live stats is blocked via /api/my/live-stats requiring auth.
 
     # Catalog
     app.router.add_get("/api/plans", api_plans_handler)
@@ -913,6 +1366,7 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/my/accounts/{id}/test", api_my_accounts_test)
 
     # Billing & Webhooks
+    app.router.add_post("/api/billing/validate-coupon", api_billing_validate_coupon)
     app.router.add_post("/api/billing/checkout", api_billing_checkout)
     app.router.add_get("/api/billing/status", api_billing_status)
     app.router.add_post("/api/webhooks/{provider}", api_webhook_handler)
@@ -925,3 +1379,7 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/admin/users/{id}/toggle", api_admin_toggle_user)
     app.router.add_post("/api/admin/users/{id}/affiliate", api_admin_user_affiliate_verify)
     app.router.add_post("/api/admin/users/{id}/reset-password", api_admin_reset_user_password)
+    app.router.add_get("/api/admin/coupons", api_admin_coupons_list)
+    app.router.add_post("/api/admin/coupons", api_admin_coupons_create)
+    app.router.add_post("/api/admin/coupons/{id}/toggle", api_admin_coupons_toggle)
+    app.router.add_delete("/api/admin/coupons/{id}", api_admin_coupons_delete)

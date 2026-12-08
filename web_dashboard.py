@@ -307,6 +307,9 @@ def _resolve_ledger_account_id(target_acc, executor) -> str:
     user_id = getattr(target_acc, "user_id", None)
     if user_id is not None or acc_id is not None:
         return f"saas_{acc_id if acc_id is not None else user_id}"
+    for i, acc_obj in enumerate(getattr(executor, "accounts", []) or []):
+        if target_acc is acc_obj:
+            return str(i + 1)
     if target_acc == executor.primary:
         return "1"
     if len(executor.accounts) > 1 and target_acc == executor.accounts[1]:
@@ -757,8 +760,11 @@ async def get_real_live_dashboard_payload_async(
         target_acc = target_acc_override
     else:
         if isolated:
-            account_identifier = "2"
+            ident_clean = str(account_identifier or "").strip().lower()
+            if not ident_clean or ident_clean in ("1", "main", "himanshu", "primary", "mine"):
+                account_identifier = "2"
         target_acc = executor.get_account(account_identifier) or executor.primary
+    acc_pos_idx = next((i + 1 for i, a in enumerate(executor.accounts) if a is target_acc), 1)
     acc_key = f"{target_acc.account_id or target_acc.name}_{'iso' if isolated else 'adm'}"
 
     if isinstance(_last_real_stats_cache, dict) and acc_key in _last_real_stats_cache:
@@ -1018,11 +1024,11 @@ async def get_real_live_dashboard_payload_async(
             "recent_cancelled_orders": [],
             "account": {
                 "name": target_acc.name,
-                "id": target_acc.account_id or (1 if target_acc == executor.accounts[0] else 2),
+                "id": target_acc.account_id or acc_pos_idx,
                 "api_status": st,
                 "api_raw_balance": raw_total,
                 "all_accounts": (
-                    [{"id": 2, "name": target_acc.name}]
+                    [{"id": target_acc.account_id or acc_pos_idx, "name": target_acc.name}]
                     if (isolated or target_acc_override is not None)
                     else [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
                 ),
@@ -1051,13 +1057,13 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
         if not auth_u:
             _, err_resp = require_admin(request)
             return err_resp
-        allowed_legacy = (os.getenv("SHARK_ACC2_CHAT_ID") or "").strip()
-        is_acc2_owner = bool(
+        acc_num = str(account_param).strip()
+        allowed_legacy = (os.getenv(f"SHARK_ACC{acc_num}_CHAT_ID") or "").strip() if acc_num.isdigit() and int(acc_num) >= 2 else ""
+        is_acc_owner = bool(
             allowed_legacy
             and str(auth_u.get("telegram_chat_id") or "") == allowed_legacy
-            and str(account_param).strip() == "2"
         )
-        if auth_u.get("role") != "admin" and not is_acc2_owner:
+        if auth_u.get("role") != "admin" and not is_acc_owner:
             return json_err("Admin privileges required.", status=403, request=request)
 
     from config import PAPER_TRADING_ENABLED
