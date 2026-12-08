@@ -103,6 +103,7 @@
             <span id="refresh-icon">🔄</span>
             <span>Refresh</span>
           </button>
+          <a id="client-saas-link" href="https://alphasniper.up.railway.app/portal" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-sky-300 border border-slate-700 transition">🌐 Portal</a>
         </div>
       </div>
     </div>
@@ -434,11 +435,26 @@
 
       try {
         const host = (window.location.hostname || '').toLowerCase();
-        const isLocalOrRailway = host.includes('railway.app') || host === 'localhost' || host === '127.0.0.1';
-        const apiBase = isLocalOrRailway ? '' : 'https://worker-production-e82be7c6.up.railway.app';
-        const response = await fetch(`${apiBase}/api/live-stats?account=${encodeURIComponent(currentAccount)}&isolated=1&t=${Date.now()}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        const useSameOrigin = host.includes('railway.app') || host === 'localhost' || host === '127.0.0.1';
+        const q = `?account=${encodeURIComponent(currentAccount)}&isolated=1&t=${Date.now()}`;
+        const endpoints = useSameOrigin
+          ? [window.location.origin + '/api/live-stats' + q, 'https://worker-production-e82be7c6.up.railway.app/api/live-stats' + q]
+          : ['https://worker-production-e82be7c6.up.railway.app/api/live-stats' + q];
+        let data = null;
+        for (const ep of endpoints) {
+          try {
+            const response = await fetch(ep, { cache: 'no-store' });
+            if (response.ok) {
+              const cand = await response.json();
+              const isReal = cand && String(cand.mode || '').toUpperCase().includes('REAL LIVE');
+              if (cand && (isReal || ep === endpoints[endpoints.length - 1])) {
+                data = cand;
+                break;
+              }
+            }
+          } catch (innerErr) {}
+        }
+        if (!data) throw new Error('Live broker stats unavailable');
         renderDashboard(data);
         document.getElementById('sync-status').textContent = '● Synced: Just now';
         document.getElementById('sync-status').classList.remove('text-rose-400');
@@ -556,7 +572,7 @@
       const fundEl = document.getElementById('kpi-funding-balance');
       if (fundEl) fundEl.textContent = formatCurrencyINR(fundingBal);
       const bankEl = document.getElementById('kpi-bank-withdrawn');
-      if (bankEl) bankEl.textContent = formatCurrencyINR(bankWithdrawn);
+      if (bankEl) bankEl.textContent = bankWithdrawn > 0 ? formatCurrencyINR(bankWithdrawn) : '₹0.00 (In Shark)';
 
       document.getElementById('recon-initial').textContent = formatCurrencyINR(initCap);
       document.getElementById('recon-futures').textContent = formatCurrencyINR(bal);
@@ -569,7 +585,7 @@
           reconEvEl.textContent = evs.map(ev => `${ev.date}: ₹${Math.round(Number(ev.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
           reconEvEl.title = evs.map(ev => `${ev.date} — ${formatCurrencyINR(ev.amount_inr)} (${ev.note || ''})`).join('\n');
         } else {
-          reconEvEl.textContent = bankWithdrawn > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
+          reconEvEl.textContent = bankWithdrawn > 0 ? 'Verified Bank Sweep' : 'No bank payout yet — in Futures/Funding';
         }
       }
       const reconNetEl = document.getElementById('recon-net');
@@ -578,7 +594,7 @@
       document.getElementById('recon-formula-line').textContent =
         `Total Value ${formatCurrencyINR(totalAccValue)} − Base ${formatCurrencyINR(initCap)} = ${formatCurrencyINR(netProfit, true)}`;
       document.getElementById('recon-explanation').textContent =
-        `Futures Margin (${formatCurrencyINR(bal)}, ${capVar >= 0 ? formatCurrencyINR(capVar, true) : formatCurrencyINR(capVar)} vs ₹${Math.round(initCap).toLocaleString('en-IN')} base) + Funding Wallet (${formatCurrencyINR(fundingBal)}) + Bank Withdrawn (${formatCurrencyINR(bankWithdrawn)}) gives Total Net Profit Above Base Capital of ${formatCurrencyINR(netProfit, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${scorecard.total_executed || closed.length} closed trades.`;
+        `Futures Margin (${formatCurrencyINR(bal)}, ${capVar >= 0 ? formatCurrencyINR(capVar, true) : formatCurrencyINR(capVar)} vs ₹${Math.round(initCap).toLocaleString('en-IN')} base) + Funding Wallet (${formatCurrencyINR(fundingBal)}) + Bank Withdrawn (${formatCurrencyINR(bankWithdrawn)}) gives Total Net Profit Above Base Capital of ${formatCurrencyINR(netProfit, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${scorecard.total_executed || closed.length} closed trades (net of exchange fees & 18% GST). Future Funding ↔ Bank transfers reconcile automatically.`;
 
       // SECTION 1: ACTIVE POSITIONS
       const activeTbody = document.getElementById('active-positions-tbody');

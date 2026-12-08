@@ -3303,6 +3303,10 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(d200["initial_capital_inr"], 35000.0)
                     self.assertAlmostEqual(d200["bank_withdrawn_inr"], 2300.0, places=2)
                     self.assertEqual(wd.get_all_ledger_summaries()["3"]["bank_withdrawn_inr"], 2300.0)
+                    r_tx_unauth = await wd.api_admin_shark_transactions_handler(
+                        make_mocked_request("GET", "/api/admin/shark-transactions?account=2")
+                    )
+                    self.assertEqual(r_tx_unauth.status, 401)
 
 
 if __name__ == "__main__":
