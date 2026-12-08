@@ -1091,17 +1091,27 @@ async def health_handler(request: web.Request) -> web.Response:
 
 
 async def ip_handler(request: web.Request) -> web.Response:
-    """Queries public IP of the Railway container."""
+    """Queries public IP of the Railway container and verifies optional constant proxy exit IP."""
     try:
         import aiohttp
+        new_proxy = (os.getenv("SHARK_NEW_ACCS_PROXY_URL") or "").strip()
+        proxy_ip = None
         async with aiohttp.ClientSession() as s:
             async with s.get("https://api.ipify.org?format=json", timeout=aiohttp.ClientTimeout(total=5)) as resp:
                 data = await resp.json()
-                return web.json_response({
-                    "ip": data.get("ip"),
-                    "provider": "Railway Cloud Outbound",
-                    "note": "Dynamic IP: changes upon container restart or redeploy"
-                })
+            if new_proxy:
+                try:
+                    async with s.get("https://api.ipify.org?format=json", proxy=new_proxy, timeout=aiohttp.ClientTimeout(total=6)) as pr:
+                        if pr.status == 200:
+                            proxy_ip = (await pr.json()).get("ip")
+                except Exception:
+                    pass
+            return web.json_response({
+                "ip": data.get("ip"),
+                "new_accounts_static_ip": proxy_ip or (new_proxy.split("@")[-1].split(":")[0] if new_proxy else None),
+                "provider": "Railway Cloud Outbound",
+                "note": "Acc 1-2 use direct Railway IP; Acc 3+ use constant static proxy when SHARK_NEW_ACCS_PROXY_URL is set."
+            })
     except Exception as e:
         return web.json_response({"error": str(e)})
 
@@ -1131,9 +1141,12 @@ async def api_test_account_handler(request: web.Request) -> web.Response:
         st_w, resp_w = await acc.shark_get(s, "/v1/wallet/futures-wallet/details")
         st_p, resp_p = await acc.shark_get(s, "/v1/positions/OPEN")
         st_f, resp_f = await acc.shark_get(s, "/v1/wallet/funding-wallet/details")
+        prx = getattr(acc, "proxy_url", None)
+        exit_mode = ("proxy (" + prx.split("@")[-1] + ")") if prx else "direct_railway"
         return web.json_response({
             "account_name": acc.name,
             "api_key_prefix": acc.api_key[:6] + "..." if acc.api_key else None,
+            "exit_ip_mode": exit_mode,
             "futures_wallet": {"status": st_w, "response": resp_w},
             "funding_wallet": {"status": st_f, "response": resp_f},
             "open_positions": {"status": st_p, "response": resp_p}

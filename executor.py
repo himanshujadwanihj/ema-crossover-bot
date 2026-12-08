@@ -467,13 +467,14 @@ class SharkExchangeExecutor:
     and trailing SL updates directly on Shark Exchange Native API (India).
     """
 
-    def __init__(self, name="Main_Account", api_key=None, api_secret=None, base_url=None, telegram_chat_id=None):
+    def __init__(self, name="Main_Account", api_key=None, api_secret=None, base_url=None, telegram_chat_id=None, proxy_url=None):
         self.name = name
         self._exec_lock = None
         self.api_key = api_key or os.getenv("SHARK_API_KEY", SHARK_API_KEY)
         self.api_secret = api_secret or os.getenv("SHARK_API_SECRET", SHARK_API_SECRET)
         self.base_url = base_url or os.getenv("SHARK_BASE_URL", SHARK_BASE_URL)
         self.telegram_chat_id = str(telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID) or "").strip()
+        self.proxy_url = (proxy_url or "").strip() or None
         self.margin_inr = float(AUTO_TRADE_MARGIN_INR)
         self.leverage = AUTO_TRADE_LEVERAGE
         self.max_concurrent_trades = AUTO_TRADE_MAX_CONCURRENT
@@ -617,7 +618,10 @@ class SharkExchangeExecutor:
         headers = self._get_headers(sig)
         url = f"{self.base_url}{endpoint}?{query_str}"
         try:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            get_kwargs = {"headers": headers, "timeout": aiohttp.ClientTimeout(total=8)}
+            if self.proxy_url:
+                get_kwargs["proxy"] = self.proxy_url
+            async with session.get(url, **get_kwargs) as resp:
                 try:
                     data = await resp.json()
                 except Exception:
@@ -643,7 +647,10 @@ class SharkExchangeExecutor:
                 body_str = json.dumps(clean, separators=(',', ':'))
                 sig = hmac.new(self.api_secret.encode('utf-8'), body_str.encode('utf-8'), hashlib.sha256).hexdigest()
                 headers = self._get_headers(sig)
-                async with session.post(url, headers=headers, data=body_str, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                post_kwargs = {"headers": headers, "data": body_str, "timeout": aiohttp.ClientTimeout(total=10)}
+                if self.proxy_url:
+                    post_kwargs["proxy"] = self.proxy_url
+                async with session.post(url, **post_kwargs) as resp:
                     try:
                         data = await resp.json()
                     except Exception:
@@ -677,7 +684,10 @@ class SharkExchangeExecutor:
         headers = self._get_headers(sig)
         url = f"{self.base_url}{endpoint}"
         try:
-            async with session.request("DELETE", url, headers=headers, data=body_str, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            del_kwargs = {"headers": headers, "data": body_str, "timeout": aiohttp.ClientTimeout(total=8)}
+            if self.proxy_url:
+                del_kwargs["proxy"] = self.proxy_url
+            async with session.request("DELETE", url, **del_kwargs) as resp:
                 try:
                     data = await resp.json()
                 except Exception:
@@ -3588,7 +3598,8 @@ class MultiAccountExecutor:
                 name=cfg.get("name", f"Account_{i+1}"),
                 api_key=cfg.get("api_key"),
                 api_secret=cfg.get("api_secret"),
-                telegram_chat_id=cfg.get("telegram_chat_id")
+                telegram_chat_id=cfg.get("telegram_chat_id"),
+                proxy_url=cfg.get("proxy_url"),
             )
             for i, cfg in enumerate(configs)
         ]
