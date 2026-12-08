@@ -3543,6 +3543,14 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         )
                         self.assertEqual(r_anuj.status, 200)
                         self.assertIn("ANUJ SHARMA", r_anuj.text)
+                        self.assertIn("c.time_ist", r_anuj.text)
+                        self.assertIn('leading-snug break-words" id="recon-withdrawal-events"', r_anuj.text)
+                        self.assertNotIn('truncate" id="recon-withdrawal-events"', r_anuj.text)
+                        self.assertIn("kpi-profit-factor", r_anuj.text)
+                        self.assertIn("kpi-bank-card1", r_anuj.text)
+                        self.assertIn("recon-withdrawal-pills", r_anuj.text)
+                        self.assertIn("Latest ${closed.length} of ${totalExec} Trades", r_anuj.text)
+                        self.assertIn("rawStatus.includes('BREAKEVEN')", r_anuj.text)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 
