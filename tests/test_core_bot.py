@@ -3099,5 +3099,82 @@ class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
                 self.assertEqual(s1_pag["total_executed"], 109)  # 100 + 8 gap + 1 old_paginated
 
 
+class TestMultiAccountWorkerSupport(unittest.TestCase):
+    def test_get_shark_accounts_loads_1_to_6_and_telegram_isolation(self):
+        import config as cfg
+        import telegram_bot as tb
+        import web_dashboard as wd
+        from executor import executor
+
+        env_patch = {
+            "SHARK_ACC1_NAME": "Main_Account",
+            "SHARK_ACC1_API_KEY": "key_1_1234567890",
+            "SHARK_ACC1_API_SECRET": "sec_1_1234567890",
+            "SHARK_ACC1_CHAT_ID": "771305593",
+            "SHARK_ACC2_NAME": "Anuj Sharma",
+            "SHARK_ACC2_API_KEY": "key_2_1234567890",
+            "SHARK_ACC2_API_SECRET": "sec_2_1234567890",
+            "SHARK_ACC2_CHAT_ID": "1010973596",
+            "SHARK_ACC3_NAME": "Rahul Verma",
+            "SHARK_ACC3_API_KEY": "key_3_1234567890",
+            "SHARK_ACC3_API_SECRET": "sec_3_1234567890",
+            "SHARK_ACC3_CHAT_ID": "3030303030",
+            "SHARK_ACC4_NAME": "Amit Patel",
+            "SHARK_ACC4_API_KEY": "key_4_1234567890",
+            "SHARK_ACC4_API_SECRET": "sec_4_1234567890",
+            "SHARK_ACC4_CHAT_ID": "4040404040",
+            "SHARK_ACC5_NAME": "Neha Singh",
+            "SHARK_ACC5_API_KEY": "key_5_1234567890",
+            "SHARK_ACC5_API_SECRET": "sec_5_1234567890",
+            "SHARK_ACC5_CHAT_ID": "5050505050",
+            "SHARK_ACC6_NAME": "Vikram Rao",
+            "SHARK_ACC6_API_KEY": "key_6_1234567890",
+            "SHARK_ACC6_API_SECRET": "sec_6_1234567890",
+            "SHARK_ACC6_CHAT_ID": "6060606060",
+        }
+        with patch.object(cfg, "SHARK_ACC1_API_KEY", ""), patch.object(cfg, "SHARK_ACC1_API_SECRET", ""), \
+             patch.object(cfg, "SHARK_ACC2_API_KEY", ""), patch.object(cfg, "SHARK_ACC2_API_SECRET", ""), \
+             patch.object(cfg, "SHARK_ACC3_API_KEY", ""), patch.object(cfg, "SHARK_ACC3_API_SECRET", ""), \
+             patch.dict(os.environ, env_patch, clear=False):
+            accs = cfg.get_shark_accounts()
+            self.assertEqual([a["id"] for a in accs], [1, 2, 3, 4, 5, 6])
+            self.assertEqual(accs[2]["name"], "Rahul Verma")
+            self.assertEqual(accs[5]["name"], "Vikram Rao")
+
+        # Verify Telegram user context & header isolation for Account 3..6
+        orig_accounts = list(executor.accounts)
+        try:
+            mock_accs = [
+                MagicMock(name="Main_Account", telegram_chat_id="771305593", is_configured=lambda: True),
+                MagicMock(name="Anuj Sharma", telegram_chat_id="1010973596", is_configured=lambda: True),
+                MagicMock(name="Rahul Verma", telegram_chat_id="3030303030", is_configured=lambda: True),
+                MagicMock(name="Amit Patel", telegram_chat_id="4040404040", is_configured=lambda: True),
+            ]
+            for idx_m, n_str in enumerate(("Main_Account", "Anuj Sharma", "Rahul Verma", "Amit Patel")):
+                mock_accs[idx_m].name = n_str
+                mock_accs[idx_m].account_id = None
+                mock_accs[idx_m].user_id = None
+            executor.accounts = mock_accs
+
+            self.assertEqual(tb.resolve_user_account_context("771305593"), (1, True))
+            self.assertEqual(tb.resolve_user_account_context("3030303030"), (3, False))
+            self.assertEqual(tb.resolve_user_account_context("4040404040"), (4, False))
+
+            tag3, footer3 = tb._format_account_tag_and_footer(mock_accs[2], 3, False, "front")
+            self.assertIn("RAHUL VERMA", tag3)
+            self.assertNotIn("ANUJ", tag3)
+            self.assertIn("Strict Personal Isolation", footer3)
+
+            kb_adm = tb.get_account_keyboard(acc_idx=3, view="front", is_admin=True)
+            btn_texts = [b.text for row in kb_adm.inline_keyboard for b in row]
+            self.assertTrue(any("3. Rahul Verma" in t for t in btn_texts))
+            self.assertTrue(any("4. Amit Patel" in t for t in btn_texts))
+
+            self.assertEqual(wd._resolve_ledger_account_id(mock_accs[2], executor), "3")
+            self.assertEqual(wd._resolve_ledger_account_id(mock_accs[3], executor), "4")
+        finally:
+            executor.accounts = orig_accounts
+
+
 if __name__ == "__main__":
     unittest.main()

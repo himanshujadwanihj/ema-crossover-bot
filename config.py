@@ -57,41 +57,31 @@ AUTO_TRADE_EXCLUDED_SYMBOLS: list = [
 ]
 
 def get_shark_accounts() -> list:
-    """Returns list of configured Shark Exchange accounts for multi-account copy trading."""
+    """Returns list of configured Shark Exchange accounts (SHARK_ACC1..SHARK_ACC10) for multi-account copy trading."""
     accounts = []
-    # Account 1 (Main)
-    if SHARK_ACC1_API_KEY and SHARK_ACC1_API_SECRET and len(SHARK_ACC1_API_KEY) > 10:
-        accounts.append({
-            "id": 1,
-            "name": SHARK_ACC1_NAME,
-            "api_key": SHARK_ACC1_API_KEY,
-            "api_secret": SHARK_ACC1_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
-            "leverage": AUTO_TRADE_LEVERAGE,
-            "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
-        })
-    # Account 2 (Secondary Copy Account)
-    if SHARK_ACC2_API_KEY and SHARK_ACC2_API_SECRET and len(SHARK_ACC2_API_KEY) > 10:
-        accounts.append({
-            "id": 2,
-            "name": SHARK_ACC2_NAME,
-            "api_key": SHARK_ACC2_API_KEY,
-            "api_secret": SHARK_ACC2_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC2_CHAT_ID or SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
-            "leverage": AUTO_TRADE_LEVERAGE,
-            "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
-        })
-    # Account 3 (Optional 3rd Account)
-    if SHARK_ACC3_API_KEY and SHARK_ACC3_API_SECRET and len(SHARK_ACC3_API_KEY) > 10:
-        accounts.append({
-            "id": 3,
-            "name": SHARK_ACC3_NAME,
-            "api_key": SHARK_ACC3_API_KEY,
-            "api_secret": SHARK_ACC3_API_SECRET,
-            "telegram_chat_id": str(SHARK_ACC3_CHAT_ID or SHARK_ACC1_CHAT_ID or TELEGRAM_CHAT_ID),
-            "leverage": AUTO_TRADE_LEVERAGE,
-            "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT
-        })
+    g = globals()
+    default_chat = str(os.getenv("SHARK_ACC1_CHAT_ID") or g.get("SHARK_ACC1_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or TELEGRAM_CHAT_ID or "").strip()
+    for idx in range(1, 11):
+        if idx == 1:
+            api_key = (os.getenv("SHARK_ACC1_API_KEY") or os.getenv("SHARK_API_KEY") or g.get("SHARK_ACC1_API_KEY") or "").strip()
+            api_secret = (os.getenv("SHARK_ACC1_API_SECRET") or os.getenv("SHARK_API_SECRET") or g.get("SHARK_ACC1_API_SECRET") or "").strip()
+            name = (os.getenv("SHARK_ACC1_NAME") or g.get("SHARK_ACC1_NAME") or "Main_Account").strip()
+            chat_id = default_chat
+        else:
+            api_key = (os.getenv(f"SHARK_ACC{idx}_API_KEY") or g.get(f"SHARK_ACC{idx}_API_KEY") or "").strip()
+            api_secret = (os.getenv(f"SHARK_ACC{idx}_API_SECRET") or g.get(f"SHARK_ACC{idx}_API_SECRET") or "").strip()
+            name = (os.getenv(f"SHARK_ACC{idx}_NAME") or g.get(f"SHARK_ACC{idx}_NAME") or f"Account_{idx}").strip()
+            chat_id = str(os.getenv(f"SHARK_ACC{idx}_CHAT_ID") or g.get(f"SHARK_ACC{idx}_CHAT_ID") or default_chat).strip()
+        if api_key and api_secret and len(api_key) > 10:
+            accounts.append({
+                "id": idx,
+                "name": name,
+                "api_key": api_key,
+                "api_secret": api_secret,
+                "telegram_chat_id": chat_id,
+                "leverage": AUTO_TRADE_LEVERAGE,
+                "risk_pct": AUTO_TRADE_RISK_PER_TRADE_PCT,
+            })
     return accounts
 
 # ── US Stock Tokens Exclusion (Crypto Only) ───────────────────────────────────

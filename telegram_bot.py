@@ -1417,32 +1417,70 @@ ADMIN_CHAT_ID = "771305593"
 def resolve_user_account_context(chat_id: str | int) -> tuple[int, bool]:
     """
     Resolves the account index and admin status for a given Telegram chat ID.
-    - Anuj Sharma ('1010973596'): Strictly Account 2, is_admin=False (100% Personal).
-    - Himanshu ('771305593'): Account 1 default, is_admin=True (Admin controller).
-    - Other users: Default Account 1, is_admin=False.
+    - Admin ('771305593' / primary chat): Account 1 default, is_admin=True.
+    - Configured secondary account (Acc 2..10 matching telegram_chat_id): strictly that Account index, is_admin=False.
+    - Anuj Sharma ('1010973596'): Strictly Account 2, is_admin=False.
     """
     cid = str(chat_id).strip()
+    if cid == ADMIN_CHAT_ID:
+        return 1, True
+    try:
+        from executor import executor
+        for i, acc in enumerate(getattr(executor, "accounts", []) or []):
+            acc_cid = str(getattr(acc, "telegram_chat_id", "") or "").strip()
+            if i >= 1 and acc_cid and acc_cid == cid:
+                return i + 1, False
+    except Exception:
+        pass
     if cid == ANUJ_CHAT_ID:
         return 2, False
-    elif cid == ADMIN_CHAT_ID:
-        return 1, True
     return 1, False
+
+
+def _format_account_tag_and_footer(acc, acc_idx: int, is_admin: bool, footer_kind: str = "front") -> tuple[str, str]:
+    """Formats dynamic Telegram account header and isolation footer for any configured account (1..10)."""
+    acc_name = (getattr(acc, "name", None) or f"Account {acc_idx}").strip()
+    if not is_admin:
+        tag = f"👤 <b>{acc_name.upper()} (PERSONAL PORTFOLIO)</b>"
+        if footer_kind == "trades":
+            footer = f"<i>Strictly filtered to {acc_name} — No other account's trades mixed here.</i>"
+        elif footer_kind == "pos":
+            footer = "<i>Status: Strict Personal Isolation Active (Direct Broker Link)</i>"
+        else:
+            footer = "<i>Strict Personal Isolation • Direct Broker Link</i>"
+        return tag, footer
+    if acc_idx == 1:
+        tag = "👑 <b>MINE (HIMANSHU - ADMIN MASTER)</b>" if footer_kind == "front" else "👑 <b>MINE (HIMANSHU - ADMIN)</b>"
+        footer = "<i>Admin Master Controller Active</i>" if footer_kind == "front" else (
+            "<i>Status: Multi-Account Management Active</i>" if footer_kind == "pos" else f"<i>Filtered to {acc_name} — Admin View</i>"
+        )
+        return tag, footer
+    tag = f"👤 <b>{acc_name.upper()} (ACCOUNT {acc_idx})</b>"
+    footer = (
+        "<i>Viewing as Admin • Multi-Account Managed</i>"
+        if footer_kind == "front"
+        else ("<i>Status: Multi-Account Management Active</i>" if footer_kind == "pos" else f"<i>Filtered to {acc_name} — Admin View</i>")
+    )
+    return tag, footer
 
 
 def get_account_keyboard(acc_idx: int = 1, view: str = "front", is_admin: bool = False) -> InlineKeyboardMarkup:
     """
     Builds interactive inline buttons.
-    - If is_admin=False (e.g., Anuj Sharma):
-        Strictly personal buttons only. Never displays Himanshu's account or All Accounts Overview.
-    - If is_admin=True (Himanshu):
-        Full admin switcher tabs: Mine (Himanshu), Anuj Sharma, All Accounts Overview.
+    - If is_admin=False: Strictly personal buttons locked to that user's Account (Acc 2..10).
+    - If is_admin=True: Dynamic switcher buttons for ALL configured accounts (1..N) + All Accounts Overview.
     """
     if not is_admin:
         btn_front = InlineKeyboardButton("🏠 Front Page ✅" if view == "front" else "🏠 Front Page", callback_data=f"acc_front_{acc_idx}")
         btn_pos = InlineKeyboardButton("🟢 Live Trades ✅" if view == "pos" else "🟢 Live Trades", callback_data=f"acc_pos_{acc_idx}")
         btn_trades = InlineKeyboardButton("📜 Trade History ✅" if view == "trades" else "📜 Trade History", callback_data=f"acc_trades_{acc_idx}")
         btn_refresh = InlineKeyboardButton("🔄 Refresh", callback_data=f"acc_refresh_{acc_idx}_{view}")
-        btn_web = InlineKeyboardButton("🌐 Open Web Dashboard", url="https://worker-production-e82be7c6.up.railway.app/anuj")
+        web_url = (
+            "https://worker-production-e82be7c6.up.railway.app/anuj"
+            if acc_idx == 2
+            else f"https://worker-production-e82be7c6.up.railway.app/client?account={acc_idx}&isolated=1"
+        )
+        btn_web = InlineKeyboardButton("🌐 Open Web Dashboard", url=web_url)
         keyboard = [
             [btn_front, btn_pos],
             [btn_trades, btn_refresh],
@@ -1450,26 +1488,44 @@ def get_account_keyboard(acc_idx: int = 1, view: str = "front", is_admin: bool =
         ]
         return InlineKeyboardMarkup(keyboard)
 
-    # Admin controls (Himanshu)
-    mine_label = "👑 Mine (Himanshu) ✅" if acc_idx == 1 else "👑 Mine (Himanshu)"
-    anuj_label = "👤 Anuj Sharma ✅" if acc_idx == 2 else "👤 Anuj Sharma"
-    btn_mine = InlineKeyboardButton(mine_label, callback_data=f"acc_{view}_1")
-    btn_anuj = InlineKeyboardButton(anuj_label, callback_data=f"acc_{view}_2")
+    # Admin controls (dynamic across all configured accounts)
+    acc_btns = []
+    try:
+        from executor import executor
+        configured = [a for a in executor.accounts if a.is_configured()]
+    except Exception:
+        configured = []
+    if not configured:
+        acc_btns = [
+            InlineKeyboardButton("👑 Mine (Himanshu) ✅" if acc_idx == 1 else "👑 Mine (Himanshu)", callback_data=f"acc_{view}_1"),
+            InlineKeyboardButton("👤 Account 2 ✅" if acc_idx == 2 else "👤 Account 2", callback_data=f"acc_{view}_2"),
+        ]
+    else:
+        for i, a in enumerate(configured, 1):
+            short_name = "Mine (Himanshu)" if i == 1 else a.name[:16]
+            icon = "👑" if i == 1 else "👤"
+            tick = " ✅" if acc_idx == i else ""
+            acc_btns.append(InlineKeyboardButton(f"{icon} {i}. {short_name}{tick}", callback_data=f"acc_{view}_{i}"))
+
+    keyboard = [acc_btns[i:i + 2] for i in range(0, len(acc_btns), 2)]
 
     btn_front = InlineKeyboardButton("🏠 Front Page ✅" if view == "front" else "🏠 Front Page", callback_data=f"acc_front_{acc_idx}")
     btn_pos = InlineKeyboardButton("🟢 Live Trades ✅" if view == "pos" else "🟢 Live Trades", callback_data=f"acc_pos_{acc_idx}")
     btn_trades = InlineKeyboardButton("📜 Trade History ✅" if view == "trades" else "📜 Trade History", callback_data=f"acc_trades_{acc_idx}")
     btn_refresh = InlineKeyboardButton("🔄 Refresh", callback_data=f"acc_refresh_{acc_idx}_{view}")
     btn_all = InlineKeyboardButton("🌐 All Accounts Overview", callback_data="acc_all_summary")
-    web_url = "https://worker-production-e82be7c6.up.railway.app/anuj" if acc_idx == 2 else "https://worker-production-e82be7c6.up.railway.app/"
+    web_url = (
+        "https://worker-production-e82be7c6.up.railway.app/"
+        if acc_idx == 1
+        else ("https://worker-production-e82be7c6.up.railway.app/anuj" if acc_idx == 2 else f"https://worker-production-e82be7c6.up.railway.app/client?account={acc_idx}&isolated=1")
+    )
     btn_web = InlineKeyboardButton("🌐 Open Web Dashboard", url=web_url)
 
-    keyboard = [
-        [btn_mine, btn_anuj],
+    keyboard.extend([
         [btn_front, btn_pos],
         [btn_trades, btn_refresh],
         [btn_all, btn_web]
-    ]
+    ])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -1836,16 +1892,7 @@ async def build_front_page_card(acc, session, acc_idx: int = 1, is_admin: bool =
     var_txt = f"{_fmt_inr_tg(cap_var, True)} vs ₹{init_cap:,.0f}"
 
     # Header and tag
-    if not is_admin:
-        tag = "👤 <b>ANUJ SHARMA (PERSONAL PORTFOLIO)</b>"
-        footer = "<i>Strict Personal Isolation • Direct Broker Link</i>"
-    else:
-        if acc_idx == 2:
-            tag = "👤 <b>ANUJ SHARMA (ACCOUNT 2)</b>"
-            footer = "<i>Viewing as Admin • Multi-Account Managed</i>"
-        else:
-            tag = "👑 <b>MINE (HIMANSHU - ADMIN MASTER)</b>"
-            footer = "<i>Admin Master Controller Active</i>"
+    tag, footer = _format_account_tag_and_footer(acc, acc_idx, is_admin, footer_kind="front")
 
     card = (
         f"🦈 <b>SHARK EXCHANGE — DASHBOARD FRONT PAGE</b>\n"
@@ -1937,12 +1984,7 @@ async def build_account_positions_card(acc, session, acc_idx: int = 1, is_admin:
     ord_lines = _format_resting_order_lines(snap["resting_orders"])
     ord_str = "\n".join(ord_lines) if ord_lines else "  • <i>No resting entry limit orders.</i>"
     
-    if not is_admin:
-        tag = "👤 <b>ANUJ SHARMA (PERSONAL PORTFOLIO)</b>"
-        footer = "<i>Status: Strict Personal Isolation Active (Direct Broker Link)</i>"
-    else:
-        tag = "👑 <b>MINE (HIMANSHU - ADMIN)</b>" if acc_idx == 1 else "👤 <b>ANUJ SHARMA (ACCOUNT 2)</b>"
-        footer = "<i>Status: Multi-Account Management Active</i>"
+    tag, footer = _format_account_tag_and_footer(acc, acc_idx, is_admin, footer_kind="pos")
     
     card = (
         f"🦈 <b>SHARK EXCHANGE — ISOLATED POSITIONS VIEW</b>\n"
@@ -1962,12 +2004,7 @@ async def build_account_positions_card(acc, session, acc_idx: int = 1, is_admin:
 
 async def build_account_trades_card(acc, session, acc_idx: int = 1, is_admin: bool = False) -> str:
     st_cl, summary = await _get_reconciled_telegram_summary(acc, session, floating_pnl_inr=0.0)
-    if not is_admin:
-        tag = "👤 <b>ANUJ SHARMA (PERSONAL PORTFOLIO)</b>"
-        footer = "<i>Strictly filtered to Anuj Sharma — No other account's trades mixed here.</i>"
-    else:
-        tag = "👑 <b>MINE (HIMANSHU - ADMIN)</b>" if acc_idx == 1 else "👤 <b>ANUJ SHARMA (ACCOUNT 2)</b>"
-        footer = f"<i>Filtered to {acc.name} — Admin View</i>"
+    tag, footer = _format_account_tag_and_footer(acc, acc_idx, is_admin, footer_kind="trades")
 
     all_trades = summary.get("all_trades", [])
     if st_cl != 200 and not all_trades:
@@ -2084,21 +2121,21 @@ async def on_account_filter_callback(update: Update, context: ContextTypes.DEFAU
     import aiohttp
     
     async with aiohttp.ClientSession() as s:
-        # Non-admin users (e.g., Anuj): strictly locked to Account 2
+        # Non-admin users: strictly locked to their matched secondary account (Acc 2..10)
         if not is_admin:
-            acc_idx = 2
-            acc = executor.get_account("2") or executor.primary
+            locked_idx = acc_idx if acc_idx >= 2 else 2
+            acc = executor.get_account(str(locked_idx)) or executor.primary
             if data.startswith("acc_pos_"):
                 view = "pos"
-                card = await build_account_positions_card(acc, s, acc_idx=2, is_admin=False)
+                card = await build_account_positions_card(acc, s, acc_idx=locked_idx, is_admin=False)
             elif data.startswith("acc_trades_"):
                 view = "trades"
-                card = await build_account_trades_card(acc, s, acc_idx=2, is_admin=False)
+                card = await build_account_trades_card(acc, s, acc_idx=locked_idx, is_admin=False)
             else:
                 view = "front"
-                card = await build_front_page_card(acc, s, acc_idx=2, is_admin=False)
+                card = await build_front_page_card(acc, s, acc_idx=locked_idx, is_admin=False)
 
-            kb = get_account_keyboard(acc_idx=2, view=view, is_admin=False)
+            kb = get_account_keyboard(acc_idx=locked_idx, view=view, is_admin=False)
             try:
                 await query.edit_message_text(card, reply_markup=kb, parse_mode="HTML")
             except Exception as e_edit:
