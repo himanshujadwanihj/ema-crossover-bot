@@ -3361,7 +3361,7 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *args):
                 return False
             def get(self, url, params=None, headers=None):
-                calls.append((url, dict(params or {})))
+                calls.append((url, dict(params or {}), dict(headers or {})))
                 if fail_upstream[0]:
                     return _FakeProxyResp({}, 503)
                 if (params or {}).get("account") == "2":
@@ -3380,13 +3380,14 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(resp_cold.status, 502)
                     self.assertEqual(json.loads(resp_cold.text)["status"], "offline")
 
-                    # 2. Public /api/live-stats proxies live worker stats and caches
+                    # 2. Public /api/live-stats proxies live worker stats (Account 1 ONLY, Anuj stripped) and caches
                     fail_upstream[0] = False
                     resp1 = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
                     self.assertEqual(resp1.status, 200)
                     d1 = json.loads(resp1.text)
                     self.assertEqual(d1["mode"], "REAL LIVE TRADING (SHARK EXCHANGE)")
                     self.assertEqual(d1["wallet"]["bank_withdrawn_inr"], 5365.0)
+                    self.assertEqual(d1["account"]["all_accounts"], [{"id": 1, "name": "Main_Account"}])
 
                     # Second call hits 25s cache
                     calls_before = len(calls)
@@ -3395,13 +3396,13 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(calls), calls_before)
 
                     # Stale cache fallback if fresh window expires and worker hiccups
-                    wd._worker_proxy_cache["default:adm"] = (_time.time() - 40.0, live_payload)
+                    wd._worker_proxy_cache["1:pub"] = (_time.time() - 40.0, d1)
                     fail_upstream[0] = True
                     resp_stale = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
                     self.assertEqual(resp_stale.status, 200)
                     self.assertTrue(json.loads(resp_stale.text).get("stale_cache"))
 
-                    # 3. Unauthenticated ?account=2 remains protected (401), admin succeeds
+                    # 3. Unauthenticated ?account=2 remains protected (401), admin succeeds with Bearer & all_accounts option
                     fail_upstream[0] = False
                     resp_unauth = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats?account=2"))
                     self.assertEqual(resp_unauth.status, 401)
@@ -3414,6 +3415,16 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
                     d_adm = json.loads(resp_adm.text)
                     self.assertEqual(d_adm["account"]["id"], 2)
                     self.assertEqual(calls[-1][1], {"account": "2"})
+                    self.assertEqual(calls[-1][2].get("Authorization"), "Bearer topsecret")
+
+                    req_adm_all = make_mocked_request(
+                        "GET", "/api/live-stats?account=1&all_accounts=1", headers={"Authorization": "Bearer topsecret"}
+                    )
+                    resp_adm_all = await wd.api_live_stats_handler(req_adm_all)
+                    self.assertEqual(resp_adm_all.status, 200)
+                    d_adm_all = json.loads(resp_adm_all.text)
+                    self.assertEqual(len(d_adm_all["account"]["all_accounts"]), 2)
+                    self.assertEqual(calls[-1][1], {"account": "1", "all_accounts": "1"})
         finally:
             executor.is_configured = orig_configured
             wd._worker_proxy_cache.clear()

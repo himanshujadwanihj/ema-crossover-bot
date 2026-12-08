@@ -424,14 +424,14 @@ def _summarize_worker_payload(w_id: str, name: str, payload: Optional[Dict[str, 
 
 async def _get_worker_account_names_async() -> list:
     from web_dashboard import _fetch_worker_live_stats_async
-    d, _ = await _fetch_worker_live_stats_async()
+    d, _ = await _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True)
     all_accs = ((d or {}).get("account") or {}).get("all_accounts") or []
     return [{"worker_id": str(a.get("id")), "name": str(a.get("name") or f"Account {a.get('id')}")} for a in all_accs if a.get("id") is not None]
 
 
 async def _get_worker_accounts_overview_async() -> list:
     from web_dashboard import _fetch_worker_live_stats_async
-    d1, _ = await _fetch_worker_live_stats_async()
+    d1, _ = await _fetch_worker_live_stats_async(account_param="1", admin_mode=True, include_all_accounts=True)
     all_accs = ((d1 or {}).get("account") or {}).get("all_accounts") or []
     if not all_accs:
         return [_summarize_worker_payload("1", "Main_Account", d1)] if d1 else []
@@ -442,7 +442,7 @@ async def _get_worker_accounts_overview_async() -> list:
         aname = str(a.get("name") or f"Account {aid}")
         if aid == first_id and d1:
             return _summarize_worker_payload(aid, aname, d1)
-        payload, _ = await _fetch_worker_live_stats_async(account_param=aid)
+        payload, _ = await _fetch_worker_live_stats_async(account_param=aid, admin_mode=True)
         return _summarize_worker_payload(aid, aname, payload)
 
     return list(await asyncio.gather(*[_fetch_one(a) for a in all_accs]))
@@ -537,7 +537,11 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
         acc_id_q.startswith("worker:") or (not acc_id_q and not user_accs)
     ):
         w_id = acc_id_q.split(":", 1)[1].strip() if acc_id_q.startswith("worker:") else "1"
-        payload, st_code = await _fetch_worker_live_stats_async(account_param=w_id or "1")
+        payload, st_code = await _fetch_worker_live_stats_async(
+            account_param=w_id or "1",
+            admin_mode=True,
+            include_all_accounts=True,
+        )
         if payload is None:
             return json_ok({
                 "connected": False,

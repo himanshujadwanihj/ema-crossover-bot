@@ -217,7 +217,12 @@ _closed_pagination_cache = {}
 _worker_proxy_cache = {}
 
 
-async def _fetch_worker_live_stats_async(account_param: str = None, isolated: bool = False) -> tuple:
+async def _fetch_worker_live_stats_async(
+    account_param: str = None,
+    isolated: bool = False,
+    admin_mode: bool = False,
+    include_all_accounts: bool = False,
+) -> tuple:
     """Fetches live Shark Exchange dashboard payload from LIVE_WORKER_URL with 25s cache and stale fallback."""
     worker_base = (
         os.getenv("LIVE_WORKER_URL")
@@ -227,7 +232,8 @@ async def _fetch_worker_live_stats_async(account_param: str = None, isolated: bo
         return None, 503
 
     acc_str = str(account_param or "").strip()
-    cache_key = f"{acc_str or 'default'}:{'iso' if isolated else 'adm'}"
+    scope_tag = "all" if include_all_accounts else ("adm" if admin_mode else ("iso" if isolated else "pub"))
+    cache_key = f"{acc_str or '1'}:{scope_tag}"
     now_t = time.time()
     cached_entry = _worker_proxy_cache.get(cache_key)
     if cached_entry and (now_t - cached_entry[0]) < 25.0:
@@ -238,17 +244,32 @@ async def _fetch_worker_live_stats_async(account_param: str = None, isolated: bo
         params["account"] = acc_str
     if isolated:
         params["isolated"] = "1"
+    if include_all_accounts:
+        params["all_accounts"] = "1"
+
+    req_headers = {"User-Agent": "AlphaSniper-Web-Audit-Proxy/1.0"}
+    if admin_mode or include_all_accounts:
+        admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+        if admin_secret:
+            req_headers["Authorization"] = f"Bearer {admin_secret}"
 
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
             async with s.get(
                 f"{worker_base}/api/live-stats",
                 params=params or None,
-                headers={"User-Agent": "AlphaSniper-Web-Audit-Proxy/1.0"},
+                headers=req_headers,
             ) as resp:
                 if resp.status == 200:
                     payload = await resp.json()
                     if isinstance(payload, dict) and payload.get("wallet") is not None:
+                        if not include_all_accounts and isinstance(payload.get("account"), dict):
+                            acc_d = dict(payload["account"])
+                            acc_d["all_accounts"] = [{
+                                "id": acc_d.get("id", 1),
+                                "name": acc_d.get("name", "Main_Account"),
+                            }]
+                            payload = dict(payload, account=acc_d)
                         _worker_proxy_cache[cache_key] = (time.time(), payload)
                         return payload, 200
                 logger.warning(f"Worker /api/live-stats returned status={resp.status}")
@@ -970,6 +991,7 @@ async def get_real_live_dashboard_payload_async(
     account_identifier: str = None,
     isolated: bool = False,
     target_acc_override=None,
+    include_all_accounts: bool = False,
 ) -> dict:
     """Extracts 100% genuine real-time data from Shark Exchange Native API for specified account."""
     global _last_real_stats_cache
@@ -985,7 +1007,8 @@ async def get_real_live_dashboard_payload_async(
                 account_identifier = "2"
         target_acc = executor.get_account(account_identifier) or executor.primary
     acc_pos_idx = next((i + 1 for i, a in enumerate(executor.accounts) if a is target_acc), 1)
-    acc_key = f"{target_acc.account_id or target_acc.name}_{'iso' if isolated else 'adm'}"
+    mode_tag = "iso" if isolated else ("adm" if include_all_accounts else "pub")
+    acc_key = f"{target_acc.account_id or target_acc.name}_{mode_tag}"
 
     if isinstance(_last_real_stats_cache, dict) and acc_key in _last_real_stats_cache:
         cached_t, cached_payload = _last_real_stats_cache[acc_key]
@@ -1249,9 +1272,9 @@ async def get_real_live_dashboard_payload_async(
                 "api_status": st,
                 "api_raw_balance": raw_total,
                 "all_accounts": (
-                    [{"id": target_acc.account_id or acc_pos_idx, "name": target_acc.name}]
-                    if (isolated or target_acc_override is not None)
-                    else [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
+                    [{"id": i + 1, "name": a.name} for i, a in enumerate(executor.accounts) if a.is_configured()]
+                    if (include_all_accounts and not isolated and target_acc_override is None)
+                    else [{"id": target_acc.account_id or acc_pos_idx, "name": target_acc.name}]
                 ),
             }
         }
@@ -1265,7 +1288,7 @@ async def get_real_live_dashboard_payload_async(
 
 
 async def api_live_stats_handler(request: web.Request) -> web.Response:
-    """Returns real-time performance JSON with CORS enabled (Direct Shark Live Sync with Auth/Isolation)."""
+    """Returns real-time performance JSON with CORS enabled; public Audit strictly serves Main_Account (Acc 1)."""
     from saas_routes import get_auth_user, require_admin, json_err
     account_param = request.query.get("account") or request.query.get("acc")
     isolated_q = str(request.query.get("isolated") or "").lower() in ("1", "true", "yes")
@@ -1273,31 +1296,50 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
     isolated = isolated_q or any(k in referer for k in ("/anuj", "/client", "/portfolio", "client_dashboard"))
 
     # Require admin (or matching isolated account owner) authentication whenever requesting any specific ?account=
+    is_admin_or_bearer = False
     if account_param:
-        auth_u = get_auth_user(request)
-        if not auth_u:
-            adm_u, err_resp = require_admin(request)
-            if err_resp is not None:
-                return err_resp
-            auth_u = adm_u
-        acc_num = str(account_param).strip()
-        allowed_legacy = (os.getenv(f"SHARK_ACC{acc_num}_CHAT_ID") or "").strip() if acc_num.isdigit() and int(acc_num) >= 2 else ""
-        is_acc_owner = bool(
-            allowed_legacy
-            and str(auth_u.get("telegram_chat_id") or "") == allowed_legacy
-        )
-        if auth_u.get("role") != "admin" and not is_acc_owner:
-            return json_err("Admin privileges required.", status=403, request=request)
+        admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        if admin_secret and auth_hdr.startswith("Bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret):
+            is_admin_or_bearer = True
+        else:
+            auth_u = get_auth_user(request)
+            if not auth_u:
+                adm_u, err_resp = require_admin(request)
+                if err_resp is not None:
+                    return err_resp
+                auth_u = adm_u
+            acc_num = str(account_param).strip()
+            allowed_legacy = (os.getenv(f"SHARK_ACC{acc_num}_CHAT_ID") or "").strip() if acc_num.isdigit() and int(acc_num) >= 2 else ""
+            is_acc_owner = bool(
+                allowed_legacy
+                and str(auth_u.get("telegram_chat_id") or "") == allowed_legacy
+            )
+            if auth_u.get("role") != "admin" and not is_acc_owner:
+                return json_err("Admin privileges required.", status=403, request=request)
+            is_admin_or_bearer = (auth_u.get("role") == "admin")
+
+    # Public /audit (no explicit ?account= and not isolated) is strictly pinned to Account 1 (Main_Account).
+    effective_acc = account_param if (account_param or isolated) else "1"
+    include_all = bool(is_admin_or_bearer and str(request.query.get("all_accounts") or "").lower() in ("1", "true", "yes"))
 
     from config import PAPER_TRADING_ENABLED
     from executor import executor
     status_code = 200
     if not PAPER_TRADING_ENABLED and executor.is_configured():
         async with aiohttp.ClientSession() as s:
-            data = await get_real_live_dashboard_payload_async(s, account_identifier=account_param, isolated=isolated)
+            data = await get_real_live_dashboard_payload_async(
+                s,
+                account_identifier=effective_acc,
+                isolated=isolated,
+                include_all_accounts=include_all,
+            )
     elif not PAPER_TRADING_ENABLED:
         data, status_code = await _fetch_worker_live_stats_async(
-            account_param=account_param, isolated=isolated
+            account_param=effective_acc,
+            isolated=isolated,
+            admin_mode=bool(account_param),
+            include_all_accounts=include_all,
         )
         if data is None:
             data = {"status": "offline", "error": "Live worker stats temporarily unreachable"}
