@@ -2300,10 +2300,12 @@ async def main_loop():
                                     return False, f"Weekend trading paused for {sym} (Sat/Sun per directive). Weekdays only."
 
                                 # USER DIRECTIVE: Stop US stock tokens in auto-trading (trade only crypto & commodities)
-                                from executor import is_us_stock_token
+                                from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
                                 is_us_stock = is_us_stock_token(sym)
                                 if is_us_stock:
                                     return False, f"{sym} is a US Stock Token (Automated execution disabled per user directive; Telegram signal only)."
+                                if is_unsupported_shark_contract(to_shark_symbol(sym)):
+                                    return False, f"{sym} is not listed on Shark Exchange (Error 2303 — signal only)."
 
                                 # STRICT USER DIRECTIVE: Execute ONLY assets in approved execution list (Top 25 volume crypto & commodities)
                                 from config import is_allowed_trading_asset
@@ -2547,7 +2549,7 @@ async def main_loop():
                                     eligible_candidates.append(c)
                                 else:
                                     logger.info(f"Auto-trade filtered candidate {c.get('symbol')} [{c.get('signal')}]: {reason}")
-                                    from executor import is_us_stock_token
+                                    from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
                                     from config import is_weekend_trading_blocked
                                     from state import update_trade_outcome, _make_key
                                     rej_sym = c.get("symbol", "")
@@ -2557,6 +2559,9 @@ async def main_loop():
                                     elif is_weekend_trading_blocked(rej_sym):
                                         st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
+                                    elif is_unsupported_shark_contract(to_shark_symbol(rej_sym)):
+                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                        update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
                                     else:
                                         await notify_signal_rejection(rej_sym, c.get("signal"), reason, cand=c)
 
@@ -2727,6 +2732,10 @@ async def main_loop():
                                         logger.info(f"✅ Position for {sym} successfully trailed SL/TP on continuation signal.")
                                     elif shark_res and shark_res.get("status") in ("skipped", "error"):
                                         fail_reason = shark_res.get("reason", "Broker execution rejected")
+                                        if shark_res.get("unsupported_contract"):
+                                            from state import update_trade_outcome, _make_key
+                                            st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
+                                            update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
                                         await notify_signal_rejection(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
                                     
                                     # Minimal yield between batch executions without adding multi-second latency

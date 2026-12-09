@@ -3428,5 +3428,82 @@ class TestWorkerSaasFanoutBridge(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured["json"]["candidates"][0]["symbol"], "ETHUSDT")
 
 
+class TestSharkContractPrecisionAndUnsupportedGuard(unittest.IsolatedAsyncioTestCase):
+    async def test_xag_two_decimal_precision_3007_retry_and_2303_unsupported_skip(self):
+        import executor as ex_mod
+        from unittest.mock import AsyncMock, patch
+
+        ex_mod.clear_shark_contract_caches()
+        try:
+            # 1. XAG / SILVER strictly <= 2 decimals (prevents Shark Error 3007 < 3)
+            self.assertEqual(ex_mod.round_price("XAG/USDT", 45.27414), 45.27)
+            self.assertEqual(ex_mod.round_price("SILVERUSDT", 45.546), 45.55)
+
+            acc = ex_mod.SharkExchangeExecutor(name="Main_Account", api_key="key_test_123456", api_secret="sec_test_123456")
+            acc._invalidate_order_caches = lambda: None
+            acc.get_open_position = AsyncMock(return_value=None)
+            acc.get_open_positions = AsyncMock(return_value=[])
+            acc.get_open_orders = AsyncMock(return_value=[])
+            acc.has_active_trade_on_exchange = AsyncMock(return_value=False)
+            acc.get_available_margin_inr = AsyncMock(return_value=50000.0)
+            acc.send_alert = AsyncMock()
+            acc.get_wallet_balance_summary = AsyncMock(return_value="")
+            dummy_sess = object()
+
+            # 2. Unsupported contract (2303) in update/leverage skips place-order & caches unsupported
+            portal_calls = []
+
+            async def _portal_post(session, endpoint, payload, **kwargs):
+                portal_calls.append((endpoint, dict(payload)))
+                if endpoint == "/v1/exchange/update/leverage":
+                    return 400, {"error": "2303", "message": "Bad request", "details": "Contract pair not found"}
+                raise AssertionError(f"Should not call {endpoint} after 2303 contract not found")
+
+            acc.shark_post = _portal_post
+            with patch("config.is_weekend_trading_blocked", return_value=False):
+                res_p = await acc.execute_signal_trade(
+                    dummy_sess, "PORTAL/USDT", "BUY", 0.0175, 0.0172, 0.0182, 0.0185, allow_during_maintenance=True
+                )
+            self.assertEqual(res_p["status"], "skipped")
+            self.assertTrue(res_p.get("unsupported_contract"))
+            self.assertTrue(ex_mod.is_unsupported_shark_contract("PORTALUSDT"))
+            self.assertEqual(len(portal_calls), 1)
+
+            # Cached multi-account check skips immediately with zero broker API calls
+            portal_calls.clear()
+            multi = ex_mod.MultiAccountExecutor()
+            multi.accounts = [acc]
+            with patch("config.is_weekend_trading_blocked", return_value=False):
+                res_m = await multi.execute_signal_trade(
+                    dummy_sess, "PORTAL/USDT", "BUY", 0.0175, 0.0172, 0.0182, allow_during_maintenance=True
+                )
+            self.assertEqual(res_m["status"], "skipped")
+            self.assertTrue(res_m.get("unsupported_contract"))
+            self.assertEqual(len(portal_calls), 0)
+
+            # 3. Runtime 3007 auto-heal ("Price precision should be less than 3") re-rounds to 2 dec & retries
+            silver_calls = []
+
+            async def _silver_post(session, endpoint, payload, **kwargs):
+                silver_calls.append((endpoint, dict(payload)))
+                if endpoint == "/v1/exchange/update/leverage":
+                    return 200, {"ok": True}
+                if len(silver_calls) == 2:
+                    return 400, {"error": "3007", "message": "Bad request", "details": "Price precision should be less than 3"}
+                return 200, {"orderId": "ord_3007_ok", "clientOrderId": "cid_3007_ok"}
+
+            acc.shark_post = _silver_post
+            with patch("config.is_weekend_trading_blocked", return_value=False):
+                res_x = await acc.execute_signal_trade(
+                    dummy_sess, "MYNEWCOIN/USDT", "SELL", 5.123, 5.234, 4.956, 4.856, allow_during_maintenance=True
+                )
+            self.assertEqual(res_x["status"], "success")
+            self.assertEqual(silver_calls[1][1]["price"], 5.123)
+            self.assertEqual(silver_calls[2][1]["price"], 5.12)
+            self.assertEqual(ex_mod.round_price("MYNEWCOINUSDT", 5.678), 5.68)
+        finally:
+            ex_mod.clear_shark_contract_caches()
+
+
 if __name__ == "__main__":
     unittest.main()
