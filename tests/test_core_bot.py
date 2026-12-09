@@ -4012,6 +4012,65 @@ class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
                 await ex.sync_and_manage_live_orders(session=MagicMock())
                 self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 3)
                 self.assertIn("CHOP CASH-LOCK EXIT", ex.send_alert.call_args[0][0])
+
+            # 5. Tenant/secondary account closes never mutate global CB/cooldown/state & primary closes PENDING
+            ex_sec = SharkExchangeExecutor("Anuj_Acc", "sec_key_123456", "sec_sec_123456", "http://127.0.0.1", is_primary_risk_source=False)
+            ex_sec.send_alert = AsyncMock()
+            ex_sec._known_live_positions = {"XAGUSDT": {"symbol": "XAGUSDT"}}
+            ex_sec.get_open_positions = AsyncMock(return_value=[])
+            ex_sec.get_open_orders = AsyncMock(return_value=[])
+            ex_sec.shark_get = AsyncMock(return_value=(200, [{
+                "positionId": "pos_anuj_sl_1", "symbol": "XAGUSDT", "positionType": "SHORT",
+                "entryPrice": "45.29", "quantity": "3.4", "realizedProfitInMarginAsset": "-350.0", "realizedProfit": "-3.4",
+            }]))
+            ex_ten = SharkExchangeExecutor("Tenant_7", "ten_key_123456", "ten_sec_123456", "http://127.0.0.1", user_id=7, account_id=99)
+            ex_ten.send_alert = AsyncMock()
+            ex_ten._persist_account_trade_state = MagicMock()
+            ex_ten._audit = MagicMock()
+            ex_ten._known_live_positions = {"XAGUSDT": {"symbol": "XAGUSDT"}}
+            ex_ten.get_open_positions = AsyncMock(return_value=[])
+            ex_ten.get_open_orders = AsyncMock(return_value=[])
+            ex_ten.shark_get = AsyncMock(return_value=(200, [{
+                "positionId": "pos_ten_sl_1", "symbol": "XAGUSDT", "positionType": "SHORT",
+                "entryPrice": "45.29", "quantity": "2.0", "realizedProfitInMarginAsset": "-200.0", "realizedProfit": "-2.0",
+            }]))
+            mem_sec = {"XAG/USDT|1H|SELL|t1": {"shark_order_placed": True, "outcome": "PENDING", "initial_sl": 45.9}}
+            with patch("state._load", side_effect=lambda: mem_sec), \
+                 patch("state._save", side_effect=lambda d: mem_sec.update(d)):
+                st.record_trade_result(True, "BTC/USDT")
+                await ex_sec.sync_and_manage_live_orders(session=MagicMock())
+                await ex_ten.sync_and_manage_live_orders(session=MagicMock())
+                self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 1)
+                self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 1)
+                self.assertFalse(st.is_post_sl_cooldown("XAG/USDT", "SELL")[0])
+                self.assertEqual(mem_sec["XAG/USDT|1H|SELL|t1"]["outcome"], "PENDING")
+                ex_sec.send_alert.assert_awaited_once()
+                ex_ten.send_alert.assert_awaited_once()
+
+            ex_pri = SharkExchangeExecutor("Main_Account", "pri_key_123456", "pri_sec_123456", "http://127.0.0.1", is_primary_risk_source=True)
+            ex_pri.send_alert = AsyncMock()
+            ex_pri._known_live_positions = {"XAGUSDT": {"symbol": "XAGUSDT"}}
+            ex_pri.get_open_positions = AsyncMock(return_value=[])
+            ex_pri.get_open_orders = AsyncMock(return_value=[])
+            ex_pri.shark_get = AsyncMock(return_value=(200, [{
+                "positionId": "pos_main_sl_1", "symbol": "XAGUSDT", "positionType": "SHORT",
+                "entryPrice": "45.29", "quantity": "4.0", "realizedProfitInMarginAsset": "-275.6", "realizedProfit": "-2.6",
+            }]))
+            with patch("state._load", side_effect=lambda: mem_sec), \
+                 patch("state._save", side_effect=lambda d: mem_sec.update(d)):
+                await ex_pri.sync_and_manage_live_orders(session=MagicMock())
+                self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+                self.assertTrue(st.is_post_sl_cooldown("XAG/USDT", "SELL")[0])
+                self.assertEqual(mem_sec["XAG/USDT|1H|SELL|t1"]["outcome"], "SHARK_SL")
+
+            import main as bot_main
+            bot_main._AUTO_FILTER_LOG_CACHE.clear()
+            with patch.object(bot_main.logger, "info") as m_info, patch.object(bot_main.logger, "debug") as m_dbg:
+                c_filt = {"symbol": "NVDAB/USDT", "signal": "SELL", "candle_ts": "2026-12-09T14:00:00"}
+                bot_main._log_auto_filter_once(c_filt, "US Stock Token")
+                bot_main._log_auto_filter_once(c_filt, "US Stock Token")
+                m_info.assert_called_once()
+                m_dbg.assert_called_once()
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)

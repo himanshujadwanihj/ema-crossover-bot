@@ -12,6 +12,7 @@ from executor import check_and_apply_retest_trailing_sl
 logger = logging.getLogger("pullback_tracker")
 import time
 BOT_START_TIME = time.time()
+_SILENT_EVAL_LOGGED: dict = {}
 
 # Core 10 Coins
 CORE_10 = [
@@ -352,10 +353,19 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                             logger.info(f"PAUSED duplicate retest for {symbol} {tf_label} {sig_type} @ {retest_price:.4f}: Price within 0.8% of recent executed level.")
                         continue
                     silent_execution_only = True
-                    logger.info(
+                    se_key = (symbol, tf_label, sig_type, dedup_ts)
+                    now_se = time.time()
+                    if len(_SILENT_EVAL_LOGGED) > 500:
+                        _SILENT_EVAL_LOGGED.clear()
+                    se_msg = (
                         f"🔄 SILENT EXECUTION RE-EVAL: {symbol} {tf_label} {sig_type} @ {retest_price:.4f} — "
                         f"Telegram cooldown active, evaluating silently for auto-execution (prior alert unexecuted)."
                     )
+                    if (now_se - _SILENT_EVAL_LOGGED.get(se_key, 0.0)) >= 900.0:
+                        _SILENT_EVAL_LOGGED[se_key] = now_se
+                        logger.info(se_msg)
+                    else:
+                        logger.debug(se_msg)
 
                 # ─── HIGH-WINRATE UPGRADES (58% WIN RATE ENGINE) ───────────────────
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)

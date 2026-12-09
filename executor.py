@@ -564,11 +564,13 @@ class SharkExchangeExecutor:
         max_concurrent_trades=None,
         max_daily_loss_inr=0.0,
         proxy_url=None,
+        is_primary_risk_source: bool = True,
     ):
         self.name = name
         self._exec_lock = None
         self.user_id = int(user_id) if user_id is not None else None
         self.account_id = int(account_id) if account_id is not None else None
+        self.is_primary_risk_source = bool(is_primary_risk_source) and (self.user_id is None and self.account_id is None)
         self.exchange = (exchange or "shark").lower()
         # Never inherit global admin keys for DB-backed customer accounts
         if self.account_id is not None or api_key is not None:
@@ -637,6 +639,14 @@ class SharkExchangeExecutor:
             invalidate_shark_cache(self.api_key)
         except Exception:
             pass
+
+    def _can_mutate_global_state(self) -> bool:
+        """Only the primary non-tenant account may mutate global CB, cooldowns, and state JSON."""
+        return (
+            bool(getattr(self, "is_primary_risk_source", True))
+            and getattr(self, "user_id", None) is None
+            and getattr(self, "account_id", None) is None
+        )
 
     def _reset_symbol_locks(self, symbol: str) -> None:
         """Clears per-position monitors/locks on close or new order so back-to-back trades start clean."""
@@ -1483,10 +1493,11 @@ class SharkExchangeExecutor:
                     or (sig_dir == "BUY" and deferred_cont_sl > prev_milestone * 1.001)
                     or (sig_dir == "SELL" and deferred_cont_sl < prev_milestone * 0.999)
                 ):
-                    update_latest_shark_state(clean_sym, {
-                        "continuation_trailed": True,
-                        "continuation_entry_sl": deferred_cont_sl,
-                    })
+                    if self._can_mutate_global_state():
+                        update_latest_shark_state(clean_sym, {
+                            "continuation_trailed": True,
+                            "continuation_entry_sl": deferred_cont_sl,
+                        })
                     cont_target_saved = True
 
             if sl_updated or tp_updated:
@@ -1509,7 +1520,7 @@ class SharkExchangeExecutor:
                         symbol=clean_sym,
                         signal=sig_dir,
                     )
-                if self.user_id is None or self.account_id is None:
+                if self._can_mutate_global_state():
                     from state import update_latest_shark_state
                     st_updates = {"continuation_trailed": True}
                     if sl_updated:
@@ -2113,7 +2124,7 @@ class SharkExchangeExecutor:
                         tp2=tp1,
                         quantity=actual_qty,
                     )
-                if self.user_id is None or self.account_id is None:
+                if self._can_mutate_global_state():
                     from state import update_latest_shark_state
                     st_updates = {"tp1": tp1, "tp2": tp1, "tp3": tp1}
                     if not keep_orig_init_sl:
@@ -2849,13 +2860,14 @@ class SharkExchangeExecutor:
                                 self._pending_entry_orders.pop(sym, None)
                                 self._session_active_symbols.pop(sym, None)
                                 self._sweep_first_seen.pop(track_key, None)
-                                try:
-                                    from state import release_unfilled_cooldowns, update_latest_shark_state
-                                    if st_exp and st_exp.get("outcome", "PENDING") == "PENDING" and not st_exp.get("tp1_hit"):
-                                        update_latest_shark_state(sym, {"outcome": "CANCELLED_UNFILLED"})
-                                    release_unfilled_cooldowns(sym)
-                                except Exception:
-                                    pass
+                                if self._can_mutate_global_state():
+                                    try:
+                                        from state import release_unfilled_cooldowns, update_latest_shark_state
+                                        if st_exp and st_exp.get("outcome", "PENDING") == "PENDING" and not st_exp.get("tp1_hit"):
+                                            update_latest_shark_state(sym, {"outcome": "CANCELLED_UNFILLED"})
+                                        release_unfilled_cooldowns(sym)
+                                    except Exception:
+                                        pass
                                 hdr = "NIGHT MAINTENANCE LIMIT PURGE" if night_active else f"{int(order_expire_mins)}-MIN LIMIT EXPIRATION"
                                 msg = (
                                     f"⏳ <b>SHARK AUTO-ORDER EXPIRED & CANCELLED ({hdr})</b>\n\n"
@@ -2951,7 +2963,7 @@ class SharkExchangeExecutor:
         updates["cur_sl"] = be_sl
         if self.account_id is not None:
             self._persist_account_trade_state(sym, direction, "open", cur_sl=be_sl, quantity=pos_qty_abs)
-        if self.user_id is None or self.account_id is None:
+        if self._can_mutate_global_state():
             from state import update_latest_shark_state
             update_latest_shark_state(sym, updates)
         if state_entry is not None:
@@ -3081,36 +3093,50 @@ class SharkExchangeExecutor:
                             )
                             if tp1_was_hit or tp2_was_hit or (pnl_cls == "WIN" and not is_sub_tp_chop_exit):
                                 status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
+                                closed_outcome_tag = "SHARK_WIN"
                                 if is_trailed_tp:
                                     pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
                             elif pnl_cls == "BE" or is_sub_tp_chop_exit:
                                 if is_chop_cash_locked and pnl_inr > 0:
                                     status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
+                                    closed_outcome_tag = "SHARK_CHOP_LOCK"
                                 else:
                                     status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
+                                    closed_outcome_tag = "SHARK_BE"
                                 # USER DIRECTIVE: BE & sub-0.65R chop cash-lock exits count in CB streak (only full/strong TP resets)
                                 is_sl_outcome = True
                             else:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
+                                closed_outcome_tag = "SHARK_SL"
                                 is_sl_outcome = True
                                 is_pure_sl = True
 
-                            # RISK CIRCUIT BREAKER: 5 consecutive SLs/BEs -> pause for 2 hours (120m)
-                            from state import record_trade_result, set_post_sl_cooldown
-                            if is_pure_sl:
-                                set_post_sl_cooldown(c_sym, pos_dir)
-                            cb_triggered, cb_state = record_trade_result(
-                                is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
-                                pause_minutes=120, max_consecutive_sl=5,
-                            )
-                            if cb_triggered:
-                                from telegram_bot import send_circuit_breaker_alert
-                                await send_circuit_breaker_alert(
-                                    cb_state["paused_until"],
-                                    cb_state["consecutive_sl_count"],
-                                    c_sym,
-                                    pause_minutes=120,
+                            # RISK CIRCUIT BREAKER & STATE CLOSE: strictly driven by Primary non-tenant account only
+                            if self._can_mutate_global_state():
+                                try:
+                                    from state import update_latest_shark_state
+                                    close_st_updates = {"outcome": closed_outcome_tag}
+                                    if closed_outcome_tag == "SHARK_WIN":
+                                        close_st_updates["tp1_hit"] = True
+                                        close_st_updates["tp2_hit"] = True
+                                    update_latest_shark_state(c_sym, close_st_updates)
+                                except Exception:
+                                    pass
+                                from state import record_trade_result, set_post_sl_cooldown
+                                if is_pure_sl:
+                                    set_post_sl_cooldown(c_sym, pos_dir)
+                                cb_triggered, cb_state = record_trade_result(
+                                    is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
+                                    pause_minutes=120, max_consecutive_sl=5,
                                 )
+                                if cb_triggered:
+                                    from telegram_bot import send_circuit_breaker_alert
+                                    await send_circuit_breaker_alert(
+                                        cb_state["paused_until"],
+                                        cb_state["consecutive_sl_count"],
+                                        c_sym,
+                                        pause_minutes=120,
+                                    )
 
                             sign = "+" if pnl_inr >= 0 else ""
                             alert_msg = (
@@ -3444,7 +3470,7 @@ class SharkExchangeExecutor:
                                     live_sl_order_p = clean_cont_sl
                                     if self.account_id is not None:
                                         self._persist_account_trade_state(sym, direction, "open", cur_sl=clean_cont_sl, quantity=pos_qty_abs)
-                                    if self.user_id is None or self.account_id is None:
+                                    if self._can_mutate_global_state():
                                         from state import update_latest_shark_state
                                         update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
                                     state_entry["cur_sl"] = clean_cont_sl
@@ -3492,7 +3518,7 @@ class SharkExchangeExecutor:
                         self._tp_sl_heal_lock[sym + "_enforced_tp1"] = updated_tp1
                         if self.account_id is not None:
                             self._persist_account_trade_state(sym, direction, "open", tp1=tp1, quantity=pos_qty_abs)
-                        if self.user_id is None or self.account_id is None:
+                        if self._can_mutate_global_state():
                             update_latest_shark_state(sym, {"tp1": tp1, "tp2": tp1, "tp3": tp1})
 
                 # ── Strict Fill Verification & False TP1 Auto-Correction Shield ───────────────
@@ -3536,6 +3562,7 @@ class SharkExchangeExecutor:
                                     state_entry["tp1_hit"] = True
                                     state_entry["tp2_hit"] = True
                                     state_entry["outcome"] = "TP1_HIT_100_PERCENT"
+                                if self._can_mutate_global_state():
                                     from state import _load, _save
                                     st_map = _load()
                                     for k_st in list(st_map.keys()):
@@ -3575,14 +3602,15 @@ class SharkExchangeExecutor:
                         )
                         state_entry["tp1_hit"] = False
                         state_entry.pop("tp1_hit_at", None)
-                        from state import _load, _save
-                        st_map = _load()
-                        for k_st in list(st_map.keys()):
-                            if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                st_map[k_st]["tp1_hit"] = False
-                                st_map[k_st].pop("tp1_hit_at", None)
-                                _save(st_map)
-                                break
+                        if self._can_mutate_global_state():
+                            from state import _load, _save
+                            st_map = _load()
+                            for k_st in list(st_map.keys()):
+                                if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
+                                    st_map[k_st]["tp1_hit"] = False
+                                    st_map[k_st].pop("tp1_hit_at", None)
+                                    _save(st_map)
+                                    break
 
                 # Fire unified 100% TP1 exit handler when TP order fills on exchange
                 if tps_hit > 0:
@@ -3696,11 +3724,12 @@ class SharkExchangeExecutor:
                                         self._tp_sl_heal_lock.pop(sym + "_enforced_tp1", None)
                                         self._tp_sl_heal_lock.pop(sym + "_tp1_realigned", None)
                                         self._tp_sl_heal_lock.pop(sym + "_tp", None)
-                                        try:
-                                            from state import update_latest_shark_state
-                                            update_latest_shark_state(sym, {"initial_sl": min_dist_threshold, "cur_sl": min_dist_threshold})
-                                        except Exception:
-                                            pass
+                                        if self._can_mutate_global_state():
+                                            try:
+                                                from state import update_latest_shark_state
+                                                update_latest_shark_state(sym, {"initial_sl": min_dist_threshold, "cur_sl": min_dist_threshold})
+                                            except Exception:
+                                                pass
                                     break
 
                 # TP HEAL & SCALE-IN: Re-place 100% 1-TP if missing or undersized
@@ -3768,12 +3797,13 @@ class SharkExchangeExecutor:
                         if has_distant_tp1:
                             self._tp_sl_heal_lock[realigned_key] = True
                             self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1
-                            try:
-                                from state import update_latest_shark_state
-                                update_latest_shark_state(sym, {"tp1": calc_tp1, "tp2": calc_tp1, "tp3": calc_tp1})
-                            except Exception:
-                                pass
-                        if is_tp_undersized:
+                            if self._can_mutate_global_state():
+                                try:
+                                    from state import update_latest_shark_state
+                                    update_latest_shark_state(sym, {"tp1": calc_tp1, "tp2": calc_tp1, "tp3": calc_tp1})
+                                except Exception:
+                                    pass
+                        if is_tp_undersized and self._can_mutate_global_state():
                             from state import update_latest_shark_state
                             update_latest_shark_state(sym, {"tp1_hit": False, "total_qty": pos_qty_abs})
 
@@ -3924,7 +3954,7 @@ class SharkExchangeExecutor:
                     tp1_hit_at=datetime.now(timezone.utc).isoformat(),
                     quantity=runner_qty if runner_qty > 0 else real_qty,
                 )
-            if self.user_id is None or self.account_id is None:
+            if self._can_mutate_global_state():
                 now_iso = datetime.now(timezone.utc).isoformat()
                 st_map = _load()
                 for k_st in list(st_map.keys()):
@@ -4068,6 +4098,7 @@ class MultiAccountExecutor:
                 leverage=row.get("leverage", 10),
                 max_concurrent_trades=row.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=row.get("max_daily_loss_inr", 0.0),
+                is_primary_risk_source=False,
             )
             if prev:
                 ex_obj._tp_order_count_cache = prev._tp_order_count_cache
@@ -4093,6 +4124,7 @@ class MultiAccountExecutor:
                     api_secret=cfg.get("api_secret"),
                     telegram_chat_id=cfg.get("telegram_chat_id"),
                     proxy_url=cfg.get("proxy_url"),
+                    is_primary_risk_source=(i == 0),
                 )
                 for i, cfg in enumerate(get_shark_accounts())
             ]
