@@ -376,11 +376,12 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
                 from config import AUTO_TRADING_ENABLED
                 if not AUTO_TRADING_ENABLED:
                     if outcome in ("SL", "LOSS"):
-                        from state import record_trade_result
-                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=60, max_consecutive_sl=5)
+                        from state import record_trade_result, set_post_sl_cooldown
+                        set_post_sl_cooldown(symbol, direction)
+                        cb_trig, cb_st = record_trade_result(is_sl=True, symbol=symbol, pause_minutes=120, max_consecutive_sl=5)
                         if cb_trig:
                             from telegram_bot import send_circuit_breaker_alert
-                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st["consecutive_sl_count"], symbol)
+                            await send_circuit_breaker_alert(cb_st["paused_until"], cb_st["consecutive_sl_count"], symbol, pause_minutes=120)
                     elif outcome in ("WIN", "TP1", "TP2", "TP3"):
                         from state import record_trade_result
                         record_trade_result(is_sl=False, symbol=symbol)
@@ -752,7 +753,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             cvd_aligned = cvd_metrics.get("is_aligned", True)
                             
                             if cvd_aligned:
-                                from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent
+                                from indicators import clamp_sl_to_asset_bounds, compute_atr_liquidity_sl, get_min_sl_percent, get_sl_cap_percent
                                 if is_trap_reversal:
                                     # REVERSAL SETUP: Quick 1.5R target back to 26 EMA / Range Boundary
                                     target_r = 1.5
@@ -782,25 +783,27 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         cross_type = "🩸 1H Bull Trap Reversal (Long Squeeze Flush + SFP ✅)"
                                 else:
                                     # RETEST-ONLY LIMIT DISCIPLINE (V2): Never market-chase late 1H squeeze spikes;
-                                    # always place disciplined retest limit at frozen box boundary with asset-aligned SL bounds!
+                                    # always place disciplined retest limit at frozen box boundary with ATR + Liquidity Pool SL!
                                     target_r = 2.2
                                     box_hi_ref = float(radar_entry.get("range_high") or range_high) if has_radar else range_high
                                     box_lo_ref = float(radar_entry.get("range_low") or range_low) if has_radar else range_low
                                     sq_min_sl = get_min_sl_percent(symbol)
-                                    sq_max_sl = get_sl_cap_percent(symbol)
-                                    sl_floor = min(max(candle_close * sq_min_sl, atr_1h), candle_close * sq_max_sl)
 
                                     if sq_signal == 'BUY':
                                         retest_target = box_hi_ref * 1.0015
                                         entry = round_price(symbol, retest_target if candle_close > retest_target * 1.002 else min(candle_close, retest_target))
                                         logger.info(f"🎯 1H SQUEEZE RETEST LIMIT (V2): {symbol} BUY limit @ {entry} (box high {box_hi_ref})")
 
-                                        sl = float(df_1h['low'].iloc[-5:-1].min()) * 0.998
-                                        if ema_26_1h:
-                                            sl = min(sl, ema_26_1h - (0.25 * atr_1h))
-                                        if (entry - sl) < sl_floor:
-                                            sl = entry - sl_floor
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, sl, "BUY"))
+                                        def_sq_sl = float(df_1h['low'].iloc[-5:-1].min()) * 0.998
+                                        sl = round_price(
+                                            symbol,
+                                            compute_atr_liquidity_sl(
+                                                df_1h, "BUY", entry, def_sq_sl,
+                                                symbol=symbol, tf_data=tf_data,
+                                                atr_override=atr_1h, ema26_override=ema_26_1h,
+                                                extra_levels=[box_lo_ref],
+                                            ),
+                                        )
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
                                         tp1 = round_price(symbol, entry + (target_r * risk))
                                         tp2 = tp1
@@ -810,12 +813,16 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         entry = round_price(symbol, retest_target if candle_close < retest_target * 0.998 else max(candle_close, retest_target))
                                         logger.info(f"🎯 1H SQUEEZE RETEST LIMIT (V2): {symbol} SELL limit @ {entry} (box low {box_lo_ref})")
 
-                                        sl = float(df_1h['high'].iloc[-5:-1].max()) * 1.002
-                                        if ema_26_1h:
-                                            sl = max(sl, ema_26_1h + (0.25 * atr_1h))
-                                        if (sl - entry) < sl_floor:
-                                            sl = entry + sl_floor
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, sl, "SELL"))
+                                        def_sq_sl = float(df_1h['high'].iloc[-5:-1].max()) * 1.002
+                                        sl = round_price(
+                                            symbol,
+                                            compute_atr_liquidity_sl(
+                                                df_1h, "SELL", entry, def_sq_sl,
+                                                symbol=symbol, tf_data=tf_data,
+                                                atr_override=atr_1h, ema26_override=ema_26_1h,
+                                                extra_levels=[box_hi_ref],
+                                            ),
+                                        )
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
                                         tp1 = round_price(symbol, entry - (target_r * risk))
                                         tp2 = tp1
@@ -1045,10 +1052,16 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
                             else:
                                 raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
-                            from indicators import clamp_sl_to_asset_bounds
+                            from indicators import compute_atr_liquidity_sl
                             entry = round_price(symbol, raw_entry)
-                            raw_sl_rc = (entry - max(1.2 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.2 * atr_1h_rc, entry * 0.012))
-                            sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl_rc, rc_signal))
+                            raw_sl_rc = (entry - max(1.25 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.25 * atr_1h_rc, entry * 0.012))
+                            sl = round_price(
+                                symbol,
+                                compute_atr_liquidity_sl(
+                                    df_15m_rc, rc_signal, entry, raw_sl_rc,
+                                    symbol=symbol, tf_data=tf_data, atr_override=atr_1h_rc,
+                                ),
+                            )
                             risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
                             tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
                             tp2 = tp1
@@ -2152,7 +2165,7 @@ async def main_loop():
                             else:
                                 logger.warning(f"🛑 BTC WHIPSAW SHOCK ({shock_rem:.1f}m rem). Altcoins paused; commodities/stocks scanning normally...")
 
-                        # RISK CIRCUIT BREAKER: 5 consecutive SLs -> Pause for 1 hour (60m)
+                        # RISK CIRCUIT BREAKER: 5 consecutive SLs/BEs -> Pause for 2 hours (120m)
                         from state import is_trading_paused
                         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()
                         if is_cb_paused:
@@ -2295,6 +2308,14 @@ async def main_loop():
                                 from config import is_allowed_trading_asset
                                 if not is_allowed_trading_asset(sym):
                                     return False, f"{sym} is outside Approved Top 25 volume crypto & commodities list."
+
+                                # USER DIRECTIVE: Post-SL 3h cooldown per symbol/direction (trend-change opposite side & T5 exempt)
+                                is_t5_setup = bool(c.get("is_t5_bottom_long") or "1H_T5_" in str(c.get("unique_key") or "").upper())
+                                if not is_t5_setup:
+                                    from state import is_post_sl_cooldown
+                                    on_sl_cd, rem_sl_mins = is_post_sl_cooldown(sym, sig, max_hours=3.0)
+                                    if on_sl_cd:
+                                        return False, f"Post-SL 3h Cooldown: {sym} [{sig}] stopped out recently ({rem_sl_mins:.0f}m remaining). Opposite trend-change or T5 setup allowed."
 
                                 # USER DIRECTIVE: 1H Bear/Bull Trap Reversals & T5 Crypto Daily-Bottom Longs Included in Auto-Trading!
                                 if c.get("is_trap_reversal") or c.get("is_t5_bottom_long"):

@@ -1169,15 +1169,19 @@ class SharkExchangeExecutor:
         signal: str,
         max_at_risk: int = 5,
         batch_submitted_syms: list = None,
+        symbol: str = "",
     ) -> dict:
         """
-        Evaluates same-direction concurrent trade slots, exempting any active position
-        whose live Stop-Loss on Shark Exchange is already moved to Breakeven (entry price)
-        or locked in profit (SL >= Entry for LONG, SL <= Entry for SHORT).
-        Zero-risk breakeven trades do not block new concurrent trades.
+        Evaluates same-direction concurrent trade slots, keeping Commodities (max 2)
+        strictly isolated from Crypto (max 5), and exempting any active position whose
+        live Stop-Loss on Shark Exchange is already moved to Breakeven or Profit-Lock.
         """
+        from market_cache import is_commodity_symbol
+
         cand_dir = "BUY" if str(signal).upper() in ("BUY", "LONG") else "SELL"
         cand_label = "LONG" if cand_dir == "BUY" else "SHORT"
+        has_asset_scope = bool(symbol and str(symbol).strip())
+        target_is_comm = bool(has_asset_scope and is_commodity_symbol(symbol))
         positions = await self.get_open_positions(session)
         open_orders = await self.get_open_orders(session)
 
@@ -1193,6 +1197,8 @@ class SharkExchangeExecutor:
         for p in positions:
             p_sym = self.clean_sym(p)
             if not p_sym:
+                continue
+            if has_asset_scope and is_commodity_symbol(p_sym) != target_is_comm:
                 continue
             p_q = 0.0
             for qk in ("quantity", "holdQty", "openQty", "posQty", "size", "amount", "positionAmount"):
@@ -1255,8 +1261,7 @@ class SharkExchangeExecutor:
             else:
                 at_risk_syms.append(p_sym)
 
-        # Also include unfilled resting LIMIT entry orders in the same direction so consecutive
-        # scan cycles cannot stack > max_at_risk correlated orders before fills arrive.
+        # Also include unfilled resting LIMIT entry orders in the same direction & asset class
         for o_ent in open_orders:
             place_u = str(o_ent.get("placeType") or "").upper()
             sub_u = str(o_ent.get("subType") or "").upper()
@@ -1271,24 +1276,29 @@ class SharkExchangeExecutor:
             o_sym = self.clean_sym(o_ent)
             if not o_sym or o_sym in at_risk_syms or o_sym in breakeven_syms:
                 continue
+            if has_asset_scope and is_commodity_symbol(o_sym) != target_is_comm:
+                continue
             o_side = str(o_ent.get("side") or "").upper()
             o_dir = "BUY" if o_side in ("BUY", "LONG") else ("SELL" if o_side in ("SELL", "SHORT") else "")
             if o_dir == cand_dir:
                 at_risk_syms.append(o_sym)
 
-        # Account for new same-direction trades already submitted earlier in this batch loop
+        # Account for new same-direction & same-asset-class trades already submitted earlier in this batch loop
         extra_syms = [
             s for s in (batch_submitted_syms or [])
-            if s not in at_risk_syms and s not in breakeven_syms
+            if s not in at_risk_syms
+            and s not in breakeven_syms
+            and (not has_asset_scope or is_commodity_symbol(s) == target_is_comm)
         ]
         all_at_risk = at_risk_syms + extra_syms
         at_risk_count = len(all_at_risk)
         allowed = at_risk_count < max_at_risk
 
+        bucket_lbl = "COMMODITY " if target_is_comm else ("CRYPTO " if has_asset_scope else "")
         be_note = f" | Breakeven-exempt (Zero-Risk): {len(breakeven_syms)} ({', '.join(breakeven_syms)})" if breakeven_syms else ""
         reason = (
-            f"Directional Limit Reached (Already {at_risk_count}/{max_at_risk} at-risk {cand_label} trades: "
-            f"{', '.join(all_at_risk)}{be_note}). Max {max_at_risk} at-risk {cand_label} trades allowed at a time."
+            f"Directional Limit Reached (Already {at_risk_count}/{max_at_risk} at-risk {bucket_lbl}{cand_label} trades: "
+            f"{', '.join(all_at_risk)}{be_note}). Max {max_at_risk} at-risk {bucket_lbl}{cand_label} trades allowed at a time."
         )
         return {
             "allowed": allowed,
@@ -1708,8 +1718,10 @@ class SharkExchangeExecutor:
                 return {"status": "skipped", "reason": f"Active trade or orders already exist on Shark for {clean_sym}"}
 
             if self.user_id is not None and self.max_concurrent_trades > 0:
+                from market_cache import is_commodity_symbol
+                user_cap = min(int(self.max_concurrent_trades), 2) if is_commodity_symbol(clean_sym) else int(self.max_concurrent_trades)
                 slot_chk = await self.get_directional_risk_slots(
-                    session, signal=signal, max_at_risk=self.max_concurrent_trades
+                    session, signal=signal, max_at_risk=user_cap, symbol=clean_sym
                 )
                 if not slot_chk.get("allowed", True):
                     self._audit("entry", "skipped", slot_chk["reason"], symbol=clean_sym, signal=signal)
@@ -3030,25 +3042,28 @@ class SharkExchangeExecutor:
 
                             pnl_note = ""
                             is_sl_outcome = False
+                            is_pure_sl = False
                             pnl_cls = classify_realized_pnl_outcome(pnl_inr, entry_p, qty, self.usd_inr_rate)
-                            if pnl_cls == "SL":
-                                status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
-                                is_sl_outcome = True
-                            elif pnl_cls == "BE":
-                                status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
-                            elif tp1_was_hit or tp2_was_hit or pnl_cls == "WIN":
+                            if tp1_was_hit or tp2_was_hit or pnl_cls == "WIN":
                                 status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
                                 if is_trailed_tp:
                                     pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
+                            elif pnl_cls == "BE":
+                                status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
+                                # USER DIRECTIVE: BE counts as SL in consecutive-SL breaker (no reset on BE)
+                                is_sl_outcome = True
                             else:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
                                 is_sl_outcome = True
+                                is_pure_sl = True
 
-                            # RISK CIRCUIT BREAKER: 5 consecutive SLs -> pause for 1 hour (60m)
-                            from state import record_trade_result
+                            # RISK CIRCUIT BREAKER: 5 consecutive SLs/BEs -> pause for 2 hours (120m)
+                            from state import record_trade_result, set_post_sl_cooldown
+                            if is_pure_sl:
+                                set_post_sl_cooldown(c_sym, pos_dir)
                             cb_triggered, cb_state = record_trade_result(
                                 is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
-                                pause_minutes=60, max_consecutive_sl=5,
+                                pause_minutes=120, max_consecutive_sl=5,
                             )
                             if cb_triggered:
                                 from telegram_bot import send_circuit_breaker_alert
@@ -3056,6 +3071,7 @@ class SharkExchangeExecutor:
                                     cb_state["paused_until"],
                                     cb_state["consecutive_sl_count"],
                                     c_sym,
+                                    pause_minutes=120,
                                 )
 
                             sign = "+" if pnl_inr >= 0 else ""
@@ -4255,6 +4271,7 @@ class MultiAccountExecutor:
         signal: str,
         max_at_risk: int = 5,
         batch_submitted_syms: list = None,
+        symbol: str = "",
     ) -> dict:
         """Checks directional risk slots per account; tracks blocked_accounts so full accounts strictly keep their cap."""
         configured_accs = [acc for acc in self.accounts if acc.is_configured()]
@@ -4264,6 +4281,7 @@ class MultiAccountExecutor:
                 signal=signal,
                 max_at_risk=max_at_risk,
                 batch_submitted_syms=batch_submitted_syms,
+                symbol=symbol,
             )
             res_single = dict(res_single)
             res_single["blocked_accounts"] = [] if res_single.get("allowed", False) else [self.primary.name]
@@ -4271,7 +4289,7 @@ class MultiAccountExecutor:
         results = await asyncio.gather(*[
             self._run_bounded(
                 lambda a=acc: a.get_directional_risk_slots(
-                    session, signal=signal, max_at_risk=max_at_risk, batch_submitted_syms=batch_submitted_syms
+                    session, signal=signal, max_at_risk=max_at_risk, batch_submitted_syms=batch_submitted_syms, symbol=symbol
                 ),
                 max_retries=1,
             )
@@ -4578,12 +4596,13 @@ class MultiAccountExecutor:
                         self._parity_synced_pos_ids.add(sync_key)
                         continue
 
-                    # Enforce Account B's directional slot cap (5 normal / 2 BTC shock) even during parity catch-up
-                    is_exempt_p = is_commodity_symbol(sym) or is_stock_symbol(sym)
-                    slot_cap_b = 2 if (shock_ctx_p.get("active") and not is_exempt_p) else 5
+                    # Enforce Account B's directional slot cap (5 Crypto / 2 Commodities / 2 BTC shock) during parity catch-up
+                    is_comm_p = is_commodity_symbol(sym)
+                    is_exempt_p = is_comm_p or is_stock_symbol(sym)
+                    slot_cap_b = 2 if (is_comm_p or (shock_ctx_p.get("active") and not is_exempt_p)) else 5
                     batch_syms_b = parity_submitted.get((acc_b.name, direction), [])
                     slot_chk_b = await acc_b.get_directional_risk_slots(
-                        session, signal=direction, max_at_risk=slot_cap_b, batch_submitted_syms=batch_syms_b
+                        session, signal=direction, max_at_risk=slot_cap_b, batch_submitted_syms=batch_syms_b, symbol=sym
                     )
                     if not slot_chk_b.get("allowed", True):
                         if not hasattr(self, "_parity_retry_ts"):

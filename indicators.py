@@ -64,45 +64,37 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 def get_sl_cap_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0175
+        return 0.0225
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0090 # 0.90% max SL for Gold (~$33 max at $3650)
-    elif "XAG" in sym or "SILVER" in sym:
-        return 0.0120 # 1.20% max SL for Silver (capped for 4% margin safety)
-    elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
-        return 0.0120 # 1.20% max SL for Crude Oil / Gas
-    elif any(c in sym for c in ("COPPER", "BRONZE", "HG")):
-        return 0.0120 # 1.20% max SL for Copper / Bronze
+        return 0.0120  # 1.20% max SL for Gold (~$45 at $3750; clears 1H sweep wicks)
+    elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
+        return 0.0150  # 1.50% max SL for Silver / Oil / Gas / Metals
     elif "BTC" in sym:
-        return 0.0120 # 1.20% max SL for BTC
+        return 0.0160  # 1.60% max SL for BTC (~1.5x 1H ATR so swing liquidity pools aren't cramped)
     elif "ETH" in sym:
-        return 0.0150 # 1.50% max SL for ETH
+        return 0.0185  # 1.85% max SL for ETH
     elif "SOL" in sym:
-        return 0.0175 # 1.75% max SL for SOL (aligned to 4% margin risk)
+        return 0.0225  # 2.25% max SL for SOL
     else:
-        return 0.0175 # 1.75% max SL for Altcoins (aligned to 4% margin risk)
+        return 0.0225  # 2.25% max SL for Altcoins
 
 def get_min_sl_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0100
+        return 0.0110
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0050 # 0.50% min SL for Gold (protects 5M/15M/1H against micro-wick stopouts)
-    elif "XAG" in sym or "SILVER" in sym:
-        return 0.0060 # 0.60% min SL for Silver
-    elif any(c in sym for c in ("CL", "OIL", "WTI", "BRENT", "NATGAS")):
-        return 0.0060 # 0.60% min SL for Crude Oil / Gas
-    elif any(c in sym for c in ("COPPER", "BRONZE", "HG")):
-        return 0.0060 # 0.60% min SL for Copper / Bronze
+        return 0.0070  # 0.70% min SL for Gold (protects against normal $20-$26 1H intrabar sweeps)
+    elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
+        return 0.0075  # 0.75% min SL for Silver / Oil / Gas / Metals
     elif "BTC" in sym:
-        return 0.0050 # 0.50% min SL for BTC
+        return 0.0065  # 0.65% min SL for BTC
     elif "ETH" in sym:
-        return 0.0070 # 0.70% min SL for ETH
+        return 0.0080  # 0.80% min SL for ETH
     elif "SOL" in sym:
-        return 0.0100 # 1.00% min SL for SOL
+        return 0.0110  # 1.10% min SL for SOL
     else:
-        return 0.0100 # 1.00% min SL for Altcoins (avoids micro-wick stopouts)
+        return 0.0110  # 1.10% min SL for Altcoins (avoids micro-wick stopouts)
 
 
 def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, direction: str) -> float:
@@ -120,245 +112,213 @@ def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, dir
         dist = min(max(abs(ref - sl_val), ref * min_pct), ref * max_pct)
     return (ref - dist) if is_buy else (ref + dist)
 
+
+def _compute_atr_from_df(df: pd.DataFrame, entry: float) -> float:
+    """Computes latest closed ATR value from dataframe, falling back cleanly if short."""
+    if df is not None and "atr" in df.columns:
+        val = df["atr"].iloc[-2] if len(df) >= 2 and not pd.isna(df["atr"].iloc[-2]) else df["atr"].iloc[-1]
+        if not pd.isna(val) and float(val) > 0:
+            return float(val)
+    if df is not None and len(df) >= 14:
+        tr0 = abs(df["high"] - df["low"])
+        tr1 = abs(df["high"] - df["close"].shift(1))
+        tr2 = abs(df["low"] - df["close"].shift(1))
+        tr = pd.concat([tr0, tr1, tr2], axis=1).max(axis=1)
+        rolled = tr.rolling(14).mean().iloc[-1]
+        if not pd.isna(rolled) and float(rolled) > 0:
+            return float(rolled)
+    return float(entry) * 0.006 if entry and entry > 0 else 0.0
+
+
+def _collect_external_liquidity_pools(
+    df: pd.DataFrame,
+    symbol: str = "ALT/USDT",
+    tf_data: dict = None,
+    extra_levels: list = None,
+) -> tuple[list[float], list[float]]:
+    """Extracts structural Buy-Side (swing high) and Sell-Side (swing low) liquidity pools."""
+    bsl_levels: list[float] = []
+    ssl_levels: list[float] = []
+
+    if df is not None and len(df) >= 6:
+        sub = df.iloc[-49:-1] if len(df) >= 50 else df.iloc[:-1]
+        highs = sub["high"].astype(float).values
+        lows = sub["low"].astype(float).values
+        for k in range(2, len(sub) - 2):
+            if highs[k] > highs[k - 1] and highs[k] > highs[k - 2] and highs[k] > highs[k + 1] and highs[k] > highs[k + 2]:
+                bsl_levels.append(float(highs[k]))
+            if lows[k] < lows[k - 1] and lows[k] < lows[k - 2] and lows[k] < lows[k + 1] and lows[k] < lows[k + 2]:
+                ssl_levels.append(float(lows[k]))
+
+        if symbol in ["BTC/USDT", "ETH/USDT"]:
+            try:
+                t_df = sub.copy()
+                if not isinstance(t_df.index, pd.DatetimeIndex):
+                    t_df.index = pd.to_datetime(t_df.index)
+                t_df["hour"] = t_df.index.hour
+                t_df["date"] = t_df.index.date
+                asian = t_df[(t_df["hour"] >= 0) & (t_df["hour"] < 4)]
+                if not asian.empty:
+                    bsl_levels.extend(float(v) for v in asian.groupby("date")["high"].max().values)
+                    ssl_levels.extend(float(v) for v in asian.groupby("date")["low"].min().values)
+                london = t_df[(t_df["hour"] >= 7) & (t_df["hour"] < 11)]
+                if not london.empty:
+                    bsl_levels.extend(float(v) for v in london.groupby("date")["high"].max().values)
+                    ssl_levels.extend(float(v) for v in london.groupby("date")["low"].min().values)
+            except Exception:
+                pass
+
+    if tf_data is not None:
+        for t_key in ("30M", "1H"):
+            r_df = tf_data.get(t_key) if tf_data.get(t_key) is not None else tf_data.get(t_key.lower())
+            if r_df is not None and len(r_df) >= 20:
+                r_sub = r_df.iloc[-49:-1] if len(r_df) >= 50 else r_df.iloc[:-1]
+                r_highs = r_sub["high"].astype(float).values
+                r_lows = r_sub["low"].astype(float).values
+                for k in range(2, len(r_sub) - 2):
+                    if r_highs[k] > r_highs[k - 1] and r_highs[k] > r_highs[k - 2] and r_highs[k] > r_highs[k + 1] and r_highs[k] > r_highs[k + 2]:
+                        bsl_levels.append(float(r_highs[k]))
+                    if r_lows[k] < r_lows[k - 1] and r_lows[k] < r_lows[k - 2] and r_lows[k] < r_lows[k + 1] and r_lows[k] < r_lows[k + 2]:
+                        ssl_levels.append(float(r_lows[k]))
+
+    if extra_levels:
+        for lv in extra_levels:
+            try:
+                fv = float(lv)
+                if fv > 0:
+                    bsl_levels.append(fv)
+                    ssl_levels.append(fv)
+            except (TypeError, ValueError):
+                pass
+
+    return bsl_levels, ssl_levels
+
+
+def compute_atr_liquidity_sl(
+    df: pd.DataFrame,
+    signal: str,
+    entry: float,
+    default_sl: float,
+    symbol: str = "ALT/USDT",
+    tf_data: dict = None,
+    atr_override: float = None,
+    ema26_override: float = None,
+    extra_levels: list = None,
+) -> float:
+    """
+    Computes structural Stop-Loss combining:
+    1) Minimum ATR floor (1.25x ATR or asset min SL %, whichever is safer),
+    2) Recent 5-bar structural sweep + 0.35x ATR buffer,
+    3) 26 EMA invalidation + 0.35x ATR buffer, and
+    4) Nearest qualifying external Liquidity Pool (SSL for BUY, BSL for SELL) within asset risk cap.
+    Finally clamps to [get_min_sl_percent, get_sl_cap_percent] and applies Liquidation Shield.
+    """
+    from executor import enforce_sl_above_liquidation, round_price
+
+    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+    entry = float(entry or 0.0)
+    if entry <= 0:
+        return float(default_sl or 0.0)
+
+    min_pct = get_min_sl_percent(symbol)
+    max_pct = get_sl_cap_percent(symbol)
+    atr_val = float(atr_override) if (atr_override is not None and float(atr_override) > 0) else _compute_atr_from_df(df, entry)
+    atr_buf = max(0.35 * atr_val, entry * 0.0020) if atr_val > 0 else (entry * 0.0025)
+    atr_risk_floor = max(1.25 * atr_val, entry * min_pct) if atr_val > 0 else (entry * min_pct)
+
+    bsl_levels, ssl_levels = _collect_external_liquidity_pools(
+        df, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels
+    )
+
+    ema_26_val = float(ema26_override) if (ema26_override is not None and float(ema26_override) > 0) else None
+    if ema_26_val is None and df is not None and "ema_26" in df.columns and not pd.isna(df["ema_26"].iloc[-1]):
+        ema_26_val = float(df["ema_26"].iloc[-1])
+
+    if sig_u == "BUY":
+        if ema_26_val is None and default_sl and float(default_sl) < entry:
+            ema_26_val = float(default_sl)
+        lows = df.iloc[:-1]["low"].astype(float).values if (df is not None and len(df) >= 6) else []
+        recent_lows = lows[-5:] if len(lows) >= 5 else [entry * (1.0 - min_pct)]
+        sweep_sl = float(min(recent_lows)) - atr_buf
+        atr_sl = entry - atr_risk_floor
+        candidates = [sweep_sl, atr_sl]
+        if ema_26_val:
+            candidates.append(ema_26_val - atr_buf)
+
+        max_sl_floor = entry * (1.0 - max_pct)
+        valid_lp = [
+            p - atr_buf for p in ssl_levels
+            if 0 < p < (entry * 0.999) and (p - atr_buf) >= max_sl_floor * 0.998
+        ]
+        if valid_lp:
+            candidates.append(min(valid_lp))
+
+        sl = min(candidates)
+        if ema_26_val:
+            sl = min(sl, ema_26_val - atr_buf)
+        sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "BUY")
+        sl = enforce_sl_above_liquidation(symbol, entry, sl, "BUY", 10.0)
+        if round_price(symbol, sl) >= round_price(symbol, entry):
+            sl = entry * (1.0 - min_pct)
+        return sl
+
+    # SELL
+    if ema_26_val is None and default_sl and float(default_sl) > entry:
+        ema_26_val = float(default_sl)
+    highs = df.iloc[:-1]["high"].astype(float).values if (df is not None and len(df) >= 6) else []
+    recent_highs = highs[-5:] if len(highs) >= 5 else [entry * (1.0 + min_pct)]
+    sweep_sl = float(max(recent_highs)) + atr_buf
+    atr_sl = entry + atr_risk_floor
+    candidates = [sweep_sl, atr_sl]
+    if ema_26_val:
+        candidates.append(ema_26_val + atr_buf)
+
+    max_sl_ceil = entry * (1.0 + max_pct)
+    valid_lp = [
+        p + atr_buf for p in bsl_levels
+        if p > (entry * 1.001) and (p + atr_buf) <= max_sl_ceil * 1.002
+    ]
+    if valid_lp:
+        candidates.append(max(valid_lp))
+
+    sl = max(candidates)
+    if ema_26_val:
+        sl = max(sl, ema_26_val + atr_buf)
+    sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "SELL")
+    sl = enforce_sl_above_liquidation(symbol, entry, sl, "SELL", 10.0)
+    if round_price(symbol, sl) <= round_price(symbol, entry):
+        sl = entry * (1.0 + min_pct)
+    return sl
+
+
 def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = 1.5) -> tuple:
     """
-    Finds dynamic Take-Profit Targets (TP1: target_r, TP2: 3.2R) and SL using 26 EMA structural invalidation and swing extremes.
+    Finds dynamic Take-Profit Targets (TP1: target_r, TP2: 3.2R) and SL using ATR,
+    26 EMA structural invalidation, and external swing Liquidity Pools.
     USER DIRECTIVE:
     - EMA Retests & Crossovers: exact 1.5R Target
     - 1H Breakouts & Breakdowns: exact 2.2R Target
     Returns (sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2))
     """
-    import numpy as np
-    
-    sl_cap_pct = get_sl_cap_percent(symbol)
-    min_sl_pct = get_min_sl_percent(symbol)
+    from executor import round_price
 
-    max_sl_dist = entry * sl_cap_pct
-    min_sl_floor = entry - max_sl_dist
+    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+    sl = compute_atr_liquidity_sl(df, sig_u, entry, default_sl, symbol=symbol, tf_data=tf_data)
+    risk = abs(entry - sl)
+    if risk == 0:
+        risk = entry * get_min_sl_percent(symbol)
 
-    if df is None or len(df) < 50:
-        sl = max(default_sl, min_sl_floor) if signal == "BUY" else min(default_sl, entry + max_sl_dist)
-        risk = abs(entry - sl)
-        if risk == 0: risk = entry * 0.01
-        from executor import round_price
-        if signal == "BUY":
-            tp1 = round_price(symbol, entry + (target_r * risk))
-        else:
-            tp1 = round_price(symbol, entry - (target_r * risk))
-        tp2 = tp1
-        return sl, (tp1, tp2), (target_r, target_r), (f"{target_r}R Target (100% Book)", f"{target_r}R Target (100% Book)")
-
-    sub = df.iloc[-100:-1] if len(df) >= 100 else df.iloc[:-1]
-    highs = sub['high'].values
-    lows = sub['low'].values
-    
-    bsl_levels = []
-    ssl_levels = []
-    
-    for k in range(2, len(sub) - 2):
-        if highs[k] > highs[k-1] and highs[k] > highs[k-2] and highs[k] > highs[k+1] and highs[k] > highs[k+2]:
-            bsl_levels.append(highs[k])
-        if lows[k] < lows[k-1] and lows[k] < lows[k-2] and lows[k] < lows[k+1] and lows[k] < lows[k+2]:
-            ssl_levels.append(lows[k])
-            
-    if symbol in ["BTC/USDT", "ETH/USDT"]:
-        try:
-            t_df = sub.copy()
-            if not isinstance(t_df.index, pd.DatetimeIndex):
-                t_df.index = pd.to_datetime(t_df.index)
-            t_df['hour'] = t_df.index.hour
-            t_df['date'] = t_df.index.date
-            
-            asian = t_df[(t_df['hour'] >= 0) & (t_df['hour'] < 4)]
-            if not asian.empty:
-                bsl_levels.extend(asian.groupby('date')['high'].max().values)
-                ssl_levels.extend(asian.groupby('date')['low'].min().values)
-                
-            london = t_df[(t_df['hour'] >= 7) & (t_df['hour'] < 11)]
-            if not london.empty:
-                bsl_levels.extend(london.groupby('date')['high'].max().values)
-                ssl_levels.extend(london.groupby('date')['low'].min().values)
-        except Exception:
-            pass
-            
-    refine_ssl = []
-    refine_bsl = []
-    internal_bsl = []
-    internal_ssl = []
-
-    # Extract Internal Range Liquidity (IRL) & External Range Liquidity (ERL) across 5M, 15M, 30M, 1H
-    if tf_data is not None:
-        for t_key in ["5M", "15M", "30M", "1H"]:
-            if t_key in tf_data and tf_data[t_key] is not None:
-                r_df = tf_data[t_key]
-                if len(r_df) >= 20:
-                    r_sub = r_df.iloc[-80:-1] if len(r_df) >= 80 else r_df.iloc[:-1]
-                    r_highs = r_sub['high'].values
-                    r_lows = r_sub['low'].values
-                    
-                    # 1-bar Internal Fractals (IRL)
-                    for k in range(1, len(r_sub) - 1):
-                        if r_highs[k] > r_highs[k-1] and r_highs[k] > r_highs[k+1]:
-                            internal_bsl.append(r_highs[k])
-                        if r_lows[k] < r_lows[k-1] and r_lows[k] < r_lows[k+1]:
-                            internal_ssl.append(r_lows[k])
-
-                    # 2-bar External Fractals (ERL)
-                    for k in range(2, len(r_sub) - 2):
-                        if r_highs[k] > r_highs[k-1] and r_highs[k] > r_highs[k-2] and r_highs[k] > r_highs[k+1] and r_highs[k] > r_highs[k+2]:
-                            refine_bsl.append(r_highs[k])
-                        if r_lows[k] < r_lows[k-1] and r_lows[k] < r_lows[k-2] and r_lows[k] < r_lows[k+1] and r_lows[k] < r_lows[k+2]:
-                            refine_ssl.append(r_lows[k])
-
-    if signal == "BUY":
-        # ATR-Based Dynamic Stop-Loss (1.5x ATR below entry)
-        atr_val = 0.0
-        if df is not None and 'atr' in df.columns:
-            atr_val = float(df['atr'].iloc[-1]) if not pd.isna(df['atr'].iloc[-1]) else 0.0
-        elif df is not None and len(df) >= 14:
-            tr0 = abs(df['high'] - df['low'])
-            tr1 = abs(df['high'] - df['close'].shift(1))
-            tr2 = abs(df['low'] - df['close'].shift(1))
-            tr = pd.concat([tr0, tr1, tr2], axis=1).max(axis=1)
-            atr_val = float(tr.rolling(14).mean().iloc[-1]) if not pd.isna(tr.rolling(14).mean().iloc[-1]) else (entry * 0.005)
-        
-        # ── 26 EMA DYNAMIC BASELINE + STRUCTURAL SWEEP SL WITH 0.25*ATR BUFFER ──
-        recent_lows = lows[-5:] if len(lows) >= 5 else [entry * 0.99]
-        sweep_low = float(np.min(recent_lows))
-        sweep_sl = sweep_low - (0.25 * atr_val) if atr_val > 0 else (sweep_low * 0.9975)
-
-        # 26 EMA Protection: SL must sit strictly BELOW 26 EMA with 0.25*ATR buffer
-        ema_26_val = None
-        if df is not None and 'ema_26' in df.columns and not pd.isna(df['ema_26'].iloc[-1]):
-            ema_26_val = float(df['ema_26'].iloc[-1])
-        elif default_sl and default_sl < entry:
-            ema_26_val = default_sl
-
-        if ema_26_val:
-            ema_sl = ema_26_val - (0.25 * atr_val) if atr_val > 0 else (ema_26_val * 0.9975)
-            # Guarantee SL is below both recent swing and 26 EMA baseline
-            candidate_sl = min(sweep_sl, ema_sl)
-        else:
-            candidate_sl = sweep_sl
-
-        # Enforce Minimum Stop-Loss Floor (protects against micro-wick noise / spread stopouts)
-        min_sl_dist_floor = entry * (1.0 - min_sl_pct)
-        sl = min(candidate_sl, min_sl_dist_floor)
-
-        sym_u = str(symbol or "").upper()
-        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
-            sl = min(sl, entry - atr_val)
-
-        if sl >= entry: sl = np.min(lows[-5:]) * 0.998
-        
-        # STRUCTURAL INVALIDATION GUARANTEE:
-        # A LONG SL must sit strictly BELOW 26 EMA with 0.25*ATR buffer,
-        # BUT MUST NEVER exceed max account risk cap (min_sl_floor)!
-        if ema_26_val:
-            ema_sl_bound = ema_26_val - (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
-            sl = min(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
-        sl = max(sl, min_sl_floor)
-        if sl >= entry:
-            sl = entry * 0.990
-
-        # Post-rounding strict SL direction & Liquidation Shield guarantee
-        from executor import round_price, enforce_sl_above_liquidation
-        sl = enforce_sl_above_liquidation(symbol, entry, sl, "BUY", 10.0)
-        clean_e = round_price(symbol, entry)
-        if round_price(symbol, sl) >= clean_e:
-            sl = entry * 0.990
-        
-        risk = abs(entry - sl)
-        if risk == 0: risk = entry * 0.01
-        
-        # USER DIRECTIVE: Exact target_r Take Profit as per SL (1.5R for EMA Retest/Crossover, 2.2R for Breakout/Breakdown)
-        from executor import round_price
+    if sig_u == "BUY":
         clean_tp1 = round_price(symbol, entry + (target_r * risk))
-        clean_tp2 = clean_tp1
-        
-        lbl1 = f"{target_r} R:R Target (100% Book)"
-        lbl2 = lbl1
-
-        rr1 = round(abs(clean_tp1 - entry) / risk, 2)
-        rr2 = rr1
-
-        return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
-
-    else: # SELL
-        # ATR-Based Dynamic Stop-Loss (1.5x ATR above entry)
-        atr_val = 0.0
-        if df is not None and 'atr' in df.columns:
-            atr_val = float(df['atr'].iloc[-1]) if not pd.isna(df['atr'].iloc[-1]) else 0.0
-        elif df is not None and len(df) >= 14:
-            tr0 = abs(df['high'] - df['low'])
-            tr1 = abs(df['high'] - df['close'].shift(1))
-            tr2 = abs(df['low'] - df['close'].shift(1))
-            tr = pd.concat([tr0, tr1, tr2], axis=1).max(axis=1)
-            atr_val = float(tr.rolling(14).mean().iloc[-1]) if not pd.isna(tr.rolling(14).mean().iloc[-1]) else (entry * 0.005)
-
-        # ── 26 EMA DYNAMIC BASELINE + STRUCTURAL SWEEP SL WITH 0.25*ATR BUFFER ──
-        recent_highs = highs[-5:] if len(highs) >= 5 else [entry * 1.01]
-        sweep_high = float(np.max(recent_highs))
-        sweep_sl = sweep_high + (0.25 * atr_val) if atr_val > 0 else (sweep_high * 1.0025)
-
-        # 26 EMA Protection: SL must sit strictly ABOVE 26 EMA with 0.25*ATR buffer
-        ema_26_val = None
-        if df is not None and 'ema_26' in df.columns and not pd.isna(df['ema_26'].iloc[-1]):
-            ema_26_val = float(df['ema_26'].iloc[-1])
-        elif default_sl and default_sl > entry:
-            ema_26_val = default_sl
-
-        if ema_26_val:
-            ema_sl = ema_26_val + (0.25 * atr_val) if atr_val > 0 else (ema_26_val * 1.0025)
-            # Guarantee SL is above both recent swing and 26 EMA baseline
-            candidate_sl = max(sweep_sl, ema_sl)
-        else:
-            candidate_sl = sweep_sl
-
-        # Enforce Minimum Stop-Loss Ceiling (protects against micro-wick noise / spread stopouts)
-        max_sl_dist_ceiling = entry * (1.0 + min_sl_pct)
-        sl = max(candidate_sl, max_sl_dist_ceiling)
-
-        sym_u = str(symbol or "").upper()
-        if ("XAU" in sym_u or "GOLD" in sym_u) and atr_val > 0:
-            sl = max(sl, entry + atr_val)
-
-        if sl <= entry: sl = np.max(highs[-5:]) * 1.002
-
-        # STRUCTURAL INVALIDATION GUARANTEE:
-        # A SHORT SL must sit strictly ABOVE 26 EMA with 0.25*ATR buffer,
-        # BUT MUST NEVER exceed max account risk cap (sl_cap_pct)!
-        if ema_26_val:
-            ema_sl_bound = ema_26_val + (0.25 * atr_val if atr_val > 0 else ema_26_val * 0.0025)
-            sl = max(sl, ema_sl_bound)
-        # HARD RISK CAP: Cap SL to max permissible risk (e.g. 2.5% max, 0.90% Gold)
-        sl = min(sl, entry * (1 + sl_cap_pct))
-        if sl <= entry:
-            sl = entry * 1.010
-
-        # Post-rounding strict SL direction & Liquidation Shield guarantee
-        from executor import round_price, enforce_sl_above_liquidation
-        sl = enforce_sl_above_liquidation(symbol, entry, sl, "SELL", 10.0)
-        clean_e = round_price(symbol, entry)
-        if round_price(symbol, sl) <= clean_e:
-            sl = entry * 1.010
-        
-        risk = abs(entry - sl)
-        if risk == 0: risk = entry * 0.01
-        
-        # USER DIRECTIVE: Exact target_r Take Profit as per SL (1.5R for EMA Retest/Crossover, 2.2R for Breakout/Breakdown)
-        from executor import round_price
+    else:
         clean_tp1 = round_price(symbol, entry - (target_r * risk))
-        clean_tp2 = clean_tp1
-        
-        lbl1 = f"{target_r} R:R Target (100% Book)"
-        lbl2 = lbl1
+    clean_tp2 = clean_tp1
 
-        rr1 = round(abs(entry - clean_tp1) / risk, 2)
-        rr2 = rr1
-
-        return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
+    lbl1 = f"{target_r} R:R Target (100% Book)"
+    lbl2 = lbl1
+    rr1 = round(abs(clean_tp1 - entry) / risk, 2)
+    rr2 = rr1
+    return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
 
 def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict = None) -> list:
     """

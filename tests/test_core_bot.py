@@ -295,7 +295,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             {"symbol": "BTCUSDT", "positionId": "p_btc", "createdAt": now_ms, "quantity": "0.1", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "102.6"},
         ])
         acc1.get_open_orders = AsyncMock(return_value=[
-            {"symbol": "SOLUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "98.0"},
+            {"symbol": "SOLUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "96.0"},
             {"symbol": "SOLUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "103.0"},
             {"symbol": "ETHUSDT", "subType": "STOP_LOSS", "type": "STOP_MARKET", "stopLossPrice": "1960.0"},
             {"symbol": "ETHUSDT", "placeType": "POSITION", "type": "LIMIT", "price": "2060.0"},
@@ -325,7 +325,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             await multi.sync_accounts_fill_parity(MagicMock())
         acc2.execute_signal_trade.assert_awaited_once()
         self.assertEqual(acc2.execute_signal_trade.call_args[0][1], "SOLUSDT")
-        self.assertAlmostEqual(acc2.execute_signal_trade.call_args[0][4], round(100.2501 * (1.0 - 0.0175), 4), places=4)
+        self.assertAlmostEqual(acc2.execute_signal_trade.call_args[0][4], round(100.2501 * (1.0 - 0.0225), 4), places=4)
 
         # 3. Fill parity MUST block Account 2 when Account 2 is already at 5/5 directional risk slots
         acc2.execute_signal_trade.reset_mock()
@@ -375,7 +375,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
             self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
 
-            # A win in between resets consecutive_sl_count to 0 so 5 non-consecutive daily SLs do NOT pause!
+            # A genuine TP win resets consecutive_sl_count to 0 so non-consecutive SLs do NOT pause!
             st.record_trade_result(False, "LINK/USDT")
             self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
             self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
@@ -383,34 +383,34 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             # 3 more SLs in a row after the win = 5 total daily SLs, but streak is 3 -> NO PAUSE
             st.record_trade_result(True, "SOL/USDT")
             st.record_trade_result(True, "XRP/USDT")
-            trig3, cb3 = st.record_trade_result(True, "DOGE/USDT", pause_minutes=60, max_consecutive_sl=5)
+            trig3, cb3 = st.record_trade_result(True, "DOGE/USDT", pause_minutes=120, max_consecutive_sl=5)
             self.assertFalse(trig3)
             self.assertEqual(cb3["total_sl_today"], 5)
             self.assertEqual(cb3["consecutive_sl_count"], 3)
             self.assertEqual(float(cb3.get("paused_until") or 0.0), 0.0)
 
-            # 4th and 5th continuous (consecutive) SLs -> triggers 1-hour (60m) pause
-            trig4, _ = st.record_trade_result(True, "AVAX/USDT", pause_minutes=60, max_consecutive_sl=5)
+            # 4th and 5th continuous (consecutive) SLs/BEs -> triggers 2-hour (120m) pause
+            trig4, _ = st.record_trade_result(True, "AVAX/USDT", pause_minutes=120, max_consecutive_sl=5)
             self.assertFalse(trig4)
-            trig5, cb5 = st.record_trade_result(True, "TON/USDT", pause_minutes=60, max_consecutive_sl=5)
+            trig5, cb5 = st.record_trade_result(True, "TON/USDT", pause_minutes=120, max_consecutive_sl=5)
             self.assertTrue(trig5)
             self.assertEqual(cb5["consecutive_sl_count"], 5)
             self.assertEqual(cb5["total_sl_today"], 7)
             now_chk = _t_cb.time()
-            self.assertGreaterEqual(cb5["paused_until"], now_chk + 3500)
-            self.assertLessEqual(cb5["paused_until"], now_chk + 3660)
+            self.assertGreaterEqual(cb5["paused_until"], now_chk + 7100)
+            self.assertLessEqual(cb5["paused_until"], now_chk + 7260)
 
-            # Verify alert formatting mentions 5 Consecutive SLs and 1 Hour (60 min) pause
+            # Verify alert formatting mentions 5 Consecutive SLs and 2 Hours (120 min) pause
             with patch("telegram_bot.send_text_alert", new_callable=AsyncMock) as m_send:
-                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "TONUSDT")
+                await tb.send_circuit_breaker_alert(cb5["paused_until"], cb5["consecutive_sl_count"], "TONUSDT", pause_minutes=120)
                 sent_msg = m_send.call_args[0][0]
                 self.assertIn("5 Consecutive Stop Losses Hit!", sent_msg)
-                self.assertIn("1 HOUR (60 MIN)", sent_msg)
+                self.assertIn("2 HOURS (120 MIN)", sent_msg)
                 self.assertNotIn("REST OF TODAY", sent_msg)
                 self.assertNotIn("12:00 AM IST", sent_msg)
 
             # 6th SL while already paused must NOT re-trigger duplicate alert or raise consecutive streak
-            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", pause_minutes=60, max_consecutive_sl=5)
+            trig6, cb6 = st.record_trade_result(True, "ADA/USDT", pause_minutes=120, max_consecutive_sl=5)
             self.assertFalse(trig6)
             self.assertEqual(cb6["consecutive_sl_count"], 5)
 
@@ -561,17 +561,19 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ok_ob, _ = mc.is_btc_safe_for_altcoins("BUY", "ETH/USDT")
         self.assertFalse(ok_ob)
 
-        # 2. Gold min SL (0.50%), cap (0.90%), and 1.0x ATR floor
-        self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0050)
-        self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0090)
-        self.assertEqual(ind.get_min_sl_percent("SOL/USDT"), 0.0100)
-        self.assertEqual(ind.get_sl_cap_percent("SOL/USDT"), 0.0175)
-        self.assertEqual(ind.get_min_sl_percent("ETH/USDT"), 0.0070)
-        self.assertEqual(ind.get_sl_cap_percent("ETH/USDT"), 0.0150)
-        self.assertEqual(ind.get_min_sl_percent("CL/USDT"), 0.0060)
-        self.assertEqual(ind.get_sl_cap_percent("CL/USDT"), 0.0120)
-        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("XAU/USDT", 3600.0, 3595.0, "BUY"), 3600.0 * 0.995, places=4)
-        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("SOL/USDT", 100.0, 97.0, "BUY"), 98.25, places=4)
+        # 2. Wider ATR & Liquidity-Pool SL caps/floors + clamp helper
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0070)
+        self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0120)
+        self.assertEqual(ind.get_min_sl_percent("BTC/USDT"), 0.0065)
+        self.assertEqual(ind.get_sl_cap_percent("BTC/USDT"), 0.0160)
+        self.assertEqual(ind.get_min_sl_percent("SOL/USDT"), 0.0110)
+        self.assertEqual(ind.get_sl_cap_percent("SOL/USDT"), 0.0225)
+        self.assertEqual(ind.get_min_sl_percent("ETH/USDT"), 0.0080)
+        self.assertEqual(ind.get_sl_cap_percent("ETH/USDT"), 0.0185)
+        self.assertEqual(ind.get_min_sl_percent("CL/USDT"), 0.0075)
+        self.assertEqual(ind.get_sl_cap_percent("CL/USDT"), 0.0150)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("XAU/USDT", 3600.0, 3595.0, "BUY"), 3600.0 * 0.993, places=4)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("SOL/USDT", 100.0, 97.0, "BUY"), 97.75, places=4)
         gold_idx = pd.date_range("2026-12-01 00:00", periods=60, freq="1h", tz="UTC")
         gold_df = pd.DataFrame({
             "open": [3635.0] * 60, "high": [3641.0] * 60, "low": [3632.0] * 60,
@@ -581,15 +583,26 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         sl_gold_sell, _, _, _ = ind.find_liquidity_pool_targets(
             gold_df, "SELL", 3636.86, 3638.0, symbol="XAU/USDT"
         )
-        # 1.0x ATR (24.0 -> 0.66%) exceeds 0.50% floor and stays under 0.90% cap
-        self.assertGreaterEqual(sl_gold_sell, 3636.86 + 24.0 - 1e-6)
-        self.assertLessEqual(sl_gold_sell, 3636.86 * 1.009 + 1e-6)
+        # 1.25x ATR (30.0 -> 0.82%) exceeds 0.70% floor and stays under 1.20% cap
+        self.assertGreaterEqual(sl_gold_sell, 3636.86 + 30.0 - 1e-6)
+        self.assertLessEqual(sl_gold_sell, 3636.86 * 1.012 + 1e-6)
 
         sl_gold_buy, _, _, _ = ind.find_liquidity_pool_targets(
             gold_df, "BUY", 3636.86, 3635.0, symbol="XAU/USDT"
         )
-        self.assertLessEqual(sl_gold_buy, 3636.86 - 24.0 + 1e-6)
-        self.assertGreaterEqual(sl_gold_buy, 3636.86 * 0.991 - 1e-6)
+        self.assertLessEqual(sl_gold_buy, 3636.86 - 30.0 + 1e-6)
+        self.assertGreaterEqual(sl_gold_buy, 3636.86 * 0.988 - 1e-6)
+
+        # BTC SELL clears a recent 1H BSL swing-high liquidity pool (101.10) + 0.35x ATR instead of sitting underneath it
+        btc_lp_df = pd.DataFrame({
+            "open": [100.0] * 60, "high": [100.2] * 60, "low": [99.6] * 60,
+            "close": [100.0] * 60, "volume": [1000.0] * 60,
+            "ema_9": [99.9] * 60, "ema_26": [100.0] * 60, "atr": [0.8] * 60,
+        }, index=gold_idx)
+        btc_lp_df.iloc[35, btc_lp_df.columns.get_loc("high")] = 101.10
+        sl_btc_lp, _, _, _ = ind.find_liquidity_pool_targets(btc_lp_df, "SELL", 100.0, 100.2, symbol="BTC/USDT")
+        self.assertGreater(sl_btc_lp, 101.10)
+        self.assertLessEqual(sl_btc_lp, 101.60 + 1e-6)
 
         # 3. Universal ADX >= 20 in analyze_crossovers (overrides stale config ADX_THRESHOLD=15.0)
         cross_df = pd.DataFrame({
@@ -641,7 +654,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any("Weak Trend ADX 16.5 < 20.0" in m for m in log_pb))
                 mq2.assert_not_awaited()
 
-            # Gold 1H retest skips lagging 4H block when ADX >= 20 and elapsed >= 40m
+            # Gold 1H retest now strictly enforces 4H trend alignment (opposing bearish 4H blocked; aligned bullish 4H allowed)
             df_gold_pb = df_cl_pb.copy()
             df_gold_pb["adx"] = 28.0
             with patch("config.is_weekend_analysis_blocked", return_value=False), \
@@ -656,7 +669,20 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                  patch("pullback_tracker.is_already_sent", return_value=False), \
                  patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq3:
                 await pt.check_symbol_pullbacks("XAU/USDT", {"1H": df_gold_pb, "4H": df_gold_pb})
-                mq3.assert_awaited_once()
+                mq3.assert_not_awaited()
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("pullback_tracker._compute_indicators", return_value=df_gold_pb), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("market_cache.is_btc_safe_for_altcoins", return_value=(True, "OK")), \
+                 patch("pullback_tracker.get_macro_structure", return_value="HL"), \
+                 patch("pullback_tracker.get_crossover_context", return_value=(5, 83.5, "10:00")), \
+                 patch("pullback_tracker.get_trend_state", return_value="bullish"), \
+                 patch("pullback_tracker.is_same_level_retest", return_value=False), \
+                 patch("pullback_tracker.is_already_sent", return_value=False), \
+                 patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=False) as mq4:
+                await pt.check_symbol_pullbacks("XAU/USDT", {"1H": df_gold_pb, "4H": df_gold_pb})
+                mq4.assert_awaited_once()
         finally:
             pt.logger.removeHandler(h2)
             pt.logger.setLevel(old_l2)
@@ -3799,6 +3825,83 @@ class TestSharkContractPrecisionAndUnsupportedGuard(unittest.IsolatedAsyncioTest
             self.assertEqual(sl_calls[1]["stopLossPrice"], 4.1)
         finally:
             ex_mod.clear_shark_contract_caches()
+
+
+class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
+    async def test_separate_crypto_5_commodity_2_slots_be_breaker_120m_and_post_sl_cooldown(self):
+        import executor as ex_mod
+        import state as st
+
+        ex = ex_mod.SharkExchangeExecutor("Main", "key_123456", "sec_123456", "http://127.0.0.1")
+        ex.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "BTCUSDT", "quantity": "0.1", "positionType": "SHORT", "entryPrice": "47000"},
+            {"symbol": "ETHUSDT", "quantity": "1.0", "positionType": "SHORT", "entryPrice": "1420"},
+            {"symbol": "SOLUSDT", "quantity": "5.0", "positionType": "SHORT", "entryPrice": "60"},
+            {"symbol": "UNIUSDT", "quantity": "50", "positionType": "SHORT", "entryPrice": "3.8"},
+            {"symbol": "XAUUSDT", "quantity": "0.1", "positionType": "SHORT", "entryPrice": "3780"},
+            {"symbol": "CLUSDT", "quantity": "2.0", "positionType": "SHORT", "entryPrice": "82"},
+        ])
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "TAOUSDT", "placeType": "ORDER_FORM", "type": "LIMIT", "side": "SELL", "reduceOnly": False},
+        ])
+
+        # Crypto bucket has 5 SHORT (4 positions + 1 resting order) -> 6th crypto blocked, commodities excluded!
+        c_slot = await ex.get_directional_risk_slots(MagicMock(), signal="SELL", max_at_risk=5, symbol="LINK/USDT")
+        self.assertFalse(c_slot["allowed"])
+        self.assertEqual(c_slot["at_risk_count"], 5)
+
+        # Commodity bucket has 2 SHORT (XAU + CL) -> 3rd commodity blocked at 2/2; freeing 1 allows commodity even with 5/5 crypto
+        m_slot = await ex.get_directional_risk_slots(MagicMock(), signal="SELL", max_at_risk=2, symbol="NATGAS/USDT")
+        self.assertFalse(m_slot["allowed"])
+        self.assertEqual(m_slot["at_risk_count"], 2)
+
+        ex.get_open_positions = AsyncMock(return_value=[
+            {"symbol": "BTCUSDT", "quantity": "0.1", "positionType": "SHORT", "entryPrice": "47000"},
+            {"symbol": "ETHUSDT", "quantity": "1.0", "positionType": "SHORT", "entryPrice": "1420"},
+            {"symbol": "SOLUSDT", "quantity": "5.0", "positionType": "SHORT", "entryPrice": "60"},
+            {"symbol": "UNIUSDT", "quantity": "50", "positionType": "SHORT", "entryPrice": "3.8"},
+            {"symbol": "XAUUSDT", "quantity": "0.1", "positionType": "SHORT", "entryPrice": "3780"},
+        ])
+        m_slot_ok = await ex.get_directional_risk_slots(MagicMock(), signal="SELL", max_at_risk=2, symbol="CLUSDT")
+        self.assertTrue(m_slot_ok["allowed"])
+        self.assertEqual(m_slot_ok["at_risk_count"], 1)
+
+        # BE exit counts in circuit breaker without resetting; only genuine TP win resets; 5 consecutive -> 120m
+        mem = {}
+        with patch("state._load", side_effect=lambda: mem), \
+             patch("state._save", side_effect=lambda d: mem.update(d)):
+            st.record_trade_result(True, "BTC/USDT")
+            st.record_trade_result(True, "ETH/USDT")
+            st.record_trade_result(True, "SOL/USDT")
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 3)
+            self.assertEqual(st.get_circuit_breaker_status()["total_tp_today"], 0)
+
+            st.record_trade_result(False, "CL/USDT")
+            self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 0)
+            self.assertEqual(st.get_circuit_breaker_status()["total_tp_today"], 1)
+
+            st.set_post_sl_cooldown("UNI/USDT", "SELL")
+            check_elig = _extract_eligibility_fn()
+            base = {
+                "symbol": "UNI/USDT", "signal": "SELL", "aligned_count": 4, "rsi": 45.0,
+                "adx": 28.0, "volume": 1500.0, "volume_sma": 1000.0, "macd_line": -0.2,
+                "macd_signal_val": -0.1, "body_ratio": 0.6, "tf_label": "1H",
+                "cross_type": "EMA 26 Resistance Retest", "is_retest": True,
+            }
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("config.is_allowed_trading_asset", return_value=True), \
+                 patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.01}):
+                ok_same, r_same = await check_elig(dict(base))
+                self.assertFalse(ok_same)
+                self.assertIn("Post-SL 3h Cooldown", r_same)
+
+                ok_flip, _ = await check_elig(dict(base, signal="BUY", macd_line=0.2, macd_signal_val=0.1))
+                self.assertTrue(ok_flip)
+
+                t5_cand = dict(base, is_t5_bottom_long=True, min_1d_rsi_48h=28.0, daily_rsi=31.0, has_taker_data=True, delta_pct=2.0)
+                ok_t5, _ = await check_elig(t5_cand)
+                self.assertTrue(ok_t5)
 
 
 if __name__ == "__main__":

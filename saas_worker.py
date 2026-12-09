@@ -296,12 +296,14 @@ async def dispatch_candidate_batch(
                 results_summary.append({"symbol": sym, "status": "skipped", "reason": cap_reason})
                 continue
 
-        slot_cap = 2 if ((is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
+        is_comm_slot = is_commodity_symbol(sym)
+        slot_cap = 2 if (is_comm_slot or (is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
         slot_info = await executor.get_directional_risk_slots(
             session,
             signal=sig,
             max_at_risk=slot_cap,
             batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+            symbol=sym,
         )
         blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
         if is_same_dir_continuation and blocked_acc_names:
