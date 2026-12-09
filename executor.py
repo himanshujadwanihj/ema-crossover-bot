@@ -1041,7 +1041,7 @@ class SharkExchangeExecutor:
                 floored = math.floor(q_src * scale) / scale
                 payload["quantity"] = int(floored) if q_dec == 0 else round(floored, int(q_dec))
             else:
-                payload["quantity"] = round_coin_qty(clean_sym, q_src, price=float(payload.get("price") or 0))
+                payload["quantity"] = round_coin_qty(clean_sym, q_src, price=float(payload.get("price") or raw_entry or 0))
 
         logger.warning(
             f"🔄 Retrying {clean_sym} order with Shark precision cap (price={payload.get('price')}, "
@@ -1407,7 +1407,8 @@ class SharkExchangeExecutor:
         pos_obj: dict,
         entry: float,
         sl: float,
-        tp1: float
+        tp1: float,
+        preserve_tp: bool = False,
     ) -> bool:
         """
         TREND CONTINUATION TRAIL ENGINE (User Directive):
@@ -1523,12 +1524,13 @@ class SharkExchangeExecutor:
             # - For SELL: new TP <= current_tp * 0.998 (extends target downwards into trend)
             # - If TP is missing (current_tp == 0), restore it immediately.
             is_better_tp = False
-            if current_tp == 0:
-                is_better_tp = True
-            elif sig_dir == "BUY" and clean_new_tp >= current_tp * 1.002:
-                is_better_tp = True
-            elif sig_dir == "SELL" and clean_new_tp <= current_tp * 0.998:
-                is_better_tp = True
+            if not preserve_tp:
+                if current_tp == 0:
+                    is_better_tp = True
+                elif sig_dir == "BUY" and clean_new_tp >= current_tp * 1.002:
+                    is_better_tp = True
+                elif sig_dir == "SELL" and clean_new_tp <= current_tp * 0.998:
+                    is_better_tp = True
 
             if is_better_tp:
                 logger.info(f"🔄 CONTINUATION TRAIL TP: {clean_sym} [{sig_dir}] TP {current_tp} → {clean_new_tp}")
@@ -1678,6 +1680,7 @@ class SharkExchangeExecutor:
         allow_during_maintenance: bool = False,
         force_market: bool = False,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
     ) -> dict:
         if self._exec_lock is None:
             self._exec_lock = asyncio.Lock()
@@ -1688,6 +1691,7 @@ class SharkExchangeExecutor:
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
                 is_choppy=is_choppy,
+                preserve_tp=preserve_tp,
             )
             return res
 
@@ -1706,6 +1710,7 @@ class SharkExchangeExecutor:
         allow_during_maintenance: bool = False,
         force_market: bool = False,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -1780,7 +1785,9 @@ class SharkExchangeExecutor:
                     if pos_dir == sig_dir:
                         # USER DIRECTIVE: Same coin continuation trade -> Trail SL and Trail TP forward!
                         logger.info(f"🔄 SAME COIN CONTINUATION: {clean_sym} [{sig_dir}]. Trailing open position SL and TP forward!")
-                        await self.trail_position_on_new_signal(session, clean_sym, sig_dir, active_pos, entry, sl, tp1)
+                        await self.trail_position_on_new_signal(
+                            session, clean_sym, sig_dir, active_pos, entry, sl, tp1, preserve_tp=preserve_tp
+                        )
                         return {"status": "trailed", "reason": f"Trailed active {clean_sym} position on trend continuation signal"}
                     else:
                         logger.info(f"Opposite signal {sig_dir} for active {pos_dir} position on {clean_sym}. Shielding active trade.")
@@ -1904,15 +1911,26 @@ class SharkExchangeExecutor:
             self._last_order_placed_at = time.monotonic()
             self._reset_symbol_locks(clean_sym)
             self._session_active_symbols[clean_sym] = time.time()
-            self._pending_entry_orders[clean_sym] = {
-                "clientOrderId": actual_cid,
-                "orderId": order_id,
-                "placed_at": time.time(),
-                "symbol": clean_sym,
-                "price": clean_entry,
-                "side": side,
-                "qty": total_qty
-            }
+            if not force_market:
+                self._pending_entry_orders[clean_sym] = {
+                    "clientOrderId": actual_cid,
+                    "orderId": order_id,
+                    "placed_at": time.time(),
+                    "symbol": clean_sym,
+                    "price": clean_entry,
+                    "side": side,
+                    "qty": total_qty
+                }
+            else:
+                # MARKET entry fills immediately; attach resting cap TP right away (monitor remains backup).
+                try:
+                    await asyncio.sleep(0.35)
+                    await self.place_tp_limits(
+                        session, clean_sym, side, clean_entry, clean_tp1, clean_tp2, clean_tp3,
+                        initial_sl=clean_sl, adx=adx,
+                    )
+                except Exception as e_mkt_tp:
+                    logger.debug(f"Immediate MARKET TP placement fallback for {clean_sym}: {e_mkt_tp}")
             logger.info(f"STRICT SLOT RESERVED: {clean_sym} added to local active slots set (Total active: {len(self._session_active_symbols)})")
 
             risk_step_est = abs(clean_entry - clean_sl) if (clean_entry and clean_sl and clean_entry != clean_sl) else (clean_entry * 0.015)
@@ -1924,17 +1942,24 @@ class SharkExchangeExecutor:
                 try:
                     bal_summary = await self.get_wallet_balance_summary(session)
                     bal_block = f"\n\n{bal_summary}" if bal_summary else ""
+                    hdr_exec = "MARKET ORDER EXECUTED" if force_market else "LIMIT ORDER PLACED"
+                    ent_lbl = "Entry Market (~)" if force_market else "Entry Limit"
+                    st_exec = (
+                        f"Status: MARKET order executed. {r_label} Runner Cap TP armed."
+                        if force_market
+                        else f"Status: Entry limit resting on order book. {r_label} Maker Limit TP armed."
+                    )
                     exec_card = (
-                        f"🦈 <b>REAL LIVE TRADE: LIMIT ORDER PLACED (SHARK EXCHANGE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🦈 <b>REAL LIVE TRADE: {hdr_exec} (SHARK EXCHANGE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                         f"<b>Asset:</b> {clean_sym} [{side}]\n"
-                        f"<b>Entry Limit:</b> {format_price(clean_entry)}\n"
+                        f"<b>{ent_lbl}:</b> {format_price(clean_entry)}\n"
                         f"<b>Position Qty:</b> {total_qty}\n"
                         f"<b>Margin Used:</b> ₹{actual_margin_inr:,.0f} INR (~${margin_usdt:.2f} USDT)\n"
                         f"<b>Leverage:</b> {self.leverage}x Fixed\n"
                         f"<b>Notional:</b> ~${notional_usdt:.2f} USDT\n\n"
                         f"🎯 <b>Take-Profit Target ({r_label}):</b> {format_price(clean_tp1)} (100% Full Booking)\n"
                         f"🛡️ <b>Stop-Loss Limit:</b> {format_price(clean_sl)}{bal_block}\n\n"
-                        f"<i>Status: Entry limit resting on order book. {r_label} Maker Limit TP armed.</i>"
+                        f"<i>{st_exec}</i>"
                     )
                     await self.send_alert(exec_card)
                 except Exception as e_al:
@@ -1949,6 +1974,7 @@ class SharkExchangeExecutor:
                 "symbol": clean_sym,
                 "order_id": order_id,
                 "client_order_id": actual_cid,
+                "filled_immediately": bool(force_market),
                 "total_qty": total_qty,
                 "tp1_qty": tp1_qty,
                 "tp2_qty": tp2_qty,
@@ -4338,6 +4364,7 @@ class MultiAccountExecutor:
         force_market: bool = False,
         skip_accounts: list = None,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
     ) -> dict:
         """
         Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
@@ -4373,6 +4400,7 @@ class MultiAccountExecutor:
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
                 is_choppy=is_choppy,
+                preserve_tp=preserve_tp,
             ))
             for acc in configured_accs
         ]

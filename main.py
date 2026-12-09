@@ -1341,89 +1341,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             except Exception as e_eth_sq:
                 logger.warning(f"ETH 15M tight squeeze engine error for {symbol}: {e_eth_sq}", exc_info=True)
 
-        # -- 0D. BTC-ONLY 15M-TREND + 3M-CROSSOVER FULL-TRAIL ENGINE --
-        # Backtested (PF 1.66-2.38, MaxSL<=3): 15m trend + 3m EMA9/26 + Vol>1.2x + MACD + RSI.
-        # SL = 15m 26 EMA +/- 0.35*ATR [0.65%-1.60%], B10 Early BE, +1.5R locks +1.0R & trails -0.75R.
-        btc_3m_cand = None
-        if is_btc_symbol(symbol) and (not in_crypto_shock):
-            try:
-                from indicators import evaluate_btc_3m_15m_setup
-                df_3m_btc = tf_data.get("3M") if tf_data.get("3M") is not None else tf_data.get("3m")
-                df_15m_btc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
-                df_1h_btc = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-                res_3m = evaluate_btc_3m_15m_setup(df_3m_btc, df_15m_btc, df_1h=df_1h_btc, symbol=symbol)
-                if res_3m:
-                    sig_3m = res_3m["signal"]
-                    c3_ts = res_3m["candle_ts"]
-                    u_3m_key = f"3M_BTC_SCALP_{sig_3m}_{c3_ts}"
-                    if not is_already_sent(symbol, u_3m_key, sig_3m, c3_ts):
-                        open_3m_iso = _to_utc_dt(df_3m_btc.index[-2]).isoformat()
-                        target_3m_tr = "bullish" if sig_3m == "BUY" else "bearish"
-                        aligned_3m = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_3m_tr)
-                        cross_type_3m = f"⚡ BTC 15M Trend + 3M EMA Cross (Full Trail @ 1.5R)"
-                        from telegram_bot import queue_alert
-                        q_3m_ok = await queue_alert(
-                            symbol=symbol,
-                            tf_label="3M",
-                            signal=sig_3m,
-                            entry=res_3m["entry"],
-                            sl=res_3m["sl"],
-                            tp=res_3m["tp1"],
-                            tf_states=tf_states,
-                            cross_type=cross_type_3m,
-                            candle_time=open_3m_iso,
-                            macro_struct=macro_struct,
-                            tp1=res_3m["tp1"],
-                            tp2=res_3m["tp2"],
-                            rr=res_3m["target_r"],
-                            rr1=res_3m["trail_trigger_r"],
-                            rr2=res_3m["target_r"],
-                            lbl1="1.5R Lock +1.0R",
-                            lbl2="5.0R Trail Runner Cap",
-                            tf_data=tf_data,
-                            is_special_list=(symbol in SPECIAL_LIST),
-                            rsi=res_3m["rsi"],
-                            adx=res_3m["adx"],
-                            volume=res_3m["volume"],
-                            volume_sma=res_3m["volume_sma"],
-                            macd_line=res_3m["macd_line"],
-                            macd_signal_val=res_3m["macd_signal_val"],
-                            body_ratio=res_3m["body_ratio"],
-                            is_btc_3m_scalp=True,
-                        )
-                        if q_3m_ok:
-                            mark_sent(
-                                symbol, u_3m_key, sig_3m, c3_ts,
-                                entry=res_3m["entry"], sl=res_3m["sl"], tp=res_3m["tp1"],
-                                tp1=res_3m["tp1"], tp2=res_3m["tp2"],
-                                target_r=res_3m["target_r"], auto_be_r=res_3m["auto_be_r"],
-                                entry_adx=res_3m["entry_adx_1h"], is_choppy_entry=res_3m["is_choppy_entry"],
-                                full_trail_mode=True,
-                                trail_trigger_r=res_3m["trail_trigger_r"],
-                                trail_lock_r=res_3m["trail_lock_r"],
-                                trail_gap_r=res_3m["trail_gap_r"],
-                            )
-                            btc_3m_cand = {
-                                **res_3m,
-                                "tp": res_3m["tp1"],
-                                "aligned_count": aligned_3m,
-                                "is_3_htf_aligned": aligned_3m >= 3,
-                                "is_special": (symbol in SPECIAL_LIST),
-                                "is_btc_3m_scalp": True,
-                                "force_market": True,
-                                "tf_label": "3M",
-                                "tf_states": tf_states,
-                                "unique_key": u_3m_key,
-                                "cross_type": cross_type_3m,
-                                "rr2": res_3m["target_r"],
-                            }
-                            logger.info(
-                                f"⚡ BTC 15M+3M TRIGGERED: {symbol} [{sig_3m}] @ {res_3m['entry']} "
-                                f"SL={res_3m['sl']} CapTP={res_3m['tp1']} (RSI={res_3m['rsi']:.1f}, ADX={res_3m['adx']:.1f})"
-                            )
-            except Exception as e_btc3m:
-                logger.warning(f"BTC 15m+3m engine error for {symbol}: {e_btc3m}", exc_info=True)
-
         # -- 1. EMA CROSSOVER ENGINE --
         # BUG #1 FIX: Collect ALL crossover candidates from ALL timeframes (not just the first one).
         # Previously `return cand` was inside the loop causing all 4H/1D signals to be silently dropped.
@@ -1436,8 +1353,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             all_crossover_candidates.append(rc_candidate)
         if eth_15m_sq_cand:
             all_crossover_candidates.append(eth_15m_sq_cand)
-        if btc_3m_cand:
-            all_crossover_candidates.append(btc_3m_cand)
 
         crossover_labels = [] if in_crypto_shock else ["5M", "15M", "30M", "1H", "4H", "1D", "1W"]
         for label in crossover_labels:
@@ -1666,6 +1581,97 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 all_crossover_candidates.append(cand)
                 # Continue to scan next timeframe (do NOT return early)
 
+        # -- 0D. BTC-ONLY 15M-TREND + 3M-CROSSOVER FULL-TRAIL ENGINE --
+        # Runs after standard crossover collection so same-cycle 1H/15M setups take priority without double Telegram alerts.
+        # Backtested (PF 1.66-2.38, MaxSL<=3): 15m trend + 3m EMA9/26 + Vol>1.2x + MACD + RSI.
+        # Strictly paused on Saturday/Sunday UTC/IST per "no weekend" rule.
+        if is_btc_symbol(symbol) and (not in_crypto_shock):
+            try:
+                from config import _is_sat_or_sun_utc_or_ist
+                from indicators import evaluate_btc_3m_15m_setup
+                if not _is_sat_or_sun_utc_or_ist():
+                    df_3m_btc = tf_data.get("3M") if tf_data.get("3M") is not None else tf_data.get("3m")
+                    df_15m_btc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
+                    df_1h_btc = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+                    res_3m = evaluate_btc_3m_15m_setup(df_3m_btc, df_15m_btc, df_1h=df_1h_btc, symbol=symbol)
+                    if res_3m:
+                        sig_3m = res_3m["signal"]
+                        c3_ts = res_3m["candle_ts"]
+                        u_3m_key = f"3M_BTC_SCALP_{sig_3m}_{c3_ts}"
+                        has_higher_same_dir = any(
+                            str(c.get("tf_label") or "").upper() in ("1H", "15M")
+                            and str(c.get("signal") or "").upper() == str(sig_3m).upper()
+                            for c in all_crossover_candidates
+                            if isinstance(c, dict)
+                        )
+                        if (not has_higher_same_dir) and (not is_already_sent(symbol, u_3m_key, sig_3m, c3_ts)):
+                            open_3m_iso = _to_utc_dt(df_3m_btc.index[-2]).isoformat()
+                            target_3m_tr = "bullish" if sig_3m == "BUY" else "bearish"
+                            aligned_3m = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_3m_tr)
+                            cross_type_3m = f"⚡ BTC 15M Trend + 3M EMA Cross (Full Trail @ 1.5R)"
+                            from telegram_bot import queue_alert
+                            q_3m_ok = await queue_alert(
+                                symbol=symbol,
+                                tf_label="3M",
+                                signal=sig_3m,
+                                entry=res_3m["entry"],
+                                sl=res_3m["sl"],
+                                tp=res_3m["tp1"],
+                                tf_states=tf_states,
+                                cross_type=cross_type_3m,
+                                candle_time=open_3m_iso,
+                                macro_struct=macro_struct,
+                                tp1=res_3m["tp1"],
+                                tp2=res_3m["tp2"],
+                                rr=res_3m["target_r"],
+                                rr1=res_3m["trail_trigger_r"],
+                                rr2=res_3m["target_r"],
+                                lbl1="1.5R Lock +1.0R",
+                                lbl2="5.0R Trail Runner Cap",
+                                tf_data=tf_data,
+                                is_special_list=(symbol in SPECIAL_LIST),
+                                rsi=res_3m["rsi"],
+                                adx=res_3m["adx"],
+                                volume=res_3m["volume"],
+                                volume_sma=res_3m["volume_sma"],
+                                macd_line=res_3m["macd_line"],
+                                macd_signal_val=res_3m["macd_signal_val"],
+                                body_ratio=res_3m["body_ratio"],
+                                is_btc_3m_scalp=True,
+                            )
+                            if q_3m_ok:
+                                mark_sent(
+                                    symbol, u_3m_key, sig_3m, c3_ts,
+                                    entry=res_3m["entry"], sl=res_3m["sl"], tp=res_3m["tp1"],
+                                    tp1=res_3m["tp1"], tp2=res_3m["tp2"],
+                                    target_r=res_3m["target_r"], auto_be_r=res_3m["auto_be_r"],
+                                    entry_adx=res_3m["entry_adx_1h"], is_choppy_entry=res_3m["is_choppy_entry"],
+                                    full_trail_mode=True,
+                                    trail_trigger_r=res_3m["trail_trigger_r"],
+                                    trail_lock_r=res_3m["trail_lock_r"],
+                                    trail_gap_r=res_3m["trail_gap_r"],
+                                )
+                                all_crossover_candidates.append({
+                                    **res_3m,
+                                    "tp": res_3m["tp1"],
+                                    "aligned_count": aligned_3m,
+                                    "is_3_htf_aligned": aligned_3m >= 3,
+                                    "is_special": (symbol in SPECIAL_LIST),
+                                    "is_btc_3m_scalp": True,
+                                    "force_market": True,
+                                    "tf_label": "3M",
+                                    "tf_states": tf_states,
+                                    "unique_key": u_3m_key,
+                                    "cross_type": cross_type_3m,
+                                    "rr2": res_3m["target_r"],
+                                })
+                                logger.info(
+                                    f"⚡ BTC 15M+3M TRIGGERED: {symbol} [{sig_3m}] @ {res_3m['entry']} "
+                                    f"SL={res_3m['sl']} CapTP={res_3m['tp1']} (RSI={res_3m['rsi']:.1f}, ADX={res_3m['adx']:.1f})"
+                                )
+            except Exception as e_btc3m:
+                logger.warning(f"BTC 15m+3m engine error for {symbol}: {e_btc3m}", exc_info=True)
+
         return all_crossover_candidates if all_crossover_candidates else None
     except Exception as e:
         logger.error(f"Error processing {symbol}: {e}")
@@ -1735,11 +1741,6 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
         is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and (not weekend_blocked)
 
-        async def _eval_pullbacks():
-            if not is_retest_eligible:
-                return None
-            return await check_symbol_pullbacks(symbol, tf_data, session=session)
-
         active_btc_pos_dir = None
         from config import is_btc_symbol as _is_btc_scan
         if _is_btc_scan(symbol):
@@ -1752,6 +1753,11 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
                         active_btc_pos_dir = "BUY" if _raw_bd in ("LONG", "BUY") else "SELL"
             except Exception:
                 pass
+
+        async def _eval_pullbacks():
+            if not is_retest_eligible:
+                return None
+            return await check_symbol_pullbacks(symbol, tf_data, session=session, active_btc_pos_dir=active_btc_pos_dir)
 
         radar_cand, retest_cand, crossover_cands = await asyncio.gather(
             _eval_radar(),
@@ -2733,7 +2739,7 @@ async def main_loop():
                                     if is_us_stock_token(rej_sym):
                                         st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_US_STOCK")
-                                    elif is_weekend_trading_blocked(rej_sym):
+                                    elif is_weekend_trading_blocked(rej_sym) or "weekend" in str(reason).lower():
                                         st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
                                     elif is_unsupported_shark_contract(to_shark_symbol(rej_sym)):
@@ -2893,6 +2899,7 @@ async def main_loop():
                                             aligned_count=stars,
                                             adx=cand.get("entry_adx_1h") or cand.get("adx"),
                                             force_market=bool(cand.get("force_market", False)),
+                                            preserve_tp=bool(cand.get("is_btc_3m_scalp")),
                                             skip_accounts=blocked_acc_names,
                                             is_choppy=cand.get("is_choppy_entry"),
                                         )
@@ -2912,7 +2919,13 @@ async def main_loop():
                                             batch_submitted_by_dir[cand_dir].append(sh_sym)
                                         from state import record_shark_order_state
                                         t_qty = shark_res.get("total_qty", 0)
-                                        state_key = record_shark_order_state(sym, sig, cand, t_qty)
+                                        state_key = record_shark_order_state(
+                                            sym,
+                                            sig,
+                                            cand,
+                                            t_qty,
+                                            filled_immediately=bool(shark_res.get("filled_immediately")),
+                                        )
                                         record_trade_activity_ts()
                                         reset_quiet_scan_stats()
                                         logger.info(f"Marked shark_order_placed=True for {state_key}")

@@ -133,7 +133,7 @@ def release_unfilled_cooldowns(symbol: str) -> None:
         pass
 
 
-def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -> str:
+def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, filled_immediately: bool = False) -> str:
     """
     Ensures exact state entry exists (even for promoted silent-execution candidates or previously
     cancelled orders) and records fresh shark_order_placed=True timestamps so 30m limit expiry starts now.
@@ -176,6 +176,9 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -
         prog_extra["trail_trigger_r"] = float(cand.get("trail_trigger_r") or 1.5)
         prog_extra["trail_lock_r"] = float(cand.get("trail_lock_r") or 1.0)
         prog_extra["trail_gap_r"] = float(cand.get("trail_gap_r") or 0.75)
+    if filled_immediately:
+        prog_extra["limit_filled"] = True
+        prog_extra["limit_filled_at"] = now_iso
     update_trade_progress(
         state_key,
         shark_order_placed=True,

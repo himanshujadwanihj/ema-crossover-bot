@@ -709,6 +709,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, tp_ord_1])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
              patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.5)), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
@@ -725,6 +727,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex1.get_open_orders = AsyncMock(side_effect=[[sl_ord_1, tp_ord_hit], [sl_ord_be]])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
              patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.5)), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
@@ -741,6 +745,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex2.get_open_orders = AsyncMock(side_effect=[[sl_ord_2, tp_ord_hit], [sl_ord_be]])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
              patch("indicators.get_sl_cap_percent", return_value=0.0175), \
@@ -762,6 +768,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex1.get_open_orders = AsyncMock(return_value=[eth_sl, eth_tp])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: eth_state), \
              patch("state.update_latest_shark_state", return_value=True), \
+             patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 2)), \
              patch("indicators.get_min_sl_percent", return_value=0.007), \
              patch("indicators.get_sl_cap_percent", return_value=0.015), \
@@ -779,6 +787,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, dict(tp_ord_1, price="103.3", curMarketPrice="101.38")])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: sq_state), \
              patch("state.update_latest_shark_state", return_value=True), \
+             patch("executor.is_night_maintenance_window", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
              patch("indicators.get_sl_cap_percent", return_value=0.0175), \
@@ -2208,7 +2218,10 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(cas_cands[0]["adx_1h"], 22.0)
                 self.assertGreaterEqual(cas_cands[0]["adx_15m"], 22.0)
 
-                ok_cas_elig, r_cas_elig = await check_elig(cas_cands[0])
+                with patch("config.is_night_maintenance_window", return_value=False), \
+                     patch("config.is_weekend_trading_blocked", return_value=False), \
+                     patch("config.is_allowed_trading_asset", return_value=True):
+                    ok_cas_elig, r_cas_elig = await check_elig(cas_cands[0])
                 self.assertTrue(ok_cas_elig, r_cas_elig)
 
                 # 4d) Strong individual runaway outside shock (1H ADX>=28, Vol>=2.0x, Body>=55%) also bypasses lagging 1D when 1H+4H+BTC 1H align
@@ -4093,6 +4106,83 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             await ex.sync_and_manage_live_orders(session=MagicMock())
             trailed_sl = ex.modify_stop_loss.call_args[0][3]
             self.assertAlmostEqual(trailed_sl, 101850.0, delta=5.0)
+
+    async def test_preserve_tp_for_1h_when_3m_arrives_and_force_market_instant_fill(self):
+        """Verifies 3M continuation preserves existing 1H 1.5R TP, and force_market=True attaches TP immediately."""
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "BTCUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "99000.0"},
+            {"symbol": "BTCUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "101500.0", "side": "SELL"},
+        ])
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.shark_delete = AsyncMock(return_value=(200, {}))
+        ex.shark_post = AsyncMock(return_value=(200, {}))
+        ex._tp_sl_heal_lock = {}
+
+        # Case 1: 1H trade open (TP=101500, full_trail_mode=False) and later 3M BUY arrives with preserve_tp=True
+        active_1h_pos = {"positionId": "p_1h", "symbol": "BTCUSDT", "quantity": "0.02", "entryPrice": "100000.0", "markPrice": "100700.0"}
+        mem_1h = {
+            "BTC/USDT|1H_BULL_CROSS|t1h": {
+                "shark_order_placed": True,
+                "outcome": "PENDING",
+                "direction": "BUY",
+                "full_trail_mode": False,
+                "tp1": 101500.0,
+                "initial_sl": 99000.0,
+            }
+        }
+        with patch("state._load", side_effect=lambda: mem_1h), \
+             patch("state._save", side_effect=lambda d: mem_1h.update(d)):
+            trailed = await ex.trail_position_on_new_signal(
+                MagicMock(), "BTC/USDT", "BUY", active_1h_pos,
+                entry=100600.0, sl=99400.0, tp1=105000.0, preserve_tp=True,
+            )
+            self.assertTrue(trailed)
+            ex.modify_stop_loss.assert_awaited_once()
+            ex.shark_delete.assert_not_awaited()
+
+        # Case 2: force_market=True returns filled_immediately=True, places TP immediately, and marks state limit_filled=True
+        from state import record_shark_order_state
+        ex2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex2.send_alert = AsyncMock()
+        ex2.get_wallet_balance_summary = AsyncMock(return_value="")
+        ex2._invalidate_order_caches()
+        ex2.get_open_position = AsyncMock(return_value=None)
+        ex2._last_positions_fetch_ok = True
+        ex2.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        ex2.get_available_margin_inr = AsyncMock(return_value=50000.0)
+        ex2.update_leverage = AsyncMock(return_value=True)
+        ex2.place_tp_limits = AsyncMock(return_value=True)
+        ex2.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "ord_mkt_3m", "clientOrderId": "cid_mkt_3m"}}))
+        with patch("asyncio.sleep", AsyncMock()), \
+             patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+             patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: round(float(q), 3)), \
+             patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l: sl):
+            mkt_res = await ex2.execute_signal_trade(
+                MagicMock(), "BTC/USDT", "BUY",
+                entry=100000.0, sl=99200.0, tp1=104000.0, tp2=104000.0,
+                aligned_count=1, adx=27.0, force_market=True,
+            )
+        await asyncio.gather(*list(ex2._bg_tasks), return_exceptions=True)
+        self.assertEqual(mkt_res.get("status"), "success")
+        self.assertTrue(mkt_res.get("filled_immediately"))
+        self.assertNotIn("BTCUSDT", ex2._pending_entry_orders)
+        ex2.place_tp_limits.assert_awaited_once()
+
+        mem_rec = {"BTC/USDT|3M_BTC_SCALP_BUY|t3": {"shark_order_placed": False, "outcome": "PENDING"}}
+        with patch("state._load", side_effect=lambda: mem_rec), \
+             patch("state._save", side_effect=lambda d: mem_rec.update(d)):
+            sk = record_shark_order_state(
+                "BTC/USDT", "BUY",
+                {"unique_key": "3M_BTC_SCALP_BUY", "candle_ts": "t3", "entry": 100000.0, "sl": 99200.0, "tp1": 104000.0, "tp2": 104000.0},
+                0.02, filled_immediately=True,
+            )
+            self.assertTrue(mem_rec[sk]["limit_filled"])
+            self.assertIn("limit_filled_at", mem_rec[sk])
 
 
 if __name__ == "__main__":
