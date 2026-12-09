@@ -4406,6 +4406,28 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse([x for x in (btc_res or []) if x.get("is_runaway_chase")])
 
+        import telegram_bot as tb
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        try:
+            tb.BATCH_CROSSOVERS[:] = [{
+                "symbol": "BTC/USDT", "tf_label": "3M", "signal": "BUY",
+                "entry": 100000.0, "sl": 99200.0, "tp": 104000.0,
+                "tf_states": {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"},
+                "cross_type": "⚡ BTC 15M Trend + 3M EMA Cross (Full Trail @ 1.5R)",
+                "candle_time": "2026-12-10T01:00:00+00:00", "aligned_count": 0,
+                "is_btc_3m_scalp": True,
+            }]
+            mock_send = AsyncMock()
+            with patch("telegram_bot.send_text_to_chat", mock_send), \
+                 patch("filter_bot.dispatch_filtered_alert", AsyncMock()), \
+                 patch("config.PAPER_TRADING_ENABLED", False):
+                await tb.flush_alerts()
+            sent_chats = [call.args[0] for call in mock_send.call_args_list]
+            self.assertIn("-1004463573705", sent_chats)
+            self.assertIn("-1004332146822", sent_chats)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+
 
 if __name__ == "__main__":
     unittest.main()
