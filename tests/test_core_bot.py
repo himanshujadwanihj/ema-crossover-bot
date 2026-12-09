@@ -3751,6 +3751,13 @@ class TestSharkContractPrecisionAndUnsupportedGuard(unittest.IsolatedAsyncioTest
             self.assertTrue(res_m.get("unsupported_contract"))
             self.assertEqual(len(portal_calls), 0)
 
+            check_elig_u = _extract_eligibility_fn()
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False):
+                ok_u, r_u = await check_elig_u({"symbol": "PORTAL/USDT", "signal": "BUY", "aligned_count": 4, "tf_label": "1H"})
+            self.assertFalse(ok_u)
+            self.assertIn("2303", r_u)
+
             silver_calls = []
 
             async def _silver_post(session, endpoint, payload, **kwargs):
