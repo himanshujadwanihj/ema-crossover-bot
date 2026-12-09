@@ -1032,7 +1032,8 @@ def _get_sort_key(data):
         "4H": 2, "4h": 2,
         "1H": 3, "1h": 3,
         "30M": 4, "30m": 4,
-        "15M": 5, "15m": 5
+        "15M": 5, "15m": 5,
+        "3M": 6, "3m": 6
     }
     tf_rank = tf_weight.get(data.get("tf_label"), 99)
     direction_val = 0 if data["signal"] == "BUY" else 1
@@ -1109,6 +1110,8 @@ async def flush_alerts():
         item for item in BATCH_CROSSOVERS
         if (
             (str(item.get("tf_label", "")).upper() in ["15M", "15MIN"] and (item["symbol"] in ALLOWED_15M_COINS or item.get("is_squeeze", False) or "Squeeze" in item.get("cross_type", "")))
+            or item.get("is_btc_3m_scalp", False)
+            or item.get("is_btc_continuation_trail", False)
             or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and (item.get("aligned_count", 0) >= 3 or item.get("is_1h_4h_bull_long", False)))
         )
     ]
