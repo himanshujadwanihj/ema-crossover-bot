@@ -155,17 +155,22 @@ def resolve_regime_auto_be_params(
     is_btc_or_eth_squeeze: bool = False,
     explicit_auto_be_r: float = 0.0,
     is_eth_tight_squeeze: bool = False,
+    is_full_trail: bool = False,
 ) -> tuple[float, float]:
     """
     Returns (auto_be_r, be_buffer_pct) under B10 regime rules:
-    - Choppy: +0.75R (scaled for >=2R targets) locking +0.22% Cash-in-Hand.
+    - Choppy: +0.75R (scaled for >=2R targets unless full-trail) locking +0.22% Cash-in-Hand.
     - Trending: +0.85R (1.5R), +1.20R (BTC/ETH 1H Squeeze), +1.15R (>=2.0R) locking +0.12% CTC.
     """
     if is_eth_tight_squeeze:
         return 0.0, 0.0012
+    exp_r = float(explicit_auto_be_r or 0.0)
+    if is_full_trail:
+        if is_choppy:
+            return (exp_r if exp_r > 0 else 0.75), 0.0022
+        return (exp_r if exp_r > 0 else 0.85), 0.0012
     t_r = float(target_r or 1.5)
     scale = (t_r / 1.5) if t_r > 0 else 1.0
-    exp_r = float(explicit_auto_be_r or 0.0)
     if is_choppy:
         if exp_r > 0:
             return min(exp_r, round(0.75 * scale, 2)), 0.0022
@@ -1099,3 +1104,204 @@ def evaluate_watchlist_coiling_candidate(symbol: str, df_tf, micro: dict = None,
     except Exception as e:
         logger.warning(f"Error evaluating watchlist coiling for {symbol}: {e}")
         return {"eligible": False, "reason": str(e)}
+
+
+def evaluate_btc_3m_15m_setup(
+    df_3m: pd.DataFrame,
+    df_15m: pd.DataFrame,
+    df_1h: pd.DataFrame = None,
+    *,
+    symbol: str = "BTC/USDT",
+    now_utc: datetime = None,
+    max_candle_age_secs: int = 210,
+) -> dict | None:
+    """
+    BTC-only 15m Trend + 3m EMA 9/26 Crossover Engine (backtested PF 1.66-2.38, MaxSL<=3):
+      - Alignment: Closed 15m EMA9/26 trend must match 3m crossover direction (BUY/SELL).
+      - Quality: |EMA9-EMA26|/close >= 0.012%, 3m ADX >= 20, Body >= 25%,
+        Volume > 1.2x SMA20, MACD aligned, 3m RSI in [42..62] (BUY) or [38..58] (SELL).
+      - SL: Closed 15m 26 EMA +/- 0.35 * 15m ATR, clamped within BTC [0.65%, 1.60%].
+      - Exit policy: B10 Early BE (+0.75R/+0.85R), then at +1.5R lock +1.0R & full-trail -0.75R
+        with a hard 5.0R exchange cap so runners are never cut short at 1.5R.
+    """
+    if df_3m is None or df_15m is None or len(df_3m) < 50 or len(df_15m) < 50:
+        return None
+
+    df3 = _compute_indicators(df_3m)
+    df15 = _compute_indicators(df_15m)
+
+    if max_candle_age_secs is not None:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        ts_open = pd.Timestamp(df3.index[-2])
+        if ts_open.tzinfo is None:
+            ts_open = ts_open.tz_localize("UTC")
+        else:
+            ts_open = ts_open.tz_convert("UTC")
+        age_secs = (ref_now - (ts_open.to_pydatetime() + timedelta(minutes=3))).total_seconds()
+        if age_secs < 0 or age_secs > max_candle_age_secs:
+            return None
+
+    prev3 = df3.iloc[-3]
+    curr3 = df3.iloc[-2]
+    curr15 = df15.iloc[-2]
+
+    p9, p26 = float(prev3["ema_9"]), float(prev3["ema_26"])
+    r9, r26 = float(curr3["ema_9"]), float(curr3["ema_26"])
+    e9_15, e26_15 = float(curr15["ema_9"]), float(curr15["ema_26"])
+    if any(np.isnan(v) for v in (p9, p26, r9, r26, e9_15, e26_15)):
+        return None
+
+    t15 = "bullish" if e9_15 > e26_15 else ("bearish" if e9_15 < e26_15 else "neutral")
+    if p9 <= p26 and r9 > r26 and t15 == "bullish":
+        signal = "BUY"
+    elif p9 >= p26 and r9 < r26 and t15 == "bearish":
+        signal = "SELL"
+    else:
+        return None
+
+    entry_raw = float(curr3["close"])
+    if entry_raw <= 0:
+        return None
+    if abs(r9 - r26) / entry_raw < 0.00012:
+        return None
+
+    adx3 = float(curr3.get("adx", 25.0))
+    if np.isnan(adx3):
+        adx3 = 25.0
+    if adx3 < 20.0:
+        return None
+
+    hi3, lo3, op3 = float(curr3["high"]), float(curr3["low"]), float(curr3["open"])
+    body_ratio = abs(entry_raw - op3) / max(hi3 - lo3, 1e-8)
+    if body_ratio < 0.25:
+        return None
+
+    vol3 = float(curr3.get("volume", 0.0))
+    vsma3 = float(curr3.get("vol_sma_20", 0.0))
+    if not np.isnan(vsma3) and vsma3 > 0 and vol3 <= 1.2 * vsma3:
+        return None
+
+    macd_l = float(curr3.get("macd_line", 0.0))
+    macd_s = float(curr3.get("macd_signal", 0.0))
+    if np.isnan(macd_l) or np.isnan(macd_s):
+        return None
+    if (signal == "BUY" and macd_l <= macd_s) or (signal == "SELL" and macd_l >= macd_s):
+        return None
+
+    rsi3 = float(curr3.get("rsi", 50.0))
+    if np.isnan(rsi3):
+        return None
+    if signal == "BUY" and not (42.0 <= rsi3 <= 62.0):
+        return None
+    if signal == "SELL" and not (38.0 <= rsi3 <= 58.0):
+        return None
+
+    atr15 = float(curr15.get("atr", np.nan))
+    if np.isnan(atr15) or atr15 <= 0:
+        atr15 = entry_raw * 0.003
+
+    raw_sl = (e26_15 - 0.35 * atr15) if signal == "BUY" else (e26_15 + 0.35 * atr15)
+    from executor import round_price
+    entry = round_price(symbol, entry_raw)
+    sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, signal))
+    if (signal == "BUY" and sl >= entry) or (signal == "SELL" and sl <= entry):
+        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, 0.0, signal))
+
+    risk = abs(entry - sl)
+    if risk <= 0:
+        return None
+
+    tp_15r = round_price(symbol, (entry + 1.5 * risk) if signal == "BUY" else (entry - 1.5 * risk))
+    tp_cap = round_price(symbol, (entry + 5.0 * risk) if signal == "BUY" else (entry - 5.0 * risk))
+
+    adx1h_cur = None
+    adx1h_prev = None
+    if df_1h is not None and len(df_1h) >= 3:
+        df1h = _compute_indicators(df_1h)
+        if "adx" in df1h.columns:
+            v_cur = df1h["adx"].iloc[-2]
+            v_prv = df1h["adx"].iloc[-3]
+            adx1h_cur = float(v_cur) if not pd.isna(v_cur) else None
+            adx1h_prev = float(v_prv) if not pd.isna(v_prv) else None
+    is_choppy = is_choppy_adx_regime(adx1=adx1h_cur, adx1_prev=adx1h_prev, entry_adx=adx1h_cur)
+
+    return {
+        "symbol": symbol,
+        "signal": signal,
+        "entry": entry,
+        "sl": sl,
+        "tp1": tp_cap,
+        "tp2": tp_cap,
+        "tp_trigger_15r": tp_15r,
+        "target_r": 5.0,
+        "auto_be_r": 0.75 if is_choppy else 0.85,
+        "is_choppy_entry": is_choppy,
+        "entry_adx_1h": adx1h_cur,
+        "full_trail_mode": True,
+        "trail_trigger_r": 1.5,
+        "trail_lock_r": 1.0,
+        "trail_gap_r": 0.75,
+        "rsi": rsi3,
+        "adx": adx3,
+        "volume": vol3,
+        "volume_sma": vsma3,
+        "macd_line": macd_l,
+        "macd_signal_val": macd_s,
+        "body_ratio": body_ratio,
+        "candle_ts": str(df3.index[-2]),
+    }
+
+
+def compute_full_trail_step_sl(
+    direction: str,
+    entry_price: float,
+    risk_step: float,
+    mark_price: float,
+    current_sl: float,
+    peak_r: float,
+    *,
+    trigger_r: float = 1.5,
+    lock_r: float = 1.0,
+    gap_r: float = 0.75,
+    min_mark_gap_pct: float = 0.0015,
+    already_armed: bool = False,
+) -> tuple[float | None, float, bool]:
+    """
+    Computes next monotonic SL for a 1.5R Full-Trail position:
+      - Tracks highest favorable excursion `new_peak_r`.
+      - Once `new_peak_r >= trigger_r` (or already armed), locks at least `lock_r` (+1.0R)
+        and trails at `max(lock_r, new_peak_r - gap_r)`.
+      - Clamps safely away from `mark_price` by `min_mark_gap_pct` so Shark accepts the order.
+    Returns (new_sl_or_None, new_peak_r, is_armed).
+    """
+    if entry_price <= 0 or risk_step <= 0 or mark_price <= 0:
+        return None, float(peak_r or 0.0), bool(already_armed)
+
+    is_buy = str(direction).upper() in ("BUY", "LONG")
+    prog_r = ((mark_price - entry_price) / risk_step) if is_buy else ((entry_price - mark_price) / risk_step)
+    new_peak = max(float(peak_r or 0.0), prog_r)
+    armed = bool(already_armed) or (new_peak >= float(trigger_r))
+    if not armed:
+        return None, new_peak, False
+
+    desired_r = max(float(lock_r), new_peak - float(gap_r))
+    if is_buy:
+        raw_sl = entry_price + desired_r * risk_step
+        max_safe = mark_price * (1.0 - float(min_mark_gap_pct))
+        cand_sl = min(raw_sl, max_safe)
+        if cand_sl <= entry_price:
+            return None, new_peak, True
+        if current_sl > 0 and cand_sl <= current_sl * 1.0005:
+            return None, new_peak, True
+        return cand_sl, new_peak, True
+
+    raw_sl = entry_price - desired_r * risk_step
+    min_safe = mark_price * (1.0 + float(min_mark_gap_pct))
+    cand_sl = max(raw_sl, min_safe)
+    if cand_sl >= entry_price:
+        return None, new_peak, True
+    if current_sl > 0 and cand_sl >= current_sl * 0.9995:
+        return None, new_peak, True
+    return cand_sl, new_peak, True

@@ -306,6 +306,7 @@ _USDT_COMMODITY_PERP_SYMBOLS = {
 }
 
 _BYBIT_INTERVAL_MAP = {
+    "3m": "3",
     "5m": "5",
     "15m": "15",
     "30m": "30",
@@ -764,6 +765,34 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                     except Exception:
                         continue
 
+                # Resilient Bybit Linear perpetual fallback (e.g. if Binance endpoints 451/timeout)
+                bybit_itv = _BYBIT_INTERVAL_MAP.get(interval.lower())
+                if bybit_itv:
+                    for t_sym in target_symbols:
+                        bybit_url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol={t_sym}&interval={bybit_itv}&limit={limit}"
+                        try:
+                            async with session.get(bybit_url, headers=headers, timeout=5) as resp_bb:
+                                if resp_bb.status == 200:
+                                    payload_bb = await resp_bb.json()
+                                    items_bb = ((payload_bb or {}).get("result") or {}).get("list") or []
+                                    if isinstance(items_bb, list) and len(items_bb) >= 5:
+                                        rows_bb = [
+                                            [
+                                                int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
+                                                float(x[5]), float(x[5]) * 0.5,
+                                            ]
+                                            for x in items_bb
+                                        ]
+                                        rows_bb.sort(key=lambda r: r[0])
+                                        df_bb = pd.DataFrame(rows_bb, columns=["timestamp", "open", "high", "low", "close", "volume", "taker_buy_vol"])
+                                        df_bb["timestamp"] = pd.to_datetime(df_bb["timestamp"], unit="ms", utc=True)
+                                        df_bb = df_bb.set_index("timestamp")
+                                        res_bb = df_bb.astype(float)
+                                        _set_cached_ohlcv(cache_key, res_bb, limit)
+                                        return res_bb
+                        except Exception:
+                            continue
+
                 # Check yfinance fallback for US stocks
                 yf_ticker = STOCK_YFINANCE_MAP.get(binance_symbol)
                 if yf_ticker:
@@ -799,6 +828,9 @@ async def fetch_all_timeframes_async(session: aiohttp.ClientSession, symbol: str
     intervals_to_fetch["15M"] = ("15m", OHLCV_LIMIT)
     if symbol in ["XAU/USDT", "XAUUSDT", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper():
         intervals_to_fetch["5M"] = ("5m", OHLCV_LIMIT)
+    from config import is_btc_symbol
+    if is_btc_symbol(symbol):
+        intervals_to_fetch["3M"] = ("3m", OHLCV_LIMIT)
     
     tasks = {}
     for label, (interval, limit) in intervals_to_fetch.items():

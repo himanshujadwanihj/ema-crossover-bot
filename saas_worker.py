@@ -296,16 +296,26 @@ async def dispatch_candidate_batch(
                 results_summary.append({"symbol": sym, "status": "skipped", "reason": cap_reason})
                 continue
 
+        from config import is_btc_symbol
+        if cand.get("is_btc_continuation_trail") and not is_same_dir_continuation:
+            logger.info(f"Skipping {sym} — BTC continuation trail signal skipped because open position closed.")
+            results_summary.append({"symbol": sym, "status": "skipped", "reason": "BTC continuation open position already closed"})
+            continue
         is_comm_slot = is_commodity_symbol(sym)
-        slot_cap = 2 if (is_comm_slot or (is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
-        slot_info = await executor.get_directional_risk_slots(
-            session,
-            signal=sig,
-            max_at_risk=slot_cap,
-            batch_submitted_syms=batch_submitted_by_dir[cand_dir],
-            symbol=sym,
-        )
-        blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
+        if is_btc_symbol(sym):
+            slot_cap = 999
+            slot_info = {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "reason": "OK (BTC Exempt)"}
+            blocked_acc_names = []
+        else:
+            slot_cap = 2 if (is_comm_slot or (is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
+            slot_info = await executor.get_directional_risk_slots(
+                session,
+                signal=sig,
+                max_at_risk=slot_cap,
+                batch_submitted_syms=batch_submitted_by_dir[cand_dir],
+                symbol=sym,
+            )
+            blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
         if is_same_dir_continuation and blocked_acc_names:
             filtered_blocked = []
             for b_name in blocked_acc_names:
@@ -316,7 +326,7 @@ async def dispatch_candidate_batch(
                     filtered_blocked.append(b_name)
             blocked_acc_names = filtered_blocked
         all_acc_names = {a.name for a in executor.get_all_configured_accounts()}
-        if (not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names))):
+        if (not is_btc_symbol(sym)) and ((not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names)))):
             basket_reason = slot_info["reason"]
             logger.info(f"Skipping {sym} — {basket_reason}")
             if notify_rejection_cb:
@@ -351,6 +361,7 @@ async def dispatch_candidate_batch(
                 cand["tp2"],
                 aligned_count=stars,
                 adx=cand.get("entry_adx_1h") or cand.get("adx"),
+                force_market=bool(cand.get("force_market", False)),
                 skip_accounts=blocked_acc_names,
                 is_choppy=cand.get("is_choppy_entry"),
             )

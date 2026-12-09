@@ -2315,9 +2315,11 @@ async def main_loop():
 
                                 # USER DIRECTIVE: Weekdays (Mon-Fri) BTC, ETH & Commodities can be traded!
                                 # Weekend (Saturday & Sunday): Strictly NO live execution for BTC, ETH, and Commodities!
-                                from config import is_weekend_trading_blocked
+                                from config import is_weekend_trading_blocked, is_btc_symbol, _is_sat_or_sun_utc_or_ist
                                 if is_weekend_trading_blocked(sym):
                                     return False, f"Weekend trading paused for {sym} (Sat/Sun per directive). Weekdays only."
+                                if c.get("is_btc_3m_scalp") and _is_sat_or_sun_utc_or_ist():
+                                    return False, f"Weekend trading strictly paused for BTC 3M setup (Mon-Fri only)."
 
                                 # USER DIRECTIVE: Stop US stock tokens in auto-trading (trade only crypto & commodities)
                                 from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
@@ -2446,6 +2448,24 @@ async def main_loop():
                                 # 30M Crossovers have negative expectancy in backtest (PF 0.85-0.95 vs 1H PF 1.65) -> signal only
                                 if str(c.get("tf_label", "")).upper() == "30M" or c.get("is_30m_early"):
                                     return False, "30M Crossovers restricted to Telegram signal-only (auto-execution uses 1H+ setups)."
+
+                                # BTC 15m+3m Runner & BTC Same-Direction 1H Continuation Profit-Trail
+                                if c.get("is_btc_3m_scalp"):
+                                    try:
+                                        from fetcher import fetch_futures_microstructure_async
+                                        micro_3m = await fetch_futures_microstructure_async(session, sym, signal=sig)
+                                        f_3m = float(micro_3m.get("funding_pct", 0.01))
+                                        c["funding_pct"] = f_3m
+                                        if sig == "SELL" and f_3m <= -0.040:
+                                            return False, f"BTC 3M SELL funding negative ({f_3m:+.4f}%) — Short Squeeze shield."
+                                        if sig == "BUY" and f_3m >= 0.050:
+                                            return False, f"BTC 3M BUY funding positive ({f_3m:+.4f}%) — Long Liquidation shield."
+                                    except Exception:
+                                        pass
+                                    return True, "Eligible (BTC 15m Trend + 3m EMA Cross + Full Trail @ 1.5R)"
+
+                                if c.get("is_btc_continuation_trail") and is_btc_symbol(sym):
+                                    return True, "Eligible (BTC Same-Dir 1H Continuation Profit Trail)"
 
                                 # STRICT USER DIRECTIVE: Execute 3-Star (3/4) & 4-Star (4/4) setups,
                                 # plus Option B: verified 2-Star (2/4) 1H BUY strictly when 1H + 4H are Bullish!
