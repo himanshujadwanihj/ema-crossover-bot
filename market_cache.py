@@ -1032,7 +1032,7 @@ def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]
 def candidate_priority_score(cand: dict) -> tuple:
     """
     Ranks trade candidates across conflicting engines/directions by:
-      1) Engine Priority Tier (50: T5 / Runaway Chase / ETH-Tight -> 40: Trap / 1H Squeeze -> 30: HTF Cross -> 20: Retest -> 10: 30M/Scalp)
+      1) Engine Priority Tier (50: Runaway Chase / ETH-Tight -> 40: Trap / 1H Squeeze -> 30: HTF Cross -> 25: T5 Bottom -> 20: Retest -> 10: 30M/Scalp)
       2) AI Quality Score (0-100)
       3) HTF Aligned Star Count (0-4)
       4) Risk-Reward Target
@@ -1042,12 +1042,14 @@ def candidate_priority_score(cand: dict) -> tuple:
     if not isinstance(cand, dict):
         return (0, 0, 0, 0.0, 0.0, 0)
     tf_u = str(cand.get("tf_label", "")).upper().replace("MIN", "M")
-    if cand.get("is_t5_bottom_long") or cand.get("is_runaway_chase") or cand.get("is_eth_tight_squeeze"):
+    if cand.get("is_runaway_chase") or cand.get("is_eth_tight_squeeze"):
         setup_tier = 50
-    elif cand.get("is_trap_reversal") or cand.get("is_dedicated_squeeze"):
+    elif (cand.get("is_trap_reversal") or cand.get("is_dedicated_squeeze")) and not cand.get("is_t5_bottom_long"):
         setup_tier = 40
-    elif tf_u in ("1H", "4H", "1D", "1W") and not cand.get("is_retest") and not cand.get("is_30m_early"):
+    elif tf_u in ("1H", "4H", "1D", "1W") and not cand.get("is_retest") and not cand.get("is_30m_early") and not cand.get("is_t5_bottom_long"):
         setup_tier = 30
+    elif cand.get("is_t5_bottom_long"):
+        setup_tier = 25
     elif cand.get("is_retest"):
         setup_tier = 20
     else:
