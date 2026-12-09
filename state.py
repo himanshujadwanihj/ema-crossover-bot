@@ -163,10 +163,19 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -
             limit_expire_mins=cand.get("limit_expire_mins"),
             entry_adx=entry_adx_val,
             is_choppy_entry=is_chop_entry,
+            full_trail_mode=bool(cand.get("full_trail_mode")),
+            trail_trigger_r=cand.get("trail_trigger_r", 1.5),
+            trail_lock_r=cand.get("trail_lock_r", 1.0),
+            trail_gap_r=cand.get("trail_gap_r", 0.75),
         )
     prog_extra = {"is_choppy_entry": is_chop_entry}
     if entry_adx_val is not None:
         prog_extra["entry_adx"] = entry_adx_val
+    if cand.get("full_trail_mode"):
+        prog_extra["full_trail_mode"] = True
+        prog_extra["trail_trigger_r"] = float(cand.get("trail_trigger_r") or 1.5)
+        prog_extra["trail_lock_r"] = float(cand.get("trail_lock_r") or 1.0)
+        prog_extra["trail_gap_r"] = float(cand.get("trail_gap_r") or 0.75)
     update_trade_progress(
         state_key,
         shark_order_placed=True,
@@ -372,7 +381,7 @@ def update_latest_shark_state(symbol: str, updates: dict) -> bool:
 
 
 
-def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = 1.5, auto_be_r: float = 0.0, limit_expire_mins: float = None, entry_adx: float = None, is_choppy_entry: bool = False) -> None:
+def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = 1.5, auto_be_r: float = 0.0, limit_expire_mins: float = None, entry_adx: float = None, is_choppy_entry: bool = False, full_trail_mode: bool = False, trail_trigger_r: float = 1.5, trail_lock_r: float = 1.0, trail_gap_r: float = 0.75) -> None:
     state = _load()
     key = _make_key(symbol, tf, signal, candle_ts)
     risk = abs(entry - sl) if (entry and sl) else (entry * 0.01 if entry else 1.0)
@@ -404,6 +413,12 @@ def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 
         "auto_be_r": float(auto_be_r or 0.0),
         "entry_adx": clean_entry_adx,
         "is_choppy_entry": bool(is_choppy_entry),
+        "full_trail_mode": bool(full_trail_mode),
+        "trail_trigger_r": float(trail_trigger_r or 1.5),
+        "trail_lock_r": float(trail_lock_r or 1.0),
+        "trail_gap_r": float(trail_gap_r or 0.75),
+        "full_trail_armed": False,
+        "full_trail_peak_r": 0.0,
         "limit_expire_mins": float(limit_expire_mins) if limit_expire_mins else None,
         "tp": eff_tp1,
         "tp1": eff_tp1,

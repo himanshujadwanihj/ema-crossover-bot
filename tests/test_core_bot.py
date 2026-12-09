@@ -3856,5 +3856,244 @@ class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
+    def _build_btc_dfs(self, direction="BUY", vol_mult=1.6):
+        now = datetime.now(timezone.utc).replace(second=15, microsecond=0)
+        t3_open = now - timedelta(minutes=3)
+        idx3 = pd.DatetimeIndex([t3_open - timedelta(minutes=3 * (59 - i)) for i in range(60)])
+        idx15 = pd.DatetimeIndex([t3_open - timedelta(minutes=15 * (59 - i)) for i in range(60)])
+        idx1h = pd.DatetimeIndex([t3_open - timedelta(minutes=60 * (39 - i)) for i in range(40)])
+
+        if direction == "BUY":
+            # Gentle dip then sharp acceleration up so EMA9 crosses EMA26 freshly on iloc[-2]
+            c3 = [100200.0 - 10.0 * i for i in range(42)] + [99780.0 - 8.0 * i for i in range(15)] + [99750.0, 100380.0, 100420.0]
+            o3 = [c - 40.0 if idx >= 58 else c + 10.0 for idx, c in enumerate(c3)]
+            c15 = [99600.0 + 18.0 * i for i in range(60)]
+        else:
+            c3 = [99800.0 + 10.0 * i for i in range(42)] + [100220.0 + 8.0 * i for i in range(15)] + [100250.0, 99620.0, 99580.0]
+            o3 = [c + 40.0 if idx >= 58 else c - 10.0 for idx, c in enumerate(c3)]
+            c15 = [100400.0 - 18.0 * i for i in range(60)]
+
+        h3 = [max(o, c) + 25.0 for o, c in zip(o3, c3)]
+        l3 = [min(o, c) - 25.0 for o, c in zip(o3, c3)]
+        v3 = [100.0] * 58 + [100.0 * vol_mult, 110.0]
+        df3 = pd.DataFrame({"open": o3, "high": h3, "low": l3, "close": c3, "volume": v3}, index=idx3)
+
+        h15 = [c + 80.0 for c in c15]
+        l15 = [c - 80.0 for c in c15]
+        v15 = [500.0] * 60
+        df15 = pd.DataFrame({"open": c15, "high": h15, "low": l15, "close": c15, "volume": v15}, index=idx15)
+
+        c1h = [100000.0 + (20.0 * i if direction == "BUY" else -20.0 * i) for i in range(40)]
+        df1h = pd.DataFrame({
+            "open": c1h,
+            "high": [c + 150.0 for c in c1h],
+            "low": [c - 150.0 for c in c1h],
+            "close": c1h,
+            "volume": [2000.0] * 40,
+        }, index=idx1h)
+        return df3, df15, df1h, now
+
+    def test_is_btc_symbol_and_auto_be_full_trail_params(self):
+        from config import is_btc_symbol
+        from indicators import resolve_regime_auto_be_params, compute_full_trail_step_sl
+
+        self.assertTrue(is_btc_symbol("BTC/USDT"))
+        self.assertTrue(is_btc_symbol("BTCUSDT"))
+        self.assertFalse(is_btc_symbol("ETH/USDT"))
+        self.assertFalse(is_btc_symbol("BTCST/USDT"))
+
+        # Full trail mode keeps 0.75R / 0.85R BE triggers instead of scaling by 5.0 / 1.5
+        self.assertEqual(
+            resolve_regime_auto_be_params(5.0, is_choppy=True, explicit_auto_be_r=0.75, is_full_trail=True),
+            (0.75, 0.0022),
+        )
+        self.assertEqual(
+            resolve_regime_auto_be_params(5.0, is_choppy=False, explicit_auto_be_r=0.85, is_full_trail=True),
+            (0.85, 0.0012),
+        )
+
+        # Before +1.5R: not armed
+        sl_none, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101200.0, 99000.0, 0.0)
+        self.assertIsNone(sl_none)
+        self.assertFalse(armed)
+        self.assertAlmostEqual(pk, 1.2, places=3)
+
+        # At +1.55R: arms & locks +1.0R = 101,000
+        sl_arm, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101550.0, 100120.0, pk)
+        self.assertTrue(armed)
+        self.assertAlmostEqual(sl_arm, 101000.0, places=1)
+
+        # At +2.50R: trails to 2.50 - 0.75 = +1.75R = 101,750
+        sl_step, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102500.0, sl_arm, pk, already_armed=True)
+        self.assertAlmostEqual(sl_step, 101750.0, places=1)
+
+        # Pullback to +2.10R retains peak 2.50 and never moves SL backward
+        sl_pb, pk_pb, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102100.0, sl_step, pk, already_armed=True)
+        self.assertIsNone(sl_pb)
+        self.assertAlmostEqual(pk_pb, 2.5, places=3)
+
+    def test_evaluate_btc_3m_15m_setup_gates_and_bounds(self):
+        from indicators import evaluate_btc_3m_15m_setup, _compute_indicators
+
+        df3_buy, df15_buy, df1h_buy, now = self._build_btc_dfs("BUY", vol_mult=1.8)
+        # Ensure exact fresh cross + RSI window [42..62] + ADX >= 20 via controlled precomputed columns
+        df3_ind = _compute_indicators(df3_buy)
+        df3_ind.iloc[-3, df3_ind.columns.get_loc("ema_9")] = 99990.0
+        df3_ind.iloc[-3, df3_ind.columns.get_loc("ema_26")] = 100000.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("ema_9")] = 100080.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("ema_26")] = 100010.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("adx")] = 26.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("rsi")] = 54.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("macd_line")] = 45.0
+        df3_ind.iloc[-2, df3_ind.columns.get_loc("macd_signal")] = 20.0
+
+        df15_ind = _compute_indicators(df15_buy)
+        df15_ind.iloc[-2, df15_ind.columns.get_loc("ema_9")] = 100100.0
+        df15_ind.iloc[-2, df15_ind.columns.get_loc("ema_26")] = 99850.0
+        df15_ind.iloc[-2, df15_ind.columns.get_loc("atr")] = 250.0
+
+        res = evaluate_btc_3m_15m_setup(df3_ind, df15_ind, df1h_buy, symbol="BTC/USDT", now_utc=now, max_candle_age_secs=None)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["signal"], "BUY")
+        self.assertTrue(res["full_trail_mode"])
+        self.assertEqual(res["target_r"], 5.0)
+        # Clamped >= 0.65% from entry
+        sl_dist_pct = abs(res["entry"] - res["sl"]) / res["entry"]
+        self.assertGreaterEqual(sl_dist_pct, 0.0064)
+        self.assertLessEqual(sl_dist_pct, 0.0161)
+
+        # Low volume fails (<1.2x SMA20)
+        df3_lowv = df3_ind.copy()
+        df3_lowv.iloc[-2, df3_lowv.columns.get_loc("volume")] = 90.0
+        self.assertIsNone(evaluate_btc_3m_15m_setup(df3_lowv, df15_ind, df1h_buy, symbol="BTC/USDT", max_candle_age_secs=None))
+
+        # 15m counter-trend fails
+        df15_bear = df15_ind.copy()
+        df15_bear.iloc[-2, df15_bear.columns.get_loc("ema_9")] = 99700.0
+        self.assertIsNone(evaluate_btc_3m_15m_setup(df3_ind, df15_bear, df1h_buy, symbol="BTC/USDT", max_candle_age_secs=None))
+
+    async def test_btc_no_direction_cap_weekend_block_and_1h_profit_trail(self):
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        # 5 non-BE SELL alt positions active
+        alts = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT"]
+        ex.get_open_positions = AsyncMock(return_value=[
+            {"symbol": s, "quantity": "10", "positionType": "SHORT", "entryPrice": "100.0"}
+            for s in alts
+        ])
+        ex.get_open_orders = AsyncMock(return_value=[])
+
+        btc_slots = await ex.get_directional_risk_slots(MagicMock(), "SELL", max_at_risk=5, symbol="BTC/USDT")
+        self.assertTrue(btc_slots["allowed"])
+        ada_slots = await ex.get_directional_risk_slots(MagicMock(), "SELL", max_at_risk=5, symbol="ADA/USDT")
+        self.assertFalse(ada_slots["allowed"])
+
+        # Eligibility: weekday BTC 3m passes without 3-Star; weekend strictly blocked
+        elig = _extract_eligibility_fn()
+        btc_3m_cand = {
+            "symbol": "BTC/USDT", "signal": "BUY", "aligned_count": 1, "rsi": 53.0,
+            "is_btc_3m_scalp": True, "tf_label": "3M", "entry": 100000.0, "sl": 99200.0,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config._is_sat_or_sun_utc_or_ist", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("state.is_post_sl_cooldown", return_value=(False, 0.0)), \
+             patch("fetcher.fetch_futures_microstructure_async", AsyncMock(return_value={"funding_pct": 0.01})):
+            ok_wkd, _ = await elig(btc_3m_cand)
+            self.assertTrue(ok_wkd)
+
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config._is_sat_or_sun_utc_or_ist", return_value=True), \
+             patch("config.is_allowed_trading_asset", return_value=True):
+            ok_wknd, rsn = await elig(btc_3m_cand)
+            self.assertFalse(ok_wknd)
+            self.assertIn("Mon-Fri", rsn)
+
+        # BTC 3M LONG open in profit (+0.60%), confirming 1H LONG arrives -> trails SL into profit & keeps 5R TP cap
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "BTCUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "99200.0"},
+            {"symbol": "BTCUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "104000.0", "side": "SELL"},
+        ])
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.shark_delete = AsyncMock(return_value=(200, {}))
+        ex.shark_post = AsyncMock(return_value=(200, {}))
+        ex._tp_sl_heal_lock = {}
+        active_pos = {"positionId": "p_btc_1", "symbol": "BTCUSDT", "quantity": "0.02", "entryPrice": "100000.0", "markPrice": "100600.0"}
+        mem_st = {"BTC/USDT|3M_BTC_SCALP_BUY|t1": {"shark_order_placed": True, "outcome": "PENDING", "direction": "BUY", "full_trail_mode": True, "tp1": 104000.0, "initial_sl": 99200.0}}
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)):
+            trailed = await ex.trail_position_on_new_signal(
+                MagicMock(), "BTC/USDT", "BUY", active_pos, entry=100400.0, sl=98900.0, tp1=101800.0
+            )
+            self.assertTrue(trailed)
+            ex.modify_stop_loss.assert_awaited_once()
+            new_sl_arg = ex.modify_stop_loss.call_args[0][3]
+            self.assertGreaterEqual(new_sl_arg, 100120.0)
+            # Must NOT shrink 5R TP (104000) down to 101800
+            ex.shark_delete.assert_not_awaited()
+
+    async def test_sync_live_orders_btc_full_trail_at_15r(self):
+        """Verifies sync_and_manage_live_orders keeps 5R cap and locks +1.0R at +1.5R then trails -0.75R."""
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.close_position_market = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+
+        mem_st = {
+            "BTC/USDT|3M_BTC_SCALP_BUY|t_ft": {
+                "shark_order_placed": True,
+                "outcome": "PENDING",
+                "direction": "BUY",
+                "initial_sl": 99000.0,
+                "cur_sl": 99000.0,
+                "tp1": 105000.0,
+                "tp2": 105000.0,
+                "tp3": 105000.0,
+                "target_r": 5.0,
+                "auto_be_r": 0.85,
+                "full_trail_mode": True,
+                "trail_trigger_r": 1.5,
+                "trail_lock_r": 1.0,
+                "trail_gap_r": 0.75,
+                "limit_filled": True,
+            }
+        }
+        # Step 1: mark reaches +1.60R (101,600) -> must arm +1.0R (101,000) and NOT close at market
+        pos_open = [{"positionId": "pos_ft", "symbol": "BTCUSDT", "positionType": "LONG", "entryPrice": "100000.0", "quantity": "0.02", "markPrice": "101600.0"}]
+        ords_open = [
+            {"symbol": "BTCUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "100120.0"},
+            {"symbol": "BTCUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "105000.0", "side": "SELL", "quantity": "0.02"},
+        ]
+        ex.get_open_positions = AsyncMock(return_value=pos_open)
+        ex.get_open_orders = AsyncMock(return_value=ords_open)
+
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=101600.0)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.0)):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.close_position_market.assert_not_awaited()
+            ex.modify_stop_loss.assert_awaited()
+            locked_sl = ex.modify_stop_loss.call_args[0][3]
+            self.assertAlmostEqual(locked_sl, 101000.0, delta=5.0)
+            self.assertTrue(mem_st["BTC/USDT|3M_BTC_SCALP_BUY|t_ft"]["full_trail_armed"])
+
+        # Step 2: mark climbs to +2.60R (102,600) -> trails SL to 2.60 - 0.75 = +1.85R (101,850)
+        ex.modify_stop_loss.reset_mock()
+        ex._tp_sl_heal_lock.pop("BTCUSDT_full_trail", None)
+        ords_open[0]["stopLossPrice"] = "101000.0"
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102600.0)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.0)):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            trailed_sl = ex.modify_stop_loss.call_args[0][3]
+            self.assertAlmostEqual(trailed_sl, 101850.0, delta=5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

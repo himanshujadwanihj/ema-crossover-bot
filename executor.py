@@ -583,11 +583,16 @@ import asyncio
 _global_execution_lock = None
 
 def _resolve_target_r(state_entry: dict) -> float:
-    """Resolve target R-multiple (2.2R for Squeeze/Runaway/RangeBreak, 1.5R default)."""
+    """Resolve target R-multiple (5.0R cap for Full-Trail, 2.2R Squeeze/Runaway/RangeBreak, 1.5R default)."""
     if not state_entry:
         return 1.5
     uk = str(state_entry.get("unique_key", ""))
-    default_r = 2.2 if ("1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk) else 1.5
+    if state_entry.get("full_trail_mode") or "3M_BTC_SCALP" in uk:
+        default_r = 5.0
+    elif "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
+        default_r = 2.2
+    else:
+        default_r = 1.5
     return float(state_entry.get("target_r") or default_r)
 
 def _get_execution_lock():
@@ -618,6 +623,7 @@ class SharkExchangeExecutor:
         self.usd_inr_rate = USD_INR_RATE
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
+        self._full_trail_peak_cache = {}  # symbol -> peak R reached under 1.5R Full-Trail mode
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
         self._session_active_symbols = {}  # symbol -> added_timestamp (strict in-memory active slot shield)
         self._pending_entry_orders = {}  # symbol -> {clientOrderId, placed_at, orderId, price, side, qty}
@@ -658,7 +664,8 @@ class SharkExchangeExecutor:
             return
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl"):
+        self._full_trail_peak_cache.pop(clean_sym, None)
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -1122,6 +1129,21 @@ class SharkExchangeExecutor:
                 return p
         return None
 
+    async def has_active_same_dir_position(self, session: aiohttp.ClientSession, symbol: str, signal: str) -> bool:
+        """Returns True if an open position on Shark already exists for symbol in the exact same direction."""
+        if not self.is_configured():
+            return False
+        pos = await self.get_open_position(session, symbol)
+        if not pos:
+            return False
+        qty = abs(float(pos.get("quantity") or pos.get("positionAmount") or pos.get("holdQty") or pos.get("amount") or pos.get("size") or 0))
+        if qty <= 0:
+            return False
+        pos_dir_raw = str(pos.get("positionType") or pos.get("positionSide") or pos.get("side") or "").upper()
+        pos_dir = "BUY" if pos_dir_raw in ("LONG", "BUY") else "SELL"
+        sig_dir = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+        return pos_dir == sig_dir
+
     async def has_active_trade_on_exchange(self, session: aiohttp.ClientSession, symbol: str, signal: str = None) -> bool:
         """
         SINGLE ORDER SHIELD & TREND SCALE-IN ENGINE:
@@ -1234,7 +1256,17 @@ class SharkExchangeExecutor:
         strictly isolated from Crypto (max 5), and exempting any active position whose
         live Stop-Loss on Shark Exchange is already moved to Breakeven or Profit-Lock.
         """
+        from config import is_btc_symbol
         from market_cache import is_commodity_symbol
+
+        if symbol and is_btc_symbol(symbol):
+            return {
+                "allowed": True,
+                "at_risk_count": 0,
+                "at_risk_syms": [],
+                "breakeven_syms": [],
+                "reason": "OK (BTC Exempt from Directional Cap)",
+            }
 
         cand_dir = "BUY" if str(signal).upper() in ("BUY", "LONG") else "SELL"
         cand_label = "LONG" if cand_dir == "BUY" else "SHORT"
@@ -1450,10 +1482,29 @@ class SharkExchangeExecutor:
             target_new_sl = round_price(clean_sym, imm_sl_raw) if imm_sl_raw else 0.0
             deferred_cont_sl = round_price(clean_sym, deferred_entry_raw) if deferred_entry_raw else 0.0
 
+            # Always trail active profit when confirming trend continuation signal arrives (e.g. BTC 3M -> 1H):
+            # If open position already moved >= +0.40% in favor, ensure SL is raised at least to +0.12% profit lock.
+            if pos_entry > 0 and mark_p > 0:
+                move_pct = ((mark_p - pos_entry) / pos_entry) if sig_dir == "BUY" else ((pos_entry - mark_p) / pos_entry)
+                if move_pct >= 0.0040:
+                    profit_floor_sl = round_price(clean_sym, pos_entry * (1.0012 if sig_dir == "BUY" else 0.9988))
+                    if sig_dir == "BUY" and profit_floor_sl < mark_p * 0.9985:
+                        if target_new_sl <= 0 or profit_floor_sl > target_new_sl:
+                            target_new_sl = profit_floor_sl
+                    elif sig_dir == "SELL" and profit_floor_sl > mark_p * 1.0015:
+                        if target_new_sl <= 0 or profit_floor_sl < target_new_sl:
+                            target_new_sl = profit_floor_sl
+
+            sl_step_ratio = 1.001 if (
+                pos_entry > 0 and target_new_sl > 0 and (
+                    (sig_dir == "BUY" and target_new_sl >= pos_entry * 0.9995)
+                    or (sig_dir == "SELL" and target_new_sl <= pos_entry * 1.0005)
+                )
+            ) else 1.002
             if target_new_sl > 0 and (
                 current_sl == 0
-                or (sig_dir == "BUY" and target_new_sl >= current_sl * 1.002)
-                or (sig_dir == "SELL" and target_new_sl <= current_sl * 0.998)
+                or (sig_dir == "BUY" and target_new_sl >= current_sl * sl_step_ratio)
+                or (sig_dir == "SELL" and target_new_sl <= current_sl * (2.0 - sl_step_ratio))
             ):
                 clean_new_sl = target_new_sl
                 is_be_or_profit = (pos_entry > 0) and (
@@ -3264,6 +3315,7 @@ class SharkExchangeExecutor:
                         from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol
                         uk_be = str((state_entry or {}).get("unique_key") or "")
                         is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
+                        is_full_trail_be = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_be)
                         target_r_be = _resolve_target_r(state_entry)
                         adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
                         entry_adx_val = (state_entry or {}).get("entry_adx")
@@ -3274,6 +3326,7 @@ class SharkExchangeExecutor:
                             is_btc_or_eth_squeeze=(is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be)),
                             explicit_auto_be_r=float((state_entry or {}).get("auto_be_r") or 0.0),
                             is_eth_tight_squeeze=is_eth_tight_sq,
+                            is_full_trail=is_full_trail_be,
                         )
                         if auto_be_r > 0 and be_risk_step > 0 and not is_commodity_symbol(sym):
                             prog_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
@@ -3394,6 +3447,99 @@ class SharkExchangeExecutor:
                                     )
                     except Exception as e_cesl:
                         logger.debug(f"Continuation entry SL ratchet error for {sym}: {e_cesl}")
+
+                # 1.5R Full-Trail Engine (BTC 3M Runner: at +1.5R lock +1.0R & step-trail -0.75R on 100% size)
+                uk_ft = str((state_entry or {}).get("unique_key") or "")
+                is_full_trail_pos = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_ft)
+                if is_full_trail_pos and pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0:
+                    try:
+                        from indicators import compute_full_trail_step_sl
+                        trig_r_ft = float((state_entry or {}).get("trail_trigger_r") or 1.5)
+                        lock_r_ft = float((state_entry or {}).get("trail_lock_r") or 1.0)
+                        gap_r_ft = float((state_entry or {}).get("trail_gap_r") or 0.75)
+                        st_sig_ft = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
+                        st_dir_ft = (not st_sig_ft) or ((st_sig_ft in ("BUY", "LONG")) == (direction == "BUY"))
+                        was_armed_ft = bool(st_dir_ft and state_entry and state_entry.get("full_trail_armed"))
+                        prev_peak_ft = max(
+                            float(self._full_trail_peak_cache.get(sym, 0.0)),
+                            float((state_entry or {}).get("full_trail_peak_r") or 0.0) if st_dir_ft else 0.0,
+                        )
+                        prog_ft = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                        if prog_ft >= (trig_r_ft * 0.90) or was_armed_ft:
+                            try:
+                                from web_dashboard import fetch_live_market_price
+                                live_px_ft = float(await fetch_live_market_price(session, sym) or 0.0)
+                                if live_px_ft > 0:
+                                    mark_p = live_px_ft
+                            except Exception:
+                                pass
+                        cand_ft_sl, new_peak_ft, armed_now_ft = compute_full_trail_step_sl(
+                            direction=direction,
+                            entry_price=entry_price,
+                            risk_step=be_risk_step,
+                            mark_price=mark_p,
+                            current_sl=live_sl_order_p,
+                            peak_r=prev_peak_ft,
+                            trigger_r=trig_r_ft,
+                            lock_r=lock_r_ft,
+                            gap_r=gap_r_ft,
+                            already_armed=was_armed_ft,
+                        )
+                        if new_peak_ft > self._full_trail_peak_cache.get(sym, 0.0):
+                            self._full_trail_peak_cache[sym] = new_peak_ft
+                        if armed_now_ft and (not was_armed_ft or new_peak_ft >= prev_peak_ft + 0.15) and self._can_mutate_global_state():
+                            from state import update_latest_shark_state
+                            update_latest_shark_state(sym, {
+                                "full_trail_armed": True,
+                                "full_trail_peak_r": round(new_peak_ft, 3),
+                            })
+                            if state_entry is not None and st_dir_ft:
+                                state_entry["full_trail_armed"] = True
+                                state_entry["full_trail_peak_r"] = round(new_peak_ft, 3)
+
+                        if cand_ft_sl is not None and (time.time() - self._tp_sl_heal_lock.get(sym + "_full_trail", 0) >= 12):
+                            clean_ft_sl = round_price(sym, cand_ft_sl)
+                            if await self.modify_stop_loss(session, sym, direction, clean_ft_sl, pos_qty_abs, is_trailed=True):
+                                self._tp_sl_heal_lock[sym + "_full_trail"] = time.time()
+                                self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
+                                live_sl_order_p = clean_ft_sl
+                                if self._can_mutate_global_state():
+                                    from state import update_latest_shark_state
+                                    update_latest_shark_state(sym, {
+                                        "cur_sl": clean_ft_sl,
+                                        "be_hit": True,
+                                        "be_hit_time_shield": True,
+                                        "full_trail_armed": True,
+                                        "full_trail_peak_r": round(new_peak_ft, 3),
+                                    })
+                                if state_entry is not None and st_dir_ft:
+                                    state_entry["cur_sl"] = clean_ft_sl
+                                    state_entry["be_hit"] = True
+                                    state_entry["full_trail_armed"] = True
+                                sl_orders = [
+                                    o for o in (await self.get_open_orders(session, symbol=sym))
+                                    if (
+                                        o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP")
+                                        or o.get("subType") == "STOP_LOSS"
+                                        or (o.get("placeType") == "POSITION" and o.get("stopLossPrice"))
+                                    ) and not (str(o.get("placeType") or "").upper() == "ORDER_FORM" and str(o.get("type") or "").upper() == "LIMIT")
+                                ]
+                                locked_r_now = ((clean_ft_sl - entry_price) if direction == "BUY" else (entry_price - clean_ft_sl)) / be_risk_step
+                                ft_title = (
+                                    f"🎯 <b>1.5R FULL TRAIL ARMED (+{locked_r_now:.2f}R LOCKED)</b>"
+                                    if not was_armed_ft
+                                    else f"📈 <b>1.5R RUNNER SL TRAILED (+{locked_r_now:.2f}R LOCKED)</b>"
+                                )
+                                logger.info(f"📈 {sym} [{direction}] Full Trail SL -> {clean_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R)")
+                                if (not was_armed_ft) or (new_peak_ft >= prev_peak_ft + 0.25):
+                                    await self.send_alert(
+                                        f"{ft_title}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                        f"<b>Asset:</b> {sym} [{direction}]\n"
+                                        f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Peak:</b> +{new_peak_ft:.2f}R\n"
+                                        f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Step Runner)"
+                                    )
+                    except Exception as e_ft:
+                        logger.warning(f"Full-trail step SL error for {sym}: {e_ft}")
 
                 # Active Trade TP1 Target Resolution (2.2R for Squeeze/Runaway/RangeBreak, 1.5R standard — 100% Unified Exit)
                 target_r = _resolve_target_r(state_entry)
@@ -4121,6 +4267,17 @@ class MultiAccountExecutor:
             for acc in configured_accs
         ], return_exceptions=True)
         return all(isinstance(c, bool) and c for c in checks)
+
+    async def has_active_same_dir_position(self, session: aiohttp.ClientSession, symbol: str, signal: str) -> bool:
+        """Returns True if any configured account holds a live open position for symbol in signal's direction."""
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if not configured_accs:
+            return False
+        checks = await asyncio.gather(*[
+            acc.has_active_same_dir_position(session, symbol, signal)
+            for acc in configured_accs
+        ], return_exceptions=True)
+        return any(c is True for c in checks)
 
     async def get_directional_risk_slots(
         self,

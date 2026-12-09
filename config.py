@@ -377,6 +377,12 @@ def _extract_symbol_clean_base(symbol: str) -> tuple:
     return clean, base
 
 
+def is_btc_symbol(symbol: str) -> bool:
+    """Returns True strictly for BTC spot/perp pairs (excludes BTCST etc.)."""
+    _, base = _extract_symbol_clean_base(symbol)
+    return base == "BTC"
+
+
 def is_btc_or_eth_symbol(symbol: str) -> bool:
     """Returns True strictly for BTC or ETH spot/perp pairs."""
     _, base = _extract_symbol_clean_base(symbol)
