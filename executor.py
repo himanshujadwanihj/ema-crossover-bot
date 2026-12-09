@@ -25,6 +25,7 @@ Enforces Master Production Strategy:
 
 
 import os
+import re
 import time
 import hmac
 import hashlib
@@ -34,6 +35,62 @@ import asyncio
 import aiohttp
 from datetime import datetime, timezone
 import random
+
+# Runtime contract capability caches shared across Shark accounts
+_SYMBOL_MAX_PRICE_DECIMALS: dict[str, int] = {}
+_UNSUPPORTED_SHARK_CONTRACTS: dict[str, float] = {}
+_UNSUPPORTED_CONTRACT_TTL_SECONDS = 21600.0
+_UNSUPPORTED_CONTRACT_RE = re.compile(r"(?:['\"]?error['\"]?\s*[:=]\s*['\"]?2303['\"]?|contract\s+pair\s+not\s+found)", re.IGNORECASE)
+_PRICE_PRECISION_RE = re.compile(r"price\s+precision\s+should\s+be\s+less\s+than\s+(\d+)", re.IGNORECASE)
+
+
+def clear_shark_contract_caches() -> None:
+    _SYMBOL_MAX_PRICE_DECIMALS.clear()
+    _UNSUPPORTED_SHARK_CONTRACTS.clear()
+
+
+def is_unsupported_shark_contract(symbol: str) -> bool:
+    clean_sym = clean_contract_symbol(symbol)
+    if not clean_sym:
+        return False
+    ts = _UNSUPPORTED_SHARK_CONTRACTS.get(clean_sym)
+    if ts is None:
+        return False
+    if (time.monotonic() - ts) >= _UNSUPPORTED_CONTRACT_TTL_SECONDS:
+        _UNSUPPORTED_SHARK_CONTRACTS.pop(clean_sym, None)
+        return False
+    return True
+
+
+def mark_unsupported_shark_contract(symbol: str) -> None:
+    clean_sym = clean_contract_symbol(symbol)
+    if clean_sym:
+        _UNSUPPORTED_SHARK_CONTRACTS[clean_sym] = time.monotonic()
+
+
+def _is_contract_not_found_error(err_data) -> bool:
+    return bool(err_data and _UNSUPPORTED_CONTRACT_RE.search(str(err_data)))
+
+
+def _extract_max_price_decimals(err_data):
+    if not err_data:
+        return None
+    m = _PRICE_PRECISION_RE.search(str(err_data))
+    if not m:
+        return None
+    return max(0, int(m.group(1)) - 1)
+
+
+def _is_shark_order_accepted(status: int, data) -> tuple:
+    resp_obj = data.get("data") if (isinstance(data, dict) and isinstance(data.get("data"), dict)) else data
+    accepted = (
+        status in (200, 201)
+        and isinstance(resp_obj, dict)
+        and not (isinstance(data, dict) and data.get("error"))
+        and not resp_obj.get("error")
+        and (bool(resp_obj.get("id")) or bool(resp_obj.get("orderId")) or bool(resp_obj.get("clientOrderId")))
+    )
+    return accepted, resp_obj
 
 from config import (
     SHARK_API_KEY,
@@ -168,9 +225,9 @@ def round_price(symbol: str, price: float):
         return 0.0
     if 'BTC' in clean:
         rounded = round(p, 1)
-    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'CL', 'OIL', 'WTI', 'BRENT', 'LTC', 'BCH', 'AAVE', 'ETC')):
+    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'XAG', 'SILVER', 'CL', 'OIL', 'WTI', 'BRENT', 'LTC', 'BCH', 'AAVE', 'ETC')):
         rounded = round(p, 2)
-    elif any(c in clean for c in ('XAG', 'SILVER', 'COPPER', 'BRONZE', 'HG', 'NATGAS')):
+    elif any(c in clean for c in ('COPPER', 'BRONZE', 'HG', 'NATGAS')):
         rounded = round(p, 3)
     elif p >= 1000:
         rounded = round(p, 1)
@@ -184,6 +241,10 @@ def round_price(symbol: str, price: float):
         rounded = round(p, 6)
     else:
         rounded = round(p, 9)
+
+    max_dec = _SYMBOL_MAX_PRICE_DECIMALS.get(clean)
+    if max_dec is not None:
+        rounded = round(float(rounded), max(0, int(max_dec)))
 
     if isinstance(rounded, float) and rounded.is_integer():
         return int(rounded)
@@ -800,7 +861,7 @@ class SharkExchangeExecutor:
     async def update_leverage(self, session: aiohttp.ClientSession, symbol: str, leverage: int = 10) -> bool:
         """Configures symbol leverage to 10x on Shark Exchange (cached for 6h per symbol/account)."""
         clean_sym = to_shark_symbol(symbol)
-        if "PAXG" in clean_sym.upper():
+        if "PAXG" in clean_sym.upper() or is_unsupported_shark_contract(clean_sym):
             return False
         cached = self._leverage_confirmed.get(clean_sym)
         if cached and cached[0] == int(leverage) and (time.monotonic() - cached[1]) < 21600:
@@ -813,6 +874,10 @@ class SharkExchangeExecutor:
             self._leverage_confirmed[clean_sym] = (int(leverage), time.monotonic())
             logger.info(f"Updated Shark leverage for {clean_sym} to {leverage}x")
             return True
+        if status >= 400 and _is_contract_not_found_error(data):
+            mark_unsupported_shark_contract(clean_sym)
+            logger.info(f"⚠️ Contract {clean_sym} is not listed on Shark Exchange (Error 2303). Skipping Shark execution for 6h.")
+            return False
         logger.warning(f"Failed to update Shark leverage for {clean_sym}: {data}")
         return False
 
@@ -1440,6 +1505,8 @@ class SharkExchangeExecutor:
         if "PAXG" in clean_sym.upper():
             logger.info(f"EXCLUSION: {clean_sym} blocked per user directive. Only XAUUSDT is allowed for Gold.")
             return {"status": "skipped", "reason": "PAXG trading is permanently blocked. Only XAUUSDT is allowed for Gold."}
+        if is_unsupported_shark_contract(clean_sym):
+            return {"status": "skipped", "reason": f"{clean_sym} is not listed on Shark Exchange (Error 2303 — signal only).", "unsupported_contract": True}
 
         # Scale prices if needed for 1000x / 1Mx multiplier contracts (e.g. 1000PEPE, 1000SHIB, 1000BONK, 1MBABYDOGE)
         multiplier = get_symbol_price_multiplier(clean_sym, entry)
@@ -1603,6 +1670,8 @@ class SharkExchangeExecutor:
 
         # 4. Set Leverage on Shark Exchange to 10x
         await self.update_leverage(session, clean_sym, self.leverage)
+        if is_unsupported_shark_contract(clean_sym):
+            return {"status": "skipped", "reason": f"{clean_sym} is not listed on Shark Exchange (Error 2303 — signal only).", "unsupported_contract": True}
 
         # 5. Place Entry Limit Order with Stop-Loss attached (2-TP 70/30 orders placed upon fill)
         # NOTE: Shark Exchange forbids clientOrderId in place-order payloads ('property clientOrderId should not exist')
@@ -1627,15 +1696,31 @@ class SharkExchangeExecutor:
 
         # Never blindly retry POST place-order after an unknown socket timeout (risk of double execution)
         status, data = await self.shark_post(session, "/v1/order/place-order", order_payload, _retry_on_exc=False)
+        is_order_accepted, resp_obj = _is_shark_order_accepted(status, data)
 
-        resp_obj = data.get("data") if (isinstance(data, dict) and isinstance(data.get("data"), dict)) else data
-        is_order_accepted = (
-            status in (200, 201)
-            and isinstance(resp_obj, dict)
-            and not (isinstance(data, dict) and data.get("error"))
-            and not resp_obj.get("error")
-            and (bool(resp_obj.get("id")) or bool(resp_obj.get("orderId")) or bool(resp_obj.get("clientOrderId")))
-        )
+        if not is_order_accepted:
+            learned_dec = _extract_max_price_decimals(data)
+            if learned_dec is not None:
+                _SYMBOL_MAX_PRICE_DECIMALS[clean_sym] = learned_dec
+                clean_entry = round_price(clean_sym, entry)
+                clean_sl = enforce_sl_above_liquidation(clean_sym, clean_entry, round_price(clean_sym, sl), side, self.leverage)
+                if side == "BUY" and clean_sl >= clean_entry:
+                    clean_sl = round_price(clean_sym, clean_entry * 0.995)
+                elif side == "SELL" and clean_sl <= clean_entry:
+                    clean_sl = round_price(clean_sym, clean_entry * 1.005)
+                clean_tp1 = round_price(clean_sym, tp1)
+                clean_tp2 = round_price(clean_sym, tp2)
+                clean_tp3 = round_price(clean_sym, tp3) if tp3 is not None else clean_tp2
+                order_payload["stopLossPrice"] = clean_sl
+                if not force_market:
+                    order_payload["price"] = clean_entry
+                logger.warning(f"🔄 Retrying {clean_sym} order with Shark max price precision ({learned_dec} dec): Entry={clean_entry}, SL={clean_sl}")
+                status, data = await self.shark_post(session, "/v1/order/place-order", order_payload, _retry_on_exc=False)
+                is_order_accepted, resp_obj = _is_shark_order_accepted(status, data)
+
+        if not is_order_accepted and _is_contract_not_found_error(data):
+            mark_unsupported_shark_contract(clean_sym)
+            return {"status": "skipped", "reason": f"{clean_sym} is not listed on Shark Exchange (Error 2303 — signal only).", "unsupported_contract": True}
 
         if is_order_accepted:
             order_id = (
@@ -4096,6 +4181,11 @@ class MultiAccountExecutor:
         Each account sizes independently based on its own free margin on Shark Exchange.
         Accounts listed in `skip_accounts` (e.g. already at Max 5 directional slots) are cleanly skipped.
         """
+        clean_sym_chk = to_shark_symbol(symbol)
+        if is_unsupported_shark_contract(clean_sym_chk):
+            reason_un = f"{clean_sym_chk} is not listed on Shark Exchange (Error 2303 — signal only)."
+            return {"status": "skipped", "reason": reason_un, "unsupported_contract": True, "failed_accounts": [], "account_results": []}
+
         skip_set = {str(x) for x in (skip_accounts or [])}
         all_configured = [acc for acc in self.accounts if acc.is_configured()]
         configured_accs = [acc for acc in all_configured if acc.name not in skip_set]
