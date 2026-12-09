@@ -26,6 +26,7 @@ Enforces Master Production Strategy:
 
 import os
 import re
+import math
 import time
 import hmac
 import hashlib
@@ -38,14 +39,20 @@ import random
 
 # Runtime contract capability caches shared across Shark accounts
 _SYMBOL_MAX_PRICE_DECIMALS: dict[str, int] = {}
+_SYMBOL_MAX_QTY_DECIMALS: dict[str, int] = {}
+_SYMBOL_MIN_ORDER_QTY_OVERRIDES: dict[str, float] = {}
 _UNSUPPORTED_SHARK_CONTRACTS: dict[str, float] = {}
 _UNSUPPORTED_CONTRACT_TTL_SECONDS = 21600.0
 _UNSUPPORTED_CONTRACT_RE = re.compile(r"(?:['\"]?error['\"]?\s*[:=]\s*['\"]?2303['\"]?|contract\s+pair\s+not\s+found)", re.IGNORECASE)
 _PRICE_PRECISION_RE = re.compile(r"price\s+precision\s+should\s+be\s+less\s+than\s+(\d+)", re.IGNORECASE)
+_QTY_PRECISION_RE = re.compile(r"quantity\s+precision\s+should\s+be\s+less\s+than\s+(\d+)", re.IGNORECASE)
+_MIN_QTY_RE = re.compile(r"(?:min(?:imum)?\s+(?:order\s+)?(?:quantity|size|amount)\s*(?:is|should\s+be\s*(?:>=|greater\s+than\s+or\s+equal\s+to)?)?\s*[:=]?\s*([0-9]*\.?[0-9]+))", re.IGNORECASE)
 
 
 def clear_shark_contract_caches() -> None:
     _SYMBOL_MAX_PRICE_DECIMALS.clear()
+    _SYMBOL_MAX_QTY_DECIMALS.clear()
+    _SYMBOL_MIN_ORDER_QTY_OVERRIDES.clear()
     _UNSUPPORTED_SHARK_CONTRACTS.clear()
 
 
@@ -76,9 +83,27 @@ def _extract_max_price_decimals(err_data):
     if not err_data:
         return None
     m = _PRICE_PRECISION_RE.search(str(err_data))
+    return max(0, int(m.group(1)) - 1) if m else None
+
+
+def _extract_max_qty_decimals(err_data):
+    if not err_data:
+        return None
+    m = _QTY_PRECISION_RE.search(str(err_data))
+    return max(0, int(m.group(1)) - 1) if m else None
+
+
+def _extract_min_order_qty(err_data):
+    if not err_data or "3010" not in str(err_data):
+        return None
+    m = _MIN_QTY_RE.search(str(err_data))
     if not m:
         return None
-    return max(0, int(m.group(1)) - 1)
+    try:
+        val = float(m.group(1))
+        return val if val > 0 else None
+    except (ValueError, TypeError):
+        return None
 
 
 def _is_shark_order_accepted(status: int, data) -> tuple:
@@ -225,7 +250,7 @@ def round_price(symbol: str, price: float):
         return 0.0
     if 'BTC' in clean:
         rounded = round(p, 1)
-    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'XAG', 'SILVER', 'CL', 'OIL', 'WTI', 'BRENT', 'LTC', 'BCH', 'AAVE', 'ETC')):
+    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'XAG', 'SILVER', 'CL', 'OIL', 'WTI', 'BRENT', 'BZ', 'XPT', 'XPD', 'LTC', 'BCH', 'AAVE', 'ETC')):
         rounded = round(p, 2)
     elif any(c in clean for c in ('COPPER', 'BRONZE', 'HG', 'NATGAS')):
         rounded = round(p, 3)
@@ -419,6 +444,8 @@ SHARK_MIN_ORDER_QTY = {
 def get_exchange_min_qty(symbol: str) -> float:
     """Returns the strict minimum allowable order quantity on Shark Exchange."""
     clean = clean_contract_symbol(symbol).upper()
+    if clean in _SYMBOL_MIN_ORDER_QTY_OVERRIDES:
+        return _SYMBOL_MIN_ORDER_QTY_OVERRIDES[clean]
     for base, min_q in SHARK_MIN_ORDER_QTY.items():
         if base in clean:
             return min_q
@@ -484,6 +511,13 @@ def round_coin_qty(symbol: str, qty: float, price: float = 0.0) -> float:
     min_exchange_q = get_exchange_min_qty(clean_sym)
     if min_exchange_q > 0 and rounded < min_exchange_q:
         rounded = min_exchange_q
+
+    max_q_dec = _SYMBOL_MAX_QTY_DECIMALS.get(clean_sym)
+    if max_q_dec is not None:
+        d_cap = max(0, int(max_q_dec))
+        rounded = round(float(rounded), d_cap)
+        if rounded <= 0 and f_qty > 0:
+            rounded = 1 if d_cap == 0 else round(10.0 ** (-d_cap), d_cap)
 
     if isinstance(rounded, float) and rounded.is_integer():
         return int(rounded)
@@ -880,6 +914,77 @@ class SharkExchangeExecutor:
             return False
         logger.warning(f"Failed to update Shark leverage for {clean_sym}: {data}")
         return False
+
+    async def _post_order_with_precision_heal(
+        self,
+        session: aiohttp.ClientSession,
+        clean_sym: str,
+        payload: dict,
+        *,
+        raw_entry: float = None,
+        raw_sl: float = None,
+        raw_qty: float = None,
+        retry_on_exc: bool = True,
+    ) -> tuple:
+        """Submits /v1/order/place-order and auto-heals Shark 3007 price & 3008 qty precision caps once."""
+        status, data = await self.shark_post(session, "/v1/order/place-order", payload, _retry_on_exc=retry_on_exc)
+        accepted, resp_obj = _is_shark_order_accepted(status, data)
+        if accepted:
+            return status, data, accepted, resp_obj
+
+        if _is_contract_not_found_error(data):
+            mark_unsupported_shark_contract(clean_sym)
+            return status, data, False, resp_obj
+
+        if not payload.get("reduceOnly"):
+            learned_min = _extract_min_order_qty(data)
+            if learned_min is not None:
+                _SYMBOL_MIN_ORDER_QTY_OVERRIDES[clean_sym] = max(
+                    _SYMBOL_MIN_ORDER_QTY_OVERRIDES.get(clean_sym, 0.0), learned_min
+                )
+
+        changed = False
+        p_dec = _extract_max_price_decimals(data)
+        if p_dec is not None:
+            _SYMBOL_MAX_PRICE_DECIMALS[clean_sym] = p_dec
+            changed = True
+        q_dec = _extract_max_qty_decimals(data)
+        if q_dec is not None:
+            _SYMBOL_MAX_QTY_DECIMALS[clean_sym] = q_dec
+            changed = True
+
+        if not changed:
+            return status, data, False, resp_obj
+
+        if p_dec is not None:
+            if "price" in payload and payload["price"] is not None:
+                px_src = float(raw_entry if raw_entry is not None else payload["price"])
+                payload["price"] = round_price(clean_sym, px_src)
+            if "stopLossPrice" in payload and payload["stopLossPrice"] is not None:
+                sl_src = float(raw_sl if raw_sl is not None else payload["stopLossPrice"])
+                new_sl = round_price(clean_sym, sl_src)
+                if payload.get("price") and new_sl == payload["price"] and not payload.get("reduceOnly"):
+                    tick = 10.0 ** (-max(0, int(p_dec)))
+                    side_u = str(payload.get("side") or "").upper()
+                    new_sl = round_price(clean_sym, float(payload["price"]) - tick if side_u == "BUY" else float(payload["price"]) + tick)
+                payload["stopLossPrice"] = new_sl
+
+        if q_dec is not None and "quantity" in payload and payload["quantity"] is not None:
+            q_src = float(raw_qty if raw_qty is not None else payload["quantity"])
+            if payload.get("reduceOnly"):
+                scale = 10 ** max(0, int(q_dec))
+                floored = math.floor(q_src * scale) / scale
+                payload["quantity"] = int(floored) if q_dec == 0 else round(floored, int(q_dec))
+            else:
+                payload["quantity"] = round_coin_qty(clean_sym, q_src, price=float(payload.get("price") or 0))
+
+        logger.warning(
+            f"🔄 Retrying {clean_sym} order with Shark precision cap (price={payload.get('price')}, "
+            f"sl={payload.get('stopLossPrice')}, qty={payload.get('quantity')})"
+        )
+        status, data = await self.shark_post(session, "/v1/order/place-order", payload, _retry_on_exc=retry_on_exc)
+        accepted, resp_obj = _is_shark_order_accepted(status, data)
+        return status, data, accepted, resp_obj
 
     async def get_open_orders(self, session: aiohttp.ClientSession, symbol: str = None) -> list:
         """Queries active open orders from Shark Exchange (with 2s read cache invalidated on writes)."""
@@ -1695,32 +1800,25 @@ class SharkExchangeExecutor:
         )
 
         # Never blindly retry POST place-order after an unknown socket timeout (risk of double execution)
-        status, data = await self.shark_post(session, "/v1/order/place-order", order_payload, _retry_on_exc=False)
-        is_order_accepted, resp_obj = _is_shark_order_accepted(status, data)
-
-        if not is_order_accepted:
-            learned_dec = _extract_max_price_decimals(data)
-            if learned_dec is not None:
-                _SYMBOL_MAX_PRICE_DECIMALS[clean_sym] = learned_dec
-                clean_entry = round_price(clean_sym, entry)
-                clean_sl = enforce_sl_above_liquidation(clean_sym, clean_entry, round_price(clean_sym, sl), side, self.leverage)
-                if side == "BUY" and clean_sl >= clean_entry:
-                    clean_sl = round_price(clean_sym, clean_entry * 0.995)
-                elif side == "SELL" and clean_sl <= clean_entry:
-                    clean_sl = round_price(clean_sym, clean_entry * 1.005)
-                clean_tp1 = round_price(clean_sym, tp1)
-                clean_tp2 = round_price(clean_sym, tp2)
-                clean_tp3 = round_price(clean_sym, tp3) if tp3 is not None else clean_tp2
-                order_payload["stopLossPrice"] = clean_sl
-                if not force_market:
-                    order_payload["price"] = clean_entry
-                logger.warning(f"🔄 Retrying {clean_sym} order with Shark max price precision ({learned_dec} dec): Entry={clean_entry}, SL={clean_sl}")
-                status, data = await self.shark_post(session, "/v1/order/place-order", order_payload, _retry_on_exc=False)
-                is_order_accepted, resp_obj = _is_shark_order_accepted(status, data)
-
-        if not is_order_accepted and _is_contract_not_found_error(data):
-            mark_unsupported_shark_contract(clean_sym)
+        status, data, is_order_accepted, resp_obj = await self._post_order_with_precision_heal(
+            session,
+            clean_sym,
+            order_payload,
+            raw_entry=entry,
+            raw_sl=sl,
+            raw_qty=total_qty,
+            retry_on_exc=False,
+        )
+        if not is_order_accepted and is_unsupported_shark_contract(clean_sym):
             return {"status": "skipped", "reason": f"{clean_sym} is not listed on Shark Exchange (Error 2303 — signal only).", "unsupported_contract": True}
+        total_qty = order_payload["quantity"]
+        tp1_qty = total_qty
+        clean_sl = float(order_payload.get("stopLossPrice") or clean_sl)
+        if not force_market and order_payload.get("price") is not None:
+            clean_entry = order_payload["price"]
+        clean_tp1 = round_price(clean_sym, tp1)
+        clean_tp2 = round_price(clean_sym, tp2)
+        clean_tp3 = round_price(clean_sym, tp3) if tp3 is not None else clean_tp2
 
         if is_order_accepted:
             order_id = (
@@ -2034,19 +2132,25 @@ class SharkExchangeExecutor:
             "quantity": actual_qty,
             "stopLossPrice": clean_sl
         }
-        status_sl, res_sl = await self.shark_post(session, "/v1/order/place-order", sl_payload)
+        status_sl, res_sl, _, _ = await self._post_order_with_precision_heal(
+            session, clean_sym, sl_payload, raw_sl=sl, raw_qty=actual_qty
+        )
         if status_sl == 400 and isinstance(res_sl, dict) and res_sl.get("error") in ("3023", "3025"):
             logger.info(f"Fill Protection: SL already exists for {clean_sym} (Skipped redundant placement).")
         elif status_sl not in (200, 201):
             logger.warning(f"Fill Protection SL initial attempt failed for {clean_sym} (Status {status_sl}): {res_sl}. Retrying SL away from market...")
             safe_retry_sl = clean_sl * 0.997 if direction.upper() in ("BUY", "LONG") else clean_sl * 1.003
             sl_payload["stopLossPrice"] = round_price(clean_sym, safe_retry_sl)
-            st_retry, res_retry = await self.shark_post(session, "/v1/order/place-order", sl_payload)
+            st_retry, res_retry, _, _ = await self._post_order_with_precision_heal(
+                session, clean_sym, sl_payload, raw_sl=safe_retry_sl, raw_qty=actual_qty
+            )
             if st_retry in (200, 201):
-                logger.info(f"Fill Protection SL emergency retry SUCCESS for {clean_sym} at {sl_payload['stopLossPrice']}")
+                clean_sl = sl_payload["stopLossPrice"]
+                logger.info(f"Fill Protection SL emergency retry SUCCESS for {clean_sym} at {clean_sl}")
             else:
                 logger.error(f"🚨 CRITICAL: Fill Protection SL FAILED for {clean_sym} after retry: {res_retry}")
         else:
+            clean_sl = sl_payload["stopLossPrice"]
             logger.info(f"Fill Protection SL for {clean_sym}: Status {status_sl} - {res_sl}")
 
         # 0. Clean up any existing TP bracket/limit orders on position to enforce single 100% TP1
@@ -2077,10 +2181,13 @@ class SharkExchangeExecutor:
                     "quantity": tp1_qty,
                     "price": clean_tp1
                 }
-                st, res = await self.shark_post(session, "/v1/order/place-order", tp1_payload)
+                st, res, _, _ = await self._post_order_with_precision_heal(
+                    session, clean_sym, tp1_payload, raw_entry=tp1, raw_qty=actual_qty
+                )
                 if st in (200, 201):
                     tp1_order_placed = True
-                    logger.info(f"100% TP1 placed for {clean_sym} at {clean_tp1} qty={tp1_qty} (LIMIT)")
+                    clean_tp1 = tp1_payload["price"]
+                    logger.info(f"100% TP1 placed for {clean_sym} at {clean_tp1} qty={tp1_payload['quantity']} (LIMIT)")
                 else:
                     logger.warning(f"TP1 failed for {clean_sym}: {res}")
 
@@ -2096,7 +2203,9 @@ class SharkExchangeExecutor:
                 "quantity": actual_qty,
                 "price": clean_tp1
             }
-            await self.shark_post(session, "/v1/order/place-order", emergency_tp)
+            await self._post_order_with_precision_heal(
+                session, clean_sym, emergency_tp, raw_entry=tp1, raw_qty=actual_qty
+            )
 
         # 4. Safe Telegram Fill Alert & Tenant DB State Sync (Fires only once per unique positionId on broker)
         if pos_id and pos_id not in self._notified_filled_positions:
@@ -2225,7 +2334,9 @@ class SharkExchangeExecutor:
                 "quantity":     clean_qty,
                 "stopLossPrice": clean_new_sl,
             }
-            status, res = await self.shark_post(session, "/v1/order/place-order", sl_payload)
+            status, res, _, _ = await self._post_order_with_precision_heal(
+                session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty
+            )
 
             # ── Error 3023 Auto-Recovery: force-purge any hidden old SL and retry ──
             if status == 400 and isinstance(res, dict) and res.get("error") == "3023":
@@ -2237,10 +2348,12 @@ class SharkExchangeExecutor:
                         if del_p:
                             await self.shark_delete(session, "/v1/order/delete-order", del_p)
                 # Retry placing new SL
-                status, res = await self.shark_post(session, "/v1/order/place-order", sl_payload)
+                status, res, _, _ = await self._post_order_with_precision_heal(
+                    session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty
+                )
 
             if status in (200, 201):
-                logger.info(f"Placed trailed SL for {clean_sym} at {clean_new_sl}.")
+                logger.info(f"Placed trailed SL for {clean_sym} at {sl_payload['stopLossPrice']}.")
                 return True
 
             # ── Handle error 3011: SL would activate instantly (price at/near trigger) ──
@@ -2248,14 +2361,14 @@ class SharkExchangeExecutor:
             fallback_sl = None
             if "3011" in err_str or "activated instantly" in err_str:
                 logger.warning(f"SL at {clean_new_sl} would activate instantly for {clean_sym}. Retrying 0.3% away...")
-                if exit_side == "SELL":   # LONG — SL is below price
-                    fallback_sl = round_price(clean_sym, clean_new_sl * 0.997)
-                else:                      # SHORT — SL is above price
-                    fallback_sl = round_price(clean_sym, clean_new_sl * 1.003)
+                raw_fb_sl = (clean_new_sl * 0.997) if exit_side == "SELL" else (clean_new_sl * 1.003)
+                fallback_sl = round_price(clean_sym, raw_fb_sl)
                 sl_payload["stopLossPrice"] = fallback_sl
-                status2, res2 = await self.shark_post(session, "/v1/order/place-order", sl_payload)
+                status2, res2, _, _ = await self._post_order_with_precision_heal(
+                    session, clean_sym, sl_payload, raw_sl=raw_fb_sl, raw_qty=actual_qty
+                )
                 if status2 in (200, 201):
-                    logger.info(f"Placed fallback SL for {clean_sym} at {fallback_sl} (0.3% buffer).")
+                    logger.info(f"Placed fallback SL for {clean_sym} at {sl_payload['stopLossPrice']} (0.3% buffer).")
                     return True
                 else:
                     logger.warning(f"Fallback SL also failed for {clean_sym}: {res2}")
@@ -2266,7 +2379,9 @@ class SharkExchangeExecutor:
             clean_prev_sl = round_price(clean_sym, prev_sl_price) if prev_sl_price > 0 else 0.0
             if clean_prev_sl > 0 and clean_prev_sl not in (clean_new_sl, fallback_sl):
                 restore_payload = dict(sl_payload, stopLossPrice=clean_prev_sl)
-                st_rst, res_rst = await self.shark_post(session, "/v1/order/place-order", restore_payload)
+                st_rst, res_rst, _, _ = await self._post_order_with_precision_heal(
+                    session, clean_sym, restore_payload, raw_sl=prev_sl_price, raw_qty=actual_qty
+                )
                 if st_rst in (200, 201):
                     logger.warning(f"🛡️ Restored previous SL for {clean_sym} at {clean_prev_sl} after trailed SL failure.")
                 else:
@@ -2324,6 +2439,13 @@ class SharkExchangeExecutor:
 
             actual_qty = abs(float(pos.get("quantity") or pos.get("positionAmount") or (qty or 0)))
             clean_qty = round_coin_qty(clean_sym, actual_qty, price=clean_new_tp)
+            if actual_qty > 0 and clean_qty > actual_qty:
+                clean_qty = actual_qty
+
+            prev_tp_price = (
+                float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or 0)
+                if tp_orders else 0.0
+            )
 
             # 3. Cancel old TP orders
             for o in tp_orders:
@@ -2346,12 +2468,20 @@ class SharkExchangeExecutor:
                 "quantity": clean_qty,
                 "price": clean_new_tp
             }
-            st, res = await self.shark_post(session, "/v1/order/place-order", tp_payload)
+            st, res, _, _ = await self._post_order_with_precision_heal(
+                session, clean_sym, tp_payload, raw_entry=new_tp, raw_qty=actual_qty
+            )
             if st in (200, 201):
-                logger.info(f"Successfully placed updated TP for {clean_sym} at {clean_new_tp} qty={clean_qty}")
+                logger.info(f"Successfully placed updated TP for {clean_sym} at {tp_payload['price']} qty={tp_payload['quantity']}")
                 return True
             else:
                 logger.warning(f"Could not place updated TP for {clean_sym}: {res}")
+                clean_prev_tp = round_price(clean_sym, prev_tp_price) if prev_tp_price > 0 else 0.0
+                if clean_prev_tp > 0 and clean_prev_tp != tp_payload["price"]:
+                    restore_tp = dict(tp_payload, price=clean_prev_tp)
+                    st_r, _ = await self.shark_post(session, "/v1/order/place-order", restore_tp)
+                    if st_r in (200, 201):
+                        logger.warning(f"🛡️ Restored previous TP for {clean_sym} at {clean_prev_tp} after new TP failure.")
                 return False
 
         except Exception as e:

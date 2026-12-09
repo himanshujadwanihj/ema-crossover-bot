@@ -3742,6 +3742,61 @@ class TestSharkContractPrecisionAndUnsupportedGuard(unittest.IsolatedAsyncioTest
             self.assertEqual(silver_calls[1][1]["price"], 5.123)
             self.assertEqual(silver_calls[2][1]["price"], 5.12)
             self.assertEqual(ex_mod.round_price("MYNEWCOINUSDT", 5.678), 5.68)
+
+            # 4. Runtime 3008 ("Quantity precision should be less than 1") & 3007 inside brackets + modify_take_profit restore & clamp
+            self.assertEqual(ex_mod.round_price("BZ/USDT", 72.345), 72.34)
+            qty_calls = []
+
+            async def _qty_post(session, endpoint, payload, **kwargs):
+                qty_calls.append((endpoint, dict(payload)))
+                if endpoint == "/v1/exchange/update/leverage":
+                    return 200, {"ok": True}
+                if len(qty_calls) == 2:
+                    return 400, {"error": "3008", "message": "Bad request", "details": "Quantity precision should be less than 1"}
+                return 200, {"orderId": "ord_3008_ok", "clientOrderId": "cid_3008_ok"}
+
+            acc.shark_post = _qty_post
+            with patch("config.is_weekend_trading_blocked", return_value=False):
+                res_q = await acc.execute_signal_trade(
+                    dummy_sess, "FILNEW/USDT", "BUY", 50.0, 48.0, 53.0, 55.0, allow_during_maintenance=True
+                )
+            self.assertEqual(res_q["status"], "success")
+            self.assertEqual(qty_calls[2][1]["quantity"], int(round(qty_calls[1][1]["quantity"])))
+            self.assertEqual(ex_mod.round_coin_qty("FILNEWUSDT", 4.6, price=50.0), 5)
+
+            acc.get_open_orders = AsyncMock(return_value=[{"placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 53.5, "clientOrderId": "tp_old_1"}])
+            acc.get_open_position = AsyncMock(return_value={"positionId": "pos1", "quantity": 4.2, "entryPrice": 50.0})
+            acc.shark_delete = AsyncMock(return_value=(200, {"ok": True}))
+            mtp_calls = []
+
+            async def _mtp_post(session, endpoint, payload, **kwargs):
+                mtp_calls.append(dict(payload))
+                if payload["price"] != 53.5:
+                    return 400, {"error": "3029", "details": "rejected"}
+                return 200, {"orderId": "tp_restored_1"}
+
+            acc.shark_post = _mtp_post
+            ok_mtp = await acc.modify_take_profit(dummy_sess, "FILNEWUSDT", "BUY", 54.123)
+            self.assertFalse(ok_mtp)
+            self.assertEqual(len(mtp_calls), 2)
+            self.assertLessEqual(mtp_calls[0]["quantity"], 4.2)
+            self.assertEqual(mtp_calls[1]["price"], 53.5)
+
+            acc.get_open_orders = AsyncMock(return_value=[{"placeType": "POSITION", "type": "STOP_MARKET", "stopLossPrice": 3.9, "clientOrderId": "sl_old_1"}])
+            acc.get_open_position = AsyncMock(return_value={"positionId": "pos1", "quantity": 4.2, "entryPrice": 4.0})
+            sl_calls = []
+
+            async def _sl_3007_post(session, endpoint, payload, **kwargs):
+                sl_calls.append(dict(payload))
+                if len(sl_calls) == 1:
+                    return 400, {"error": "3007", "details": "Price precision should be less than 2"}
+                return 200, {"orderId": "sl_ok_1"}
+
+            acc.shark_post = _sl_3007_post
+            ok_sl = await acc.modify_stop_loss(dummy_sess, "BRACKTESTUSDT", "BUY", 4.123, 4.2, is_trailed=True)
+            self.assertTrue(ok_sl)
+            self.assertEqual(sl_calls[0]["stopLossPrice"], 4.123)
+            self.assertEqual(sl_calls[1]["stopLossPrice"], 4.1)
         finally:
             ex_mod.clear_shark_contract_caches()
 
