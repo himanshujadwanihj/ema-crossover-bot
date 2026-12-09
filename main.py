@@ -1909,6 +1909,27 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
     except Exception as e_ntf:
         logger.error(f"Error dispatching rejection notice for {symbol}: {e_ntf}", exc_info=True)
 
+_AUTO_FILTER_LOG_CACHE: dict[tuple, float] = {}
+
+
+def _log_auto_filter_once(cand: dict, reason: str) -> None:
+    """Logs auto-trade candidate filtering at INFO once per candle/reason window; repeats go to DEBUG."""
+    sym = str(cand.get("symbol") or "")
+    sig = str(cand.get("signal") or "")
+    cts = str(cand.get("candle_ts") or "")
+    key = (sym, sig, cts, str(reason or ""))
+    now_t = time.time()
+    if len(_AUTO_FILTER_LOG_CACHE) > 500:
+        cutoff = now_t - 1800.0
+        for k in [k0 for k0, ts in _AUTO_FILTER_LOG_CACHE.items() if ts < cutoff]:
+            _AUTO_FILTER_LOG_CACHE.pop(k, None)
+    if (now_t - _AUTO_FILTER_LOG_CACHE.get(key, 0.0)) >= 1800.0:
+        _AUTO_FILTER_LOG_CACHE[key] = now_t
+        logger.info(f"Auto-trade filtered candidate {sym} [{sig}]: {reason}")
+    else:
+        logger.debug(f"Auto-trade filtered candidate {sym} [{sig}]: {reason}")
+
+
 _SAAS_CAND_FIELDS = (
     "symbol", "signal", "entry", "sl", "tp1", "tp2", "aligned_count",
     "adx", "entry_adx_1h", "is_choppy_entry", "is_runaway_chase", "is_special",
@@ -2569,7 +2590,7 @@ async def main_loop():
                                 if is_ok:
                                     eligible_candidates.append(c)
                                 else:
-                                    logger.info(f"Auto-trade filtered candidate {c.get('symbol')} [{c.get('signal')}]: {reason}")
+                                    _log_auto_filter_once(c, reason)
                                     from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
                                     from config import is_weekend_trading_blocked
                                     from state import update_trade_outcome, _make_key
