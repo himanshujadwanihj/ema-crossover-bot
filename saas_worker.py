@@ -333,6 +333,14 @@ async def dispatch_candidate_batch(
             continue
 
         try:
+            from indicators import is_choppy_adx_regime
+            from market_cache import get_symbol_1h_adx_snapshot
+            _a1, _ap = get_symbol_1h_adx_snapshot(sym)
+            _e_adx = _a1 if _a1 is not None else (cand.get("entry_adx_1h") or cand.get("adx"))
+            if cand.get("entry_adx_1h") is None and _e_adx is not None:
+                cand["entry_adx_1h"] = _e_adx
+            if "is_choppy_entry" not in cand:
+                cand["is_choppy_entry"] = is_choppy_adx_regime(adx1=_a1, adx1_prev=_ap, entry_adx=_e_adx)
             shark_res = await executor.execute_signal_trade(
                 session,
                 sym,
@@ -342,8 +350,9 @@ async def dispatch_candidate_batch(
                 cand["tp1"],
                 cand["tp2"],
                 aligned_count=stars,
-                adx=cand.get("adx"),
+                adx=cand.get("entry_adx_1h") or cand.get("adx"),
                 skip_accounts=blocked_acc_names,
+                is_choppy=cand.get("is_choppy_entry"),
             )
         except Exception as e_exec:
             logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

@@ -174,12 +174,12 @@
           <span class="text-lg">🛡️</span>
           <div>
             <strong class="text-emerald-400">Institutional Execution & Risk Shields:</strong>
-            All trades execute at 10x leverage with strict 4.0% free-margin sizing (Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss (45m on ETH 15M), crypto trades arm fee-buffered Breakeven (Entry &plusmn; 0.12% CTC) at +0.90R (1.5R trades) / +1.15R (2.2R Runaway &amp; Squeeze; +1.20R BTC/ETH 1H; Commodities &amp; ETH 15M exempt), and targets book 100% full profit at 1.5R / 2.2R.
+            All trades execute at 10x leverage with regime-adaptive free-margin sizing (4.0% in Trending 1H ADX / 3.0% in Choppy 1H ADX; Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss (45m on ETH 15M), Auto-BE arms at +0.75R (&rarr; +0.22% Cash-in-Hand) when Choppy vs +0.85R (&rarr; +0.12% CTC) when Trending (+1.10R Chop / +1.15R–1.20R Trend on 2.2R Runaway &amp; Squeeze; ETH 15M exempt), and targets book 100% full profit at 1.5R / 2.2R.
             <div class="mt-1.5 flex flex-wrap gap-2 text-[11px]">
               <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Gate (60–72/100 + &gt;77 Override) &amp; Strict 2★ (ADX&ge;24, Vol&ge;1x, MACD)</span>
               <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Crypto / 2 Commodity/Side (BE Exempt)</span>
               <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze, 3h Post-SL &amp; BTC Shock</span>
-              <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.90R / +1.15R Auto-BE &amp; 100% Target</span>
+              <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.75R Chop (+0.22%) / +0.85R Trend BE</span>
               <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-Consecutive-SL/BE Breaker (120m Cooldown)</span>
             </div>
           </div>
@@ -646,9 +646,9 @@
           </div>
           <!-- Item 4 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-purple-400 font-bold text-sm mb-1">4. +0.90R / +1.15R &amp; Night +0.50R BE</div>
+            <div class="text-purple-400 font-bold text-sm mb-1">4. +0.75R Chop / +0.85R Trend &amp; Night +0.50R BE</div>
             <div class="text-slate-400 leading-relaxed">
-              Locks live SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R), +1.15R/+1.20R (2.2R Sq &amp; Runaways; Commodities &amp; ETH 15M exempt), plus <strong>+0.50R Overnight BE</strong> during Night Pause (12:30–05:30 IST).
+              In Choppy 1H ADX (&lt;25 or fading), sizes 3.0% margin and locks +0.22% Cash-in-Hand at +0.75R; in Trending 1H ADX (&ge;25), uses 4.0% margin, locks +0.12% CTC at +0.85R (+1.15R/+1.20R on 2.2R), plus <strong>+0.50R Overnight BE</strong> (12:30–05:30 IST).
             </div>
           </div>
           <!-- Item 5 -->
@@ -1160,7 +1160,7 @@
             </div>
             <div class="p-3 bg-slate-950/60 rounded border border-slate-800">
               <span class="text-emerald-400 font-bold block mb-1">✅ Capital Protection Guarantee:</span>
-              Because margin is capped at <strong>4.0% free margin per trade</strong> (with +0.90R/+1.15R auto-breakeven and a 5-SL daily circuit breaker), severe loss streaks remain tightly bounded. Zero liquidation risk.
+              Because margin is capped at <strong>4.0% Trend / 3.0% Chop free margin per trade</strong> (with regime-adaptive +0.75R/+0.85R auto-breakeven and a 5-SL/BE 120m circuit breaker), severe loss streaks remain tightly bounded. Zero liquidation risk.
             </div>
           </div>
         </div>
@@ -1306,9 +1306,9 @@
 
           <!-- Shield 4 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-purple-400 font-bold text-sm mb-1">🛡️ +0.90R / +1.15R Auto-BE &amp; Night +0.50R Lock</div>
+            <div class="text-purple-400 font-bold text-sm mb-1">🛡️ +0.75R Chop (+0.22%) / +0.85R Trend Auto-BE &amp; Night Lock</div>
             <div class="text-slate-300 leading-relaxed">
-              Locks live SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R trades), +1.15R/+1.20R (2.2R Squeezes &amp; Runaways; Commodities &amp; ETH 15M exempt), plus <strong>+0.50R Overnight BE</strong> during Night Maintenance (12:30–05:30 IST).
+              Regime-adaptive 1H ADX protection: Choppy setups use 3.0% margin &amp; lock +0.22% Cash-in-Hand at +0.75R; Trending setups use 4.0% margin, lock +0.12% CTC at +0.85R (+1.15R/+1.20R on 2.2R), plus <strong>+0.50R Overnight BE</strong> (12:30–05:30 IST).
             </div>
           </div>
 
@@ -1679,7 +1679,7 @@
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
             <div class="font-bold text-amber-400 mb-1">Rule 3: Risk vs Ruin Immunity</div>
-            <div class="text-slate-400">Dynamic 4.0% free-margin sizing with liquidation-clamped SL and +0.90R/+1.15R auto-breakeven (0.12% CTC) makes account liquidation mathematically impossible.</div>
+            <div class="text-slate-400">Dynamic 4.0% Trend / 3.0% Chop free-margin sizing with liquidation-clamped SL and +0.75R/+0.85R auto-breakeven makes account liquidation mathematically impossible.</div>
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
             <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-Consecutive-SL/BE Breaker</div>
@@ -1815,9 +1815,9 @@
         <!-- Card 3 -->
         <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-purple-500">
           <div class="text-3xl mb-3">🛡️</div>
-          <h4 class="text-base font-bold text-white mb-2">+0.90R / +1.15R Auto-BE &amp; Night +0.50R</h4>
+          <h4 class="text-base font-bold text-white mb-2">+0.75R Chop / +0.85R Trend Auto-BE</h4>
           <p class="text-xs text-slate-300 leading-relaxed">
-            Locks SL to Entry &plusmn; 0.12% CTC at +0.90R (1.5R), +1.15R/+1.20R (2.2R Sq &amp; Runaways; Commodities/ETH 15M exempt), &amp; arms +0.50R Overnight BE during Night Pause (12:30–05:30 IST).
+            Choppy 1H ADX uses 3.0% size &amp; locks +0.22% Cash-in-Hand at +0.75R; Trending uses 4.0% size &amp; locks +0.12% CTC at +0.85R (+1.15R/+1.20R on 2.2R), plus +0.50R Overnight BE (12:30–05:30 IST).
           </p>
         </div>
 
@@ -1929,7 +1929,7 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">4. Letting Winners Turn Red</td>
                 <td class="py-3 px-3 text-slate-300">Exiting at +0.4R out of fear, or refusing to book at target and watching +1.4R reverse into a full -1R stop-loss.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Fee-Buffered Auto-BE (Entry ± 0.12% CTC)</strong> arms at +0.90R (1.5R), +1.15R (&ge;2.0R), +1.20R (BTC/ETH 1H) or +0.50R Overnight (Commodities &amp; ETH 15M Squeeze exempt), and books 100% profit at Target.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Regime-Adaptive Auto-BE &amp; Cash-Lock</strong> arms at +0.75R (&rarr; +0.22% Cash-in-Hand) when Choppy 1H ADX vs +0.85R (&rarr; +0.12% CTC) when Trending (+1.15R/&ge;2.0R, +1.20R BTC/ETH 1H, +0.50R Overnight), and books 100% profit at Target.</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">5. Entry Price &amp; FOMO</td>
@@ -1977,20 +1977,20 @@
             <strong class="text-rose-300">Manual Failure:</strong> After two quick stop-outs on choppy CPI/news days, a human trader doubles position size to break even by evening—wiping 3 weeks of steady gains in one session.
           </p>
           <p class="text-xs text-emerald-300/90 leading-relaxed">
-            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 consecutive stop-losses/breakevens automatically triggers a 120-minute execution pause (only real TP wins reset), plus a 3-hour post-SL cooldown on the same coin/side unless a trend change or T5 reversal triggers.
+            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% Trend / 3.0% Chop free margin, and hitting 5 consecutive stop-losses/breakevens automatically triggers a 120-minute execution pause (only real TP wins reset), plus a 3-hour post-SL cooldown on the same coin/side unless a trend change or T5 reversal triggers.
           </p>
         </div>
 
         <div class="glass-card rounded-2xl p-5 border-t-4 border-t-amber-500 space-y-2">
           <div class="flex items-center justify-between">
             <h4 class="text-sm font-extrabold text-white">💸 Trap #2: Profitable Trades Turning Red</h4>
-            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 0.12% CTC Auto-BE</span>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Regime Auto-BE / +0.22% Lock</span>
           </div>
           <p class="text-xs text-slate-300 leading-relaxed">
             <strong class="text-rose-300">Manual Failure:</strong> Watching a position hit +1.1R while away from the screen, only to come back an hour later stopped out for a full -1.0R loss plus taker commissions &amp; GST.
           </p>
           <p class="text-xs text-emerald-300/90 leading-relaxed">
-            <strong>AlphaSniper Rule:</strong> Engine monitors every tick and shifts SL to Entry ± 0.12% Cost-to-Cover once +0.90R / +1.15R (+0.50R overnight) is crossed—protecting fees and capital automatically.
+            <strong>AlphaSniper Rule:</strong> Engine monitors every tick and locks Entry ± 0.22% Cash-in-Hand at +0.75R in Choppy 1H ADX or Entry ± 0.12% Cost-to-Cover at +0.85R in Trending (+1.15R 2.2R / +0.50R overnight)—protecting fees and capital automatically.
           </p>
         </div>
 

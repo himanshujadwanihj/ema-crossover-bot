@@ -2605,6 +2605,13 @@ async def main_loop():
 
                                 eligible_candidates.sort(key=_coin_tier_rank, reverse=True)
                                 top_candidates = eligible_candidates
+                                from indicators import is_choppy_adx_regime
+                                from market_cache import get_symbol_1h_adx_snapshot
+                                for _c in top_candidates:
+                                    _a1, _ap = get_symbol_1h_adx_snapshot(_c.get("symbol", ""))
+                                    _e_adx = _a1 if _a1 is not None else _c.get("adx")
+                                    _c["entry_adx_1h"] = _e_adx
+                                    _c["is_choppy_entry"] = is_choppy_adx_regime(adx1=_a1, adx1_prev=_ap, entry_adx=_e_adx)
                                 logger.info(f"🏆 ALL {len(top_candidates)} ELIGIBLE SETUP(S) QUEUED FOR MULTI-TENANT SAAS EXECUTION.")
                                 from saas_worker import signal_worker, dispatch_candidate_batch
                                 if os.getenv("SAAS_ASYNC_FANOUT", "true").lower() in ("1", "true", "yes"):

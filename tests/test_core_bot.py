@@ -718,11 +718,12 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         tp_ord_1 = {"symbol": "SOLUSDT", "orderId": "tp1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.20"}
         shared_state = _make_state()
 
-        # 1. +0.80R (< 0.90R threshold 101.35) must NOT arm Auto-BE
+        # 1. Trending regime (+0.80R < 0.85R threshold) must NOT arm Auto-BE
         ex1.get_open_positions = AsyncMock(return_value=[pos_below])
         ex1.get_open_orders = AsyncMock(return_value=[sl_ord_1, tp_ord_1])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.5)), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
              patch("indicators.get_sl_cap_percent", return_value=0.0175), \
@@ -730,7 +731,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         ex1.modify_stop_loss.assert_not_awaited()
 
-        # 2. +0.92R (101.38 >= 101.35) arms +0.12% fee-buffered BE (100.12) and Auto-Heal does NOT revert SL
+        # 2. +0.92R (101.38 >= 101.275 Trending 0.85R) arms +0.12% fee-buffered BE (100.12) and Auto-Heal does NOT revert SL
         pos_hit = dict(pos_below, markPrice="101.38")
         tp_ord_hit = dict(tp_ord_1, curMarketPrice="101.38")
         sl_ord_be = dict(sl_ord_1, stopPrice="100.12", stopLossPrice="100.12")
@@ -738,6 +739,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         ex1.get_open_orders = AsyncMock(side_effect=[[sl_ord_1, tp_ord_hit], [sl_ord_be]])
         with patch("state.get_latest_symbol_state", side_effect=lambda s: shared_state), \
              patch("state.update_latest_shark_state", side_effect=lambda s, u: shared_state.update(u) or True), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.0, 27.5)), \
              patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
              patch("indicators.get_min_sl_percent", return_value=0.010), \
              patch("indicators.get_sl_cap_percent", return_value=0.0175), \
@@ -745,7 +747,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             await ex1.sync_and_manage_live_orders(session=MagicMock())
         self.assertEqual(ex1.modify_stop_loss.await_count, 1)
         self.assertAlmostEqual(ex1.modify_stop_loss.call_args[0][3], 100.12, places=4)
-        self.assertIn("+0.9R PROFIT LOCK", ex1.send_alert.call_args[0][0])
+        self.assertIn("+0.85R PROFIT LOCK", ex1.send_alert.call_args[0][0])
 
         # 3. Account 2 still has live SL=99.0 while shared_state["be_hit"]=True -> Account 2 MUST ALSO arm BE!
         sl_ord_2 = dict(sl_ord_1)
@@ -3902,6 +3904,110 @@ class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
                 t5_cand = dict(base, is_t5_bottom_long=True, min_1d_rsi_48h=28.0, daily_rsi=31.0, has_taker_data=True, delta_pct=2.0)
                 ok_t5, _ = await check_elig(t5_cand)
                 self.assertTrue(ok_t5)
+
+    async def test_b10_choppy_adx_sizing_cash_lock_and_cb_integrity(self):
+        """Verifies B10: Chop vs Trend 1H ADX detection, 3%/4% margin sizing, +0.75R +0.22% Cash-Lock vs +0.85R +0.12% CTC, and sub-TP CB non-reset."""
+        import indicators as ind
+        import market_cache as mc
+        import state as st
+        from executor import SharkExchangeExecutor
+
+        # 1. Exact B10 POST_CHOP_ADX rules
+        self.assertTrue(ind.is_choppy_adx_regime(adx1=24.2, adx1_prev=24.5, entry_adx=24.5))
+        self.assertTrue(ind.is_choppy_adx_regime(adx1=26.2, adx1_prev=26.6, entry_adx=28.0))
+        self.assertTrue(ind.is_choppy_adx_regime(adx1=27.0, adx1_prev=28.2, entry_adx=27.2))
+        self.assertFalse(ind.is_choppy_adx_regime(adx1=28.5, adx1_prev=28.3, entry_adx=28.0))
+
+        # 2. Sizing: 3.0% margin (Rs 1500) in Chop vs 4.0% (Rs 2000) in Trend on Rs 50,000 wallet
+        ex = SharkExchangeExecutor("B10Test", "key1_1234567890", "sec1_1234567890", "http://127.0.0.1")
+        ex.enabled = True
+        ex.leverage = 10
+        ex.extract_order_qty = lambda o: float(o.get("qty") or 0)
+        ex._tp_order_count_cache = {"SOLUSDT": 1}
+        ex._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+        ex._tp_sl_heal_lock = {}
+        ex.cancel_over_limit_pending_orders = AsyncMock()
+        ex.sweep_expired_entry_orders = AsyncMock()
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+        ex.send_alert = AsyncMock()
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["SOL/USDT"] = {"timeframes": {"1H": {"adx": 22.0, "adx_prev": 23.0}}}
+            snap = mc.get_symbol_1h_adx_snapshot("SOLUSDT")
+            self.assertEqual(snap, (22.0, 23.0))
+
+            _, _, _, _, m_chop, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.5, available_margin_inr=50000.0)
+            self.assertAlmostEqual(m_chop * ex.usd_inr_rate, 1500.0, places=2)
+
+            mc.MARKET_CACHE["SOL/USDT"] = {"timeframes": {"1H": {"adx": 29.0, "adx_prev": 28.4}}}
+            _, _, _, _, m_trend, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.5, available_margin_inr=50000.0)
+            self.assertAlmostEqual(m_trend * ex.usd_inr_rate, 2000.0, places=2)
+
+            # 3. Dynamic Auto-BE in live monitor: +0.76R (101.14 on entry=100, sl=98.5)
+            pos_76 = [{"symbol": "SOLUSDT", "positionType": "LONG", "quantity": "10", "entryPrice": "100.0", "markPrice": "101.14", "liquidationPrice": "90.0"}]
+            sl_ord = {"symbol": "SOLUSDT", "orderId": "s1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "reduceOnly": True, "stopPrice": "98.5", "stopLossPrice": "98.5", "qty": "10"}
+            tp_ord = {"symbol": "SOLUSDT", "orderId": "t1", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "reduceOnly": True, "price": "102.25", "qty": "10", "curMarketPrice": "101.14"}
+            st_base = {
+                "symbol": "SOLUSDT", "side": "BUY", "direction": "BUY",
+                "initial_sl": 98.5, "cur_sl": 98.5, "tp1": 102.25,
+                "tp1_hit": False, "tp2_hit": False, "status": "OPEN",
+                "target_r": 1.5, "unique_key": "1H_EMA26_SupportRetest", "auto_be_r": 0.0, "entry_adx": 29.0,
+            }
+
+            ex.get_open_positions = AsyncMock(return_value=pos_76)
+            ex.get_open_orders = AsyncMock(return_value=[sl_ord, tp_ord])
+            with patch("state.get_latest_symbol_state", side_effect=lambda s: dict(st_base)), \
+                 patch("state.update_latest_shark_state", return_value=True), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+                 patch("indicators.get_min_sl_percent", return_value=0.010), \
+                 patch("indicators.get_sl_cap_percent", return_value=0.0225), \
+                 patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+                await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.modify_stop_loss.assert_not_awaited()
+
+            mc.MARKET_CACHE["SOL/USDT"] = {"timeframes": {"1H": {"adx": 27.0, "adx_prev": 28.0}}}
+            st_chop = dict(st_base)
+            sl_chop_done = dict(sl_ord, stopPrice="100.22", stopLossPrice="100.22")
+            ex.get_open_orders = AsyncMock(side_effect=[[sl_ord, tp_ord], [sl_chop_done]])
+            with patch("state.get_latest_symbol_state", side_effect=lambda s: st_chop), \
+                 patch("state.update_latest_shark_state", side_effect=lambda s, u: st_chop.update(u) or True), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+                 patch("indicators.get_min_sl_percent", return_value=0.010), \
+                 patch("indicators.get_sl_cap_percent", return_value=0.0225), \
+                 patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+                await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.modify_stop_loss.assert_awaited_once()
+            self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 100.22, places=4)
+            self.assertTrue(st_chop.get("chop_be_locked"))
+            self.assertIn("CHOP CASH-LOCK", ex.send_alert.call_args[0][0])
+
+            # 4. Close reconciliation: sub-0.65R chop cash-lock (+Rs 45 on 1R=Rs 300) does NOT reset CB streak
+            mem_cb = {}
+            ex._tp_sl_heal_lock = {}
+            ex._tp_order_count_cache = {"SOLUSDT": 1}
+            ex._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+            ex.send_alert.reset_mock()
+            ex.get_open_positions = AsyncMock(return_value=[])
+            ex.get_open_orders = AsyncMock(return_value=[])
+            ex.shark_get = AsyncMock(return_value=(200, [{
+                "positionId": "pos_chop_cash_1", "symbol": "SOLUSDT", "positionType": "LONG",
+                "entryPrice": "100.0", "quantity": "2.0", "realizedProfitInMarginAsset": "45.0", "realizedProfit": "0.44",
+            }]))
+            with patch("state._load", side_effect=lambda: mem_cb), \
+                 patch("state._save", side_effect=lambda d: mem_cb.update(d)), \
+                 patch("state.get_latest_symbol_state", return_value=dict(st_chop, initial_sl=98.5, tp1_hit=False, tp2_hit=False)):
+                st.record_trade_result(True, "BTC/USDT")
+                st.record_trade_result(True, "ETH/USDT")
+                await ex.sync_and_manage_live_orders(session=MagicMock())
+                self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 3)
+                self.assertIn("CHOP CASH-LOCK EXIT", ex.send_alert.call_args[0][0])
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
 
 
 if __name__ == "__main__":
