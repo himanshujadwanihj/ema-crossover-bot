@@ -1639,10 +1639,23 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
         is_retest_eligible = (not in_crypto_shock) and ((symbol in retest_allowed_coins) if is_weekend else True) and (not weekend_blocked)
 
+        active_btc_pos_dir = None
+        from config import is_btc_symbol as _is_btc_scan
+        if _is_btc_scan(symbol):
+            try:
+                from executor import executor as _exec_btc
+                if _exec_btc.is_configured():
+                    _btc_p = await _exec_btc.get_open_position(session, symbol)
+                    if _btc_p and abs(float(_btc_p.get("quantity") or _btc_p.get("positionAmount") or _btc_p.get("holdQty") or _btc_p.get("amount") or _btc_p.get("size") or 0)) > 0:
+                        _raw_bd = str(_btc_p.get("positionType") or _btc_p.get("positionSide") or _btc_p.get("side") or "").upper()
+                        active_btc_pos_dir = "BUY" if _raw_bd in ("LONG", "BUY") else "SELL"
+            except Exception:
+                pass
+
         async def _eval_pullbacks():
             if not is_retest_eligible:
                 return None
-            return await check_symbol_pullbacks(symbol, tf_data, session=session)
+            return await check_symbol_pullbacks(symbol, tf_data, session=session, active_btc_pos_dir=active_btc_pos_dir)
 
         radar_cand, retest_cand, crossover_cands = await asyncio.gather(
             _eval_radar(),
@@ -1661,6 +1674,11 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         elif isinstance(retest_cand, dict):
             raw_cands.append(retest_cand)
 
+        if active_btc_pos_dir and _is_btc_scan(symbol):
+            for _it in raw_cands:
+                if isinstance(_it, dict) and str(_it.get("tf_label") or "").upper() in ("1H", "1HR", "60M") and str(_it.get("signal") or "").upper() == active_btc_pos_dir:
+                    _it["is_btc_continuation_trail"] = True
+
         from config import clean_contract_symbol as _clean_sym
         best_by_sym_dir = {}
         for item in raw_cands:
@@ -1668,7 +1686,7 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
                 continue
             dedup_k = (_clean_sym(symbol), str(item.get("signal") or "").upper())
             rank = (
-                0 if item.get("is_30m_early") else 1,
+                0 if (item.get("is_30m_early") or item.get("is_btc_3m_scalp")) else 1,
                 float(item.get("target_r") or item.get("rr2") or 1.5),
                 1 if item.get("is_dedicated_squeeze") or item.get("is_runaway_chase") else 0,
                 int(item.get("aligned_count") or 0),
@@ -2604,7 +2622,7 @@ async def main_loop():
                                     if is_us_stock_token(rej_sym):
                                         st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_US_STOCK")
-                                    elif is_weekend_trading_blocked(rej_sym):
+                                    elif is_weekend_trading_blocked(rej_sym) or "weekend" in str(reason).lower():
                                         st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
                                         update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
                                     elif is_unsupported_shark_contract(to_shark_symbol(rej_sym)):

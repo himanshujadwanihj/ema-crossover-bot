@@ -156,7 +156,7 @@ def get_full_watchlist():
     except Exception:
         return list(dict.fromkeys(SPECIAL_LIST + WATCHLIST))
 
-async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bool:
+async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, active_btc_pos_dir: str = None) -> bool:
     if not tf_data: return False
 
     # RISK CIRCUIT BREAKER: 5 consecutive SLs -> 1 hour (60m) pause
@@ -522,6 +522,13 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                             continue
 
                 is_special = symbol in SPECIAL_LIST
+                from config import is_btc_symbol
+                is_btc_cont_ret = bool(
+                    tf_label == "1H"
+                    and is_btc_symbol(symbol)
+                    and active_btc_pos_dir
+                    and str(sig_type).upper() == str(active_btc_pos_dir).upper()
+                )
                 if not silent_execution_only:
                     is_ret_queued = await queue_alert(
                         symbol=symbol,
@@ -547,6 +554,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                         macd_signal_val=macd_sig_val,
                         body_ratio=b_ratio,
                         analysis=pb_ai,
+                        is_btc_continuation_trail=is_btc_cont_ret,
                     )
                     if not is_ret_queued:
                         continue
@@ -578,6 +586,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                     "is_3_htf_aligned": is_3_htf_aligned,
                     "is_1h_4h_bull_long": is_1h_4h_bull,
                     "tf_states": tf_states,
+                    "is_btc_continuation_trail": is_btc_cont_ret,
                     "is_30m_early": False,
                     "is_retest": True,
                     "is_special": is_special,

@@ -1053,7 +1053,7 @@ class SharkExchangeExecutor:
                 floored = math.floor(q_src * scale) / scale
                 payload["quantity"] = int(floored) if q_dec == 0 else round(floored, int(q_dec))
             else:
-                payload["quantity"] = round_coin_qty(clean_sym, q_src, price=float(payload.get("price") or 0))
+                payload["quantity"] = round_coin_qty(clean_sym, q_src, price=float(payload.get("price") or raw_entry or 0))
 
         logger.warning(
             f"🔄 Retrying {clean_sym} order with Shark precision cap (price={payload.get('price')}, "
@@ -1419,7 +1419,8 @@ class SharkExchangeExecutor:
         pos_obj: dict,
         entry: float,
         sl: float,
-        tp1: float
+        tp1: float,
+        preserve_tp: bool = False,
     ) -> bool:
         """
         TREND CONTINUATION TRAIL ENGINE (User Directive):
@@ -1532,9 +1533,14 @@ class SharkExchangeExecutor:
             # - For BUY: new TP >= current_tp * 1.002 (extends target upwards into trend)
             # - For SELL: new TP <= current_tp * 0.998 (extends target downwards into trend)
             # - If TP is missing (current_tp == 0), restore it immediately.
+            from state import get_latest_symbol_state as _get_trail_st
+            _st_trail = _get_trail_st(clean_sym) or {}
+            is_full_trail_pos = bool(_st_trail.get("full_trail_mode"))
             is_better_tp = False
             if current_tp == 0:
                 is_better_tp = True
+            elif is_full_trail_pos or preserve_tp:
+                is_better_tp = False
             elif sig_dir == "BUY" and clean_new_tp >= current_tp * 1.002:
                 is_better_tp = True
             elif sig_dir == "SELL" and clean_new_tp <= current_tp * 0.998:
@@ -1703,6 +1709,7 @@ class SharkExchangeExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
+        preserve_tp: bool = False,
         is_choppy: bool = None,
     ) -> dict:
         if not hasattr(self, "_exec_lock") or self._exec_lock is None:
@@ -1713,6 +1720,7 @@ class SharkExchangeExecutor:
                 aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
+                preserve_tp=preserve_tp,
                 is_choppy=is_choppy,
             )
             return res
@@ -1731,6 +1739,7 @@ class SharkExchangeExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
+        preserve_tp: bool = False,
         is_choppy: bool = None,
     ) -> dict:
         """
@@ -1831,7 +1840,9 @@ class SharkExchangeExecutor:
                     if pos_dir == sig_dir:
                         # USER DIRECTIVE: Same coin continuation trade -> Trail SL and Trail TP forward!
                         logger.info(f"🔄 SAME COIN CONTINUATION: {clean_sym} [{sig_dir}]. Trailing open position SL and TP forward!")
-                        await self.trail_position_on_new_signal(session, clean_sym, sig_dir, active_pos, entry, sl, tp1)
+                        await self.trail_position_on_new_signal(
+                            session, clean_sym, sig_dir, active_pos, entry, sl, tp1, preserve_tp=preserve_tp
+                        )
                         return {"status": "trailed", "reason": f"Trailed active {clean_sym} position on trend continuation signal"}
                     else:
                         logger.info(f"Opposite signal {sig_dir} for active {pos_dir} position on {clean_sym}. Shielding active trade.")
@@ -1978,19 +1989,20 @@ class SharkExchangeExecutor:
             self._tp_sl_heal_lock.pop(clean_sym + "_tp1_realigned", None)
             self._reset_symbol_locks(clean_sym)
             self._session_active_symbols[clean_sym] = time.time()
-            self._pending_entry_orders[clean_sym] = {
-                "clientOrderId": actual_cid,
-                "orderId": order_id,
-                "placed_at": time.time(),
-                "symbol": clean_sym,
-                "price": clean_entry,
-                "side": side,
-                "qty": total_qty
-            }
+            if not force_market:
+                self._pending_entry_orders[clean_sym] = {
+                    "clientOrderId": actual_cid,
+                    "orderId": order_id,
+                    "placed_at": time.time(),
+                    "symbol": clean_sym,
+                    "price": clean_entry,
+                    "side": side,
+                    "qty": total_qty
+                }
             self._persist_account_trade_state(
                 clean_sym,
                 side,
-                "resting",
+                "open" if force_market else "resting",
                 client_order_id=str(actual_cid),
                 entry_price=clean_entry,
                 initial_sl=clean_sl,
@@ -2002,11 +2014,21 @@ class SharkExchangeExecutor:
             self._audit(
                 "entry",
                 "success",
-                f"Placed limit {side} @ {clean_entry}, qty={total_qty}, SL={clean_sl}, TP={clean_tp1}",
+                f"Placed {'market' if force_market else 'limit'} {side} @ {clean_entry}, qty={total_qty}, SL={clean_sl}, TP={clean_tp1}",
                 symbol=clean_sym,
                 signal=side,
             )
             logger.info(f"STRICT SLOT RESERVED: {clean_sym} added to local active slots set (Total active: {len(self._session_active_symbols)})")
+
+            if force_market:
+                try:
+                    await asyncio.sleep(0.35)
+                    await self.place_tp_limits(
+                        session, clean_sym, side, clean_entry, clean_tp1, clean_tp2,
+                        tp3=clean_tp3, initial_sl=clean_sl, adx=adx,
+                    )
+                except Exception as e_mkt_tp:
+                    logger.debug(f"Immediate market TP placement deferred to monitor for {clean_sym}: {e_mkt_tp}")
 
             risk_step_est = abs(clean_entry - clean_sl) if (clean_entry and clean_sl and clean_entry != clean_sl) else (clean_entry * 0.015)
             r_ratio_est = round(abs(clean_tp1 - clean_entry) / max(risk_step_est, 1e-8), 1) if (clean_tp1 and clean_entry) else 1.5
@@ -2017,17 +2039,24 @@ class SharkExchangeExecutor:
                 try:
                     bal_summary = await self.get_wallet_balance_summary(session)
                     bal_block = f"\n\n{bal_summary}" if bal_summary else ""
+                    title_txt = "MARKET ORDER EXECUTED" if force_market else "LIMIT ORDER PLACED"
+                    entry_lbl = "Est. Market Entry:" if force_market else "Entry Limit:"
+                    status_txt = (
+                        f"Status: Market position opened immediately. {r_label} Maker Limit TP armed."
+                        if force_market
+                        else f"Status: Entry limit resting on order book. {r_label} Maker Limit TP armed."
+                    )
                     exec_card = (
-                        f"🦈 <b>REAL LIVE TRADE: LIMIT ORDER PLACED (SHARK EXCHANGE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🦈 <b>REAL LIVE TRADE: {title_txt} (SHARK EXCHANGE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                         f"<b>Asset:</b> {clean_sym} [{side}]\n"
-                        f"<b>Entry Limit:</b> {format_price(clean_entry)}\n"
+                        f"<b>{entry_lbl}</b> {format_price(clean_entry)}\n"
                         f"<b>Position Qty:</b> {total_qty}\n"
                         f"<b>Margin Used:</b> ₹{actual_margin_inr:,.0f} INR (~${margin_usdt:.2f} USDT)\n"
                         f"<b>Leverage:</b> {self.leverage}x Fixed\n"
                         f"<b>Notional:</b> ~${notional_usdt:.2f} USDT\n\n"
                         f"🎯 <b>Take-Profit Target ({r_label}):</b> {format_price(clean_tp1)} (100% Full Booking)\n"
                         f"🛡️ <b>Stop-Loss Limit:</b> {format_price(clean_sl)}{bal_block}\n\n"
-                        f"<i>Status: Entry limit resting on order book. {r_label} Maker Limit TP armed.</i>"
+                        f"<i>{status_txt}</i>"
                     )
                     await self.send_alert(exec_card)
                 except Exception as e_al:
@@ -2050,7 +2079,8 @@ class SharkExchangeExecutor:
                 "sl": clean_sl,
                 "tp1": clean_tp1,
                 "tp2": clean_tp2,
-                "tp3": clean_tp3
+                "tp3": clean_tp3,
+                "filled_immediately": bool(force_market),
             }
         else:
             err_msg = str(data)
@@ -4598,6 +4628,7 @@ class MultiAccountExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
+        preserve_tp: bool = False,
         skip_accounts: list = None,
         is_choppy: bool = None,
     ) -> dict:
@@ -4637,6 +4668,7 @@ class MultiAccountExecutor:
                     tp3=tp3, aligned_count=aligned_count, adx=adx,
                     allow_during_maintenance=allow_during_maintenance,
                     force_market=force_market,
+                    preserve_tp=preserve_tp,
                     is_choppy=is_choppy,
                 )
 

@@ -362,6 +362,7 @@ async def dispatch_candidate_batch(
                 aligned_count=stars,
                 adx=cand.get("entry_adx_1h") or cand.get("adx"),
                 force_market=bool(cand.get("force_market", False)),
+                preserve_tp=bool(cand.get("is_btc_3m_scalp")),
                 skip_accounts=blocked_acc_names,
                 is_choppy=cand.get("is_choppy_entry"),
             )
@@ -383,7 +384,13 @@ async def dispatch_candidate_batch(
             if sh_sym not in batch_submitted_by_dir[cand_dir]:
                 batch_submitted_by_dir[cand_dir].append(sh_sym)
             t_qty = shark_res.get("total_qty", 0)
-            record_shark_order_state(sym, sig, cand, t_qty)
+            record_shark_order_state(
+                sym,
+                sig,
+                cand,
+                t_qty,
+                filled_immediately=bool(shark_res.get("filled_immediately")),
+            )
             record_trade_activity_ts()
             try:
                 from main import reset_quiet_scan_stats
