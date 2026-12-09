@@ -4353,6 +4353,59 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(mem_rec[sk]["limit_filled"])
             self.assertIn("limit_filled_at", mem_rec[sk])
 
+    async def test_strategy_conflict_tiers_post_elig_dedup_and_btc_runaway_isolation(self):
+        """Verifies T5 never overrides HTF Trend crosses, same-dir backups survive scan for post-elig dedup, and BTC skips 15M Runaway."""
+        from datetime import datetime, timezone, timedelta
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import main as bot_main
+
+        st_bear = {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"}
+        t5_buy = {"symbol": "SOL/USDT", "signal": "BUY", "tf_label": "1H", "is_t5_bottom_long": True, "is_dedicated_squeeze": True, "is_trap_reversal": True, "quality_score": 82, "aligned_count": 4, "target_r": 2.0, "tf_states": st_bear}
+        htf_sell = {"symbol": "SOL/USDT", "signal": "SELL", "tf_label": "1H", "quality_score": 72, "aligned_count": 4, "target_r": 1.5, "tf_states": st_bear}
+        ret_sell = {"symbol": "SOL/USDT", "signal": "SELL", "tf_label": "1H", "is_retest": True, "quality_score": 88, "aligned_count": 4, "target_r": 1.5, "tf_states": st_bear}
+
+        w_trend = mc.resolve_symbol_direction_conflicts([t5_buy, htf_sell], log_conflicts=True)
+        self.assertEqual(len(w_trend), 1)
+        self.assertEqual(w_trend[0]["signal"], "SELL")
+
+        w_ret = mc.resolve_symbol_direction_conflicts([ret_sell, t5_buy], log_conflicts=True)
+        self.assertEqual(len(w_ret), 1)
+        self.assertEqual(w_ret[0]["signal"], "BUY")
+
+        rc_buy = {"symbol": "SOL/USDT", "signal": "BUY", "tf_label": "15M", "is_runaway_chase": True, "target_r": 2.2, "aligned_count": 3}
+        c1h_buy = {"symbol": "SOL/USDT", "signal": "BUY", "tf_label": "1H", "target_r": 1.5, "aligned_count": 4}
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("fetcher.fetch_all_timeframes_async", AsyncMock(return_value={"1H": pd.DataFrame(), "4H": pd.DataFrame()})), \
+             patch("indicators.get_trend_state", return_value="bullish"), \
+             patch.object(bot_main, "process_symbol_async", AsyncMock(return_value=[rc_buy, c1h_buy])):
+            scan_out = await bot_main.scan_single_symbol_async(MagicMock(), "SOL/USDT", asyncio.Semaphore(2), shock_ctx={"active": False})
+        self.assertIsNotNone(scan_out)
+        self.assertEqual(len(scan_out["trades"]), 2)
+
+        now_15 = datetime.now(timezone.utc) + timedelta(minutes=2)
+        now_1h = datetime.now(timezone.utc) + timedelta(minutes=20)
+        idx_15 = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
+        idx_1h = pd.date_range(end=now_1h, periods=60, freq="1h", tz="UTC")
+        dn = np.linspace(105000.0, 98000.0, 60)
+        df_1h_btc = pd.DataFrame({"open": dn + 50, "high": dn + 100, "low": dn - 100, "close": dn, "volume": np.full(60, 1200.0)}, index=idx_1h)
+        c15 = np.full(40, 100000.0)
+        df_15_btc = pd.DataFrame({"open": c15 + 10, "high": c15 + 50, "low": c15 - 50, "close": c15, "volume": np.full(40, 500.0), "taker_buy_vol": np.full(40, 200.0)}, index=idx_15)
+        df_15_btc.iloc[-2] = {"open": 99800.0, "high": 99850.0, "low": 97900.0, "close": 98000.0, "volume": 1600.0, "taker_buy_vol": 300.0}
+        with patch("config.is_weekend_analysis_blocked", return_value=False), \
+             patch("config._is_sat_or_sun_utc_or_ist", return_value=False), \
+             patch("fetcher.fetch_futures_microstructure_async", AsyncMock(return_value={"funding_pct": 0.0, "cvd_metrics": {"is_aligned": True}})), \
+             patch("fetcher.fetch_orderbook_depth_async", AsyncMock(return_value={"available": True, "wall_blocking": False})), \
+             patch("indicators.analyze_crossovers", return_value=[]):
+            btc_res = await bot_main.process_symbol_async(
+                MagicMock(), "BTC/USDT", asyncio.Semaphore(2),
+                tf_data={"15M": df_15_btc, "1H": df_1h_btc, "4H": df_1h_btc, "1D": df_1h_btc, "1W": df_1h_btc},
+                shock_ctx={"active": False},
+                tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+            )
+        self.assertFalse([x for x in (btc_res or []) if x.get("is_runaway_chase")])
+
 
 if __name__ == "__main__":
     unittest.main()

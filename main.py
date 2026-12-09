@@ -406,7 +406,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         if not tf_data: return 0
 
         # Weekend Analysis Suppression: Commodities & US Equities closed Sat/Sun; BTC & ETH analyze 7 days/week.
-        from config import is_weekend_analysis_blocked, is_btc_or_eth_symbol, is_eth_symbol
+        from config import is_weekend_analysis_blocked, is_btc_or_eth_symbol, is_btc_symbol, is_eth_symbol
         if is_weekend_analysis_blocked(symbol):
             logger.info(f"WEEKEND ANALYSIS PAUSED: {symbol} skipped — commodities and US stocks closed on Saturday/Sunday.")
             return 0
@@ -466,6 +466,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     df_1h_ind = _ensure_indicators(df_1h)
                     sq_rsi = float(df_1h_ind['rsi'].iloc[-2]) if 'rsi' in df_1h_ind and not pd.isna(df_1h_ind['rsi'].iloc[-2]) else 50.0
                     atr_1h = float(df_1h_ind['atr'].iloc[-1]) if 'atr' in df_1h_ind and not pd.isna(df_1h_ind['atr'].iloc[-1]) else (candle_close * 0.005)
+                    adx_1h_sq = float(df_1h_ind['adx'].iloc[-2]) if 'adx' in df_1h_ind and not pd.isna(df_1h_ind['adx'].iloc[-2]) else None
                     ema_26_1h = float(df_1h_ind['ema_26'].iloc[-1]) if 'ema_26' in df_1h_ind and not pd.isna(df_1h_ind['ema_26'].iloc[-1]) else None
 
                     sq_signal = None
@@ -885,6 +886,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             "candle_ts": candle_ts,
                                             "rr2": target_r,
                                             "rsi": sq_rsi,
+                                            "adx": adx_1h_sq,
+                                            "tf_states": tf_states,
+                                            "tf_label": "1H",
+                                            "cross_type": cross_type,
                                         }
                             elif has_radar:
                                 logger.info(f"FILTERED 1H SQUEEZE CVD: {symbol} — waiting on closed candle CVD alignment (radar stays WATCHING).")
@@ -896,7 +901,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         # with adaptive 4H (16-bar) breakout when a stale >4H flash wick leaves >=1.0R open room.
         rc_candidate = None
         df_15m_rc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
-        if df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
+        if (not is_btc_symbol(symbol)) and df_15m_rc is not None and len(df_15m_rc) >= 36 and df_1h is not None and len(df_1h) >= 26:
             try:
                 from state import is_coin_on_cooldown, set_coin_cooldown
                 c15_dt = _to_utc_dt(df_15m_rc.index[-2])
@@ -1347,7 +1352,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         sq_alert_dir = None
         if sq_candidate:
             all_crossover_candidates.append(sq_candidate)
-            sq_alert_dir = str(sq_candidate.get("signal") or "").upper()
+            if not sq_candidate.get("is_t5_bottom_long"):
+                sq_alert_dir = str(sq_candidate.get("signal") or "").upper()
         if rc_candidate:
             all_crossover_candidates.append(rc_candidate)
         if eth_15m_sq_cand:
@@ -1679,23 +1685,9 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
                 if isinstance(_it, dict) and str(_it.get("tf_label") or "").upper() in ("1H", "1HR", "60M") and str(_it.get("signal") or "").upper() == active_btc_pos_dir:
                     _it["is_btc_continuation_trail"] = True
 
-        from config import clean_contract_symbol as _clean_sym
-        best_by_sym_dir = {}
-        for item in raw_cands:
-            if not isinstance(item, dict):
-                continue
-            dedup_k = (_clean_sym(symbol), str(item.get("signal") or "").upper())
-            rank = (
-                0 if (item.get("is_30m_early") or item.get("is_btc_3m_scalp")) else 1,
-                float(item.get("target_r") or item.get("rr2") or 1.5),
-                1 if item.get("is_dedicated_squeeze") or item.get("is_runaway_chase") else 0,
-                int(item.get("aligned_count") or 0),
-                0 if item.get("is_retest") else 1,
-            )
-            prev_pair = best_by_sym_dir.get(dedup_k)
-            if prev_pair is None or rank > prev_pair[0]:
-                best_by_sym_dir[dedup_k] = (rank, item)
-        trade_cands = [pair[1] for pair in best_by_sym_dir.values()]
+        # Preserve all same-symbol / same-direction candidates through scan so post-eligibility ranking
+        # keeps valid HTF trend backups if a higher-RR breakout/squeeze setup fails eligibility filters.
+        trade_cands = [item for item in raw_cands if isinstance(item, dict)]
 
         return {
             "trades": trade_cands,   # List of all candidates for this symbol
@@ -2610,26 +2602,38 @@ async def main_loop():
 
                             elig_results = await asyncio.gather(*[_eval_elig_safe(c) for c in raw_candidates])
                             eligible_candidates = []
+                            rejected_candidates = []
                             for c, (is_ok, reason) in zip(raw_candidates, elig_results):
                                 if is_ok:
                                     eligible_candidates.append(c)
                                 else:
-                                    _log_auto_filter_once(c, reason)
-                                    from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
-                                    from config import is_weekend_trading_blocked
-                                    from state import update_trade_outcome, _make_key
-                                    rej_sym = c.get("symbol", "")
-                                    if is_us_stock_token(rej_sym):
-                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
-                                        update_trade_outcome(st_k, "SIGNAL_ONLY_US_STOCK")
-                                    elif is_weekend_trading_blocked(rej_sym) or "weekend" in str(reason).lower():
-                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
-                                        update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
-                                    elif is_unsupported_shark_contract(to_shark_symbol(rej_sym)):
-                                        st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
-                                        update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
-                                    else:
-                                        await notify_signal_rejection(rej_sym, c.get("signal"), reason, cand=c)
+                                    rejected_candidates.append((c, reason))
+
+                            from market_cache import _canon_conflict_symbol
+                            eligible_sym_dirs = {
+                                (_canon_conflict_symbol(c.get("symbol", "")), str(c.get("signal", "")).upper())
+                                for c in eligible_candidates
+                                if isinstance(c, dict)
+                            }
+                            for c, reason in rejected_candidates:
+                                _log_auto_filter_once(c, reason)
+                                from executor import is_us_stock_token, is_unsupported_shark_contract, to_shark_symbol
+                                from config import is_weekend_trading_blocked
+                                from state import update_trade_outcome, _make_key
+                                rej_sym = c.get("symbol", "")
+                                if (_canon_conflict_symbol(rej_sym), str(c.get("signal", "")).upper()) in eligible_sym_dirs:
+                                    continue
+                                if is_us_stock_token(rej_sym):
+                                    st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                    update_trade_outcome(st_k, "SIGNAL_ONLY_US_STOCK")
+                                elif is_weekend_trading_blocked(rej_sym) or "weekend" in str(reason).lower():
+                                    st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                    update_trade_outcome(st_k, "SIGNAL_ONLY_WEEKEND")
+                                elif is_unsupported_shark_contract(to_shark_symbol(rej_sym)):
+                                    st_k = _make_key(rej_sym, c.get("unique_key"), c.get("signal"), c.get("candle_ts"))
+                                    update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
+                                else:
+                                    await notify_signal_rejection(rej_sym, c.get("signal"), reason, cand=c)
 
                             if eligible_candidates:
                                 from market_cache import resolve_symbol_direction_conflicts
