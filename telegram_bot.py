@@ -3015,10 +3015,10 @@ async def send_radar_status_update(radar_data: dict, status: str, reason: str, c
         logger.error(f"Error dispatching radar update to filter subscribers: {e_f}")
 
 
-async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "") -> None:
+async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, trigger_symbol: str = "", pause_minutes: int = 120) -> None:
     """
-    Sends high-priority Telegram alert when max consecutive SLs (default 5 in a row) occur,
-    pausing trading for 1 hour (60 minutes).
+    Sends high-priority Telegram alert when max consecutive SLs/BEs (default 5 in a row) occur,
+    pausing trading for 2 hours (120 minutes).
     """
     try:
         import zoneinfo
@@ -3028,16 +3028,22 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
     
     resume_dt = datetime.fromtimestamp(paused_until_ts, tz=tz_ist)
     resume_str = resume_dt.strftime("%d %b, %I:%M %p IST")
+    mins = max(1, int(pause_minutes or 120))
+    if mins % 60 == 0:
+        hrs = mins // 60
+        dur_label = f"{hrs} HOUR{'S' if hrs != 1 else ''} ({mins} MIN)"
+    else:
+        dur_label = f"{mins} MIN"
 
     sym_txt = f"🪙 Trigger Coin: <b>{trigger_symbol}</b>\n" if trigger_symbol else ""
     msg = (
         f"🚨 <b>RISK CIRCUIT BREAKER TRIGGERED</b> 🚨\n\n"
         f"⚠️ <b>{int(streak_count)} Consecutive Stop Losses Hit!</b>\n"
         f"{sym_txt}"
-        f"🛑 Consecutive SL Streak: <b>{int(streak_count)}/5 Trades</b>\n\n"
-        f"⏸️ <b>TRADING IS PAUSED FOR 1 HOUR (60 MIN)</b>\n"
+        f"🛑 Consecutive SL/BE Streak: <b>{int(streak_count)}/5 Trades</b>\n\n"
+        f"⏸️ <b>TRADING IS PAUSED FOR {dur_label}</b>\n"
         f"⏰ Trading Resumes At: <code>{resume_str}</code>\n\n"
-        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are paused for 60 minutes to wait out choppy/adverse volatility. Active positions remain protected by exchange TP/SL brackets.</i>"
+        f"🛡️ <i>Capital Preservation Shield: All new scanner entries, crossovers, and breakout limit orders are paused for {mins} minutes (BE exits count toward the streak; only genuine TP wins reset). Active positions remain protected by exchange TP/SL brackets.</i>"
     )
     try:
         await send_text_alert(msg)
@@ -3046,7 +3052,7 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
 
 
 async def send_circuit_breaker_resumed_alert() -> None:
-    """Sends notification when circuit breaker 1-hour cooldown completes."""
+    """Sends notification when circuit breaker 2-hour cooldown completes."""
     msg = (
         f"✅ <b>CIRCUIT BREAKER COOLDOWN COMPLETE</b>\n\n"
         f"▶️ <b>Trading and scanning have officially RESUMED.</b>\n"

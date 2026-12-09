@@ -360,7 +360,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None) -> bo
                 # ─── HIGH-WINRATE UPGRADES (58% WIN RATE ENGINE) ───────────────────
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
-                if tf_label == "1H" and not is_gold_asset:
+                if tf_label == "1H":
                     h4_trend = get_trend_state(tf_data.get("4H"))
                     if h4_trend and h4_trend.lower() != target_trend:
                         logger.info(f"FILTERED 1H RETEST: {symbol} {sig_type} rejected due to opposing 4H trend ({h4_trend}).")

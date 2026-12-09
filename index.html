@@ -177,10 +177,10 @@
             All trades execute at 10x leverage with strict 4.0% free-margin sizing (Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss (45m on ETH 15M), crypto trades arm fee-buffered Breakeven (Entry &plusmn; 0.12% CTC) at +0.90R (1.5R trades) / +1.15R (2.2R Runaway &amp; Squeeze; +1.20R BTC/ETH 1H; Commodities &amp; ETH 15M exempt), and targets book 100% full profit at 1.5R / 2.2R.
             <div class="mt-1.5 flex flex-wrap gap-2 text-[11px]">
               <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Gate (60–72/100 + &gt;77 Override) &amp; Strict 2★ (ADX&ge;24, Vol&ge;1x, MACD)</span>
-              <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Same-Dir At-Risk (BE Exempt)</span>
-              <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze &amp; BTC 1.5%/2.2% Shock</span>
+              <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Crypto / 2 Commodity/Side (BE Exempt)</span>
+              <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze, 3h Post-SL &amp; BTC Shock</span>
               <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.90R / +1.15R Auto-BE &amp; 100% Target</span>
-              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-Consecutive-SL Breaker (60m Cooldown)</span>
+              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-Consecutive-SL/BE Breaker (120m Cooldown)</span>
             </div>
           </div>
         </div>
@@ -192,7 +192,7 @@
           <span class="text-2xl animate-pulse">⏸️</span>
           <div>
             <div class="text-sm font-bold text-amber-400">Risk Circuit Breaker Active: Trading Paused</div>
-            <div class="text-xs text-slate-300" id="cb-banner-desc">5 consecutive Stop Losses hit on broker. New entries paused for 60 minutes for capital preservation. Active positions remain protected by brackets.</div>
+            <div class="text-xs text-slate-300" id="cb-banner-desc">5 consecutive Stop Losses/BEs hit on broker. New entries paused for 120 minutes for capital preservation. Active positions remain protected by brackets.</div>
           </div>
         </div>
         <div class="text-right">
@@ -632,9 +632,9 @@
           </div>
           <!-- Item 2 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-emerald-400 font-bold text-sm mb-1">2. Directional Basket Shield (Max 5)</div>
+            <div class="text-emerald-400 font-bold text-sm mb-1">2. Directional Basket Shield (5 Crypto / 2 Commodity)</div>
             <div class="text-slate-400 leading-relaxed">
-              Limits concurrent exposure to at most 5 at-risk same-direction positions per account (2 during BTC shock / 15M Runaway; BE trades exempt).
+              Tracks Crypto (max 5/side; 2 during BTC shock / Runaway) separately from Commodities (max 2/side), plus 3h same-direction post-SL cooldown (Trend Change &amp; T5 exempt; BE trades exempt).
             </div>
           </div>
           <!-- Item 3 -->
@@ -653,9 +653,9 @@
           </div>
           <!-- Item 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
-            <div class="text-rose-400 font-bold text-sm mb-1">5. 5-Consecutive-SL Risk Circuit Breaker</div>
+            <div class="text-rose-400 font-bold text-sm mb-1">5. 5-Consecutive-SL/BE Risk Circuit Breaker</div>
             <div class="text-slate-400 leading-relaxed">
-              Tied strictly to real broker executions (multi-account deduplicated). If 5 consecutive stop losses occur without a win/BE, new entries auto-pause for 60 minutes.
+              Tied strictly to real broker executions (multi-account deduplicated). Breakevens count toward the consecutive streak (only real TP wins reset); 5 in a row pause entries for 120 minutes.
             </div>
           </div>
           <!-- Item 6 -->
@@ -1290,9 +1290,9 @@
 
           <!-- Shield 2 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-emerald-400 font-bold text-sm mb-1">📊 Directional Basket Shield (Max 5)</div>
+            <div class="text-emerald-400 font-bold text-sm mb-1">📊 Directional Basket Shield (5 Crypto / 2 Comm)</div>
             <div class="text-slate-300 leading-relaxed">
-              Per-account limit: Max 5 at-risk LONGs / 5 SHORTs simultaneously (capped to 2 during BTC Shock &amp; 15M Runaway Chaser; BE positions exempt).
+              Per-account limit: Max 5 Crypto &amp; Max 2 Commodity same-direction at-risk trades (Crypto capped at 2 during BTC Shock / 15M Runaway; 3h same-dir post-SL cooldown, Trend Change &amp; T5 exempt; BE exempt).
             </div>
           </div>
 
@@ -1314,9 +1314,9 @@
 
           <!-- Shield 5 -->
           <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
-            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-Consecutive-SL Risk Circuit Breaker</div>
+            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-Consecutive-SL/BE Risk Circuit Breaker</div>
             <div class="text-slate-300 leading-relaxed">
-              Strictly bound to real broker executions (multi-account deduplicated within 180s): hitting 5 consecutive stop losses pauses fresh entries for 60 minutes (any win/BE resets streak).
+              Strictly bound to real broker executions (multi-account deduplicated within 180s): BE exits count toward the streak (only genuine TP wins reset); 5 consecutive SL/BE hits pause fresh entries for 120 minutes.
             </div>
           </div>
 
@@ -1682,8 +1682,8 @@
             <div class="text-slate-400">Dynamic 4.0% free-margin sizing with liquidation-clamped SL and +0.90R/+1.15R auto-breakeven (0.12% CTC) makes account liquidation mathematically impossible.</div>
           </div>
           <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
-            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-Consecutive-SL Breaker</div>
-            <div class="text-slate-400">If 5 consecutive stop losses occur without a win/BE, new execution pauses automatically for 60 minutes for capital preservation.</div>
+            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-Consecutive-SL/BE Breaker</div>
+            <div class="text-slate-400">If 5 consecutive SLs or breakevens occur without a genuine TP win, new execution pauses automatically for 120 minutes for capital preservation.</div>
           </div>
         </div>
       </div>
@@ -1914,7 +1914,7 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">1. Emotion &amp; Revenge Trading</td>
                 <td class="py-3 px-3 text-slate-300">After 2–3 losses, traders increase leverage/lot size to "recover fast", causing tilted drawdown spirals.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5 Consecutive-SL Circuit Breaker</span> automatically pauses new entries for 60 minutes (resets cleanly on any win/BE).</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5 Consecutive-SL/BE Circuit Breaker</span> pauses new entries for 120 minutes (BE counts toward streak; only genuine TP wins reset).</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">2. Position Sizing Discipline</td>
@@ -1924,7 +1924,7 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">3. Stop Loss Integrity</td>
                 <td class="py-3 px-3 text-slate-300">Mental stops skipped, or SL dragged wider right before trigger hoping price "will come back".</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Instant exchange-side SL order</strong> bounded strictly per asset volatility (0.50%–1.75% + ATR floor) + continuous Auto-Heal bracket watchdog.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Instant exchange-side SL order</strong> placed dynamically from 1.25x ATR + external Swing Liquidity Pools (bounded 0.65%–2.25% per asset) + continuous Auto-Heal watchdog.</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">4. Letting Winners Turn Red</td>
@@ -1949,7 +1949,7 @@
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">8. Correlated Portfolio Risk</td>
                 <td class="py-3 px-3 text-slate-300">Opening 8–12 correlated altcoin longs at once; one sudden BTC wick liquidates the entire basket together.</td>
-                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Directional Risk Slot Cap</strong>: max 5 at-risk LONGs + 5 at-risk SHORTs concurrently (BE-protected trades exempt from risk slots).</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Separate Basket Slot Caps</strong>: max 5 Crypto &amp; max 2 Commodity at-risk trades per side + 3h same-direction post-SL cooldown (Trend Change &amp; T5 exempt; BE trades exempt).</td>
               </tr>
               <tr class="hover:bg-slate-800/30">
                 <td class="py-3 px-3 font-bold text-white">9. Execution Speed &amp; Consistency</td>
@@ -1971,13 +1971,13 @@
         <div class="glass-card rounded-2xl p-5 border-t-4 border-t-rose-500 space-y-2">
           <div class="flex items-center justify-between">
             <h4 class="text-sm font-extrabold text-white">🔥 Trap #1: The Manual Revenge Spiral</h4>
-            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-Consecutive-SL 60m Cooldown</span>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-SL/BE 120m Cooldown</span>
           </div>
           <p class="text-xs text-slate-300 leading-relaxed">
             <strong class="text-rose-300">Manual Failure:</strong> After two quick stop-outs on choppy CPI/news days, a human trader doubles position size to break even by evening—wiping 3 weeks of steady gains in one session.
           </p>
           <p class="text-xs text-emerald-300/90 leading-relaxed">
-            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 consecutive stop-losses automatically triggers a 60-minute execution pause (resetting on any win or breakeven).
+            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% free margin, and hitting 5 consecutive stop-losses/breakevens automatically triggers a 120-minute execution pause (only real TP wins reset), plus a 3-hour post-SL cooldown on the same coin/side unless a trend change or T5 reversal triggers.
           </p>
         </div>
 
@@ -2201,7 +2201,7 @@
           }
           const descEl = document.getElementById('cb-banner-desc');
           if (descEl && cb.reason) {
-            descEl.innerText = `${cb.reason}. New entries paused during 60m cooldown for capital preservation. Active positions remain protected by brackets.`;
+            descEl.innerText = `${cb.reason}. New entries paused during 120m cooldown for capital preservation. Active positions remain protected by brackets.`;
           }
         } else {
           cbBanner.classList.add('hidden');
