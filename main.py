@@ -1911,8 +1911,8 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
 
 _SAAS_CAND_FIELDS = (
     "symbol", "signal", "entry", "sl", "tp1", "tp2", "aligned_count",
-    "adx", "is_runaway_chase", "is_special", "unique_key", "candle_ts",
-    "quality_score", "auto_be_r", "atr_pct", "limit_expire_mins",
+    "adx", "entry_adx_1h", "is_choppy_entry", "is_runaway_chase", "is_special",
+    "unique_key", "candle_ts", "quality_score", "auto_be_r", "atr_pct", "limit_expire_mins",
 )
 
 
@@ -2626,6 +2626,13 @@ async def main_loop():
                                 
                                 # USER DIRECTIVE: Portfolio cap removed completely — execute ALL eligible setups without limit
                                 top_candidates = eligible_candidates
+                                from indicators import is_choppy_adx_regime
+                                from market_cache import get_symbol_1h_adx_snapshot
+                                for _c in top_candidates:
+                                    _a1, _ap = get_symbol_1h_adx_snapshot(_c.get("symbol", ""))
+                                    _e_adx = _a1 if _a1 is not None else _c.get("adx")
+                                    _c["entry_adx_1h"] = _e_adx
+                                    _c["is_choppy_entry"] = is_choppy_adx_regime(adx1=_a1, adx1_prev=_ap, entry_adx=_e_adx)
                                 schedule_saas_fanout_bridge(session, top_candidates, shock_ctx=shock_ctx)
                                 logger.info(f"🏆 ALL {len(top_candidates)} ELIGIBLE SETUP(S) SELECTED FOR SHARK EXECUTION (No portfolio cap).")
                                 batch_submitted_by_dir = {"BUY": [], "SELL": []}
@@ -2718,8 +2725,9 @@ async def main_loop():
                                             session, sym, sig, cand["entry"], cand["sl"], 
                                             cand["tp1"], cand["tp2"],
                                             aligned_count=stars,
-                                            adx=cand.get("adx"),
+                                            adx=cand.get("entry_adx_1h") or cand.get("adx"),
                                             skip_accounts=blocked_acc_names,
+                                            is_choppy=cand.get("is_choppy_entry"),
                                         )
                                     except Exception as e_exec:
                                         logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

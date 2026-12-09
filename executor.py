@@ -831,22 +831,42 @@ class SharkExchangeExecutor:
             logger.error(f"Error fetching available margin for dynamic sizing: {e}")
         return None
 
-    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float = None, available_margin_inr: float = None, adx: float = None) -> tuple:
+    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float = None, available_margin_inr: float = None, adx: float = None, is_choppy: bool = None) -> tuple:
         """
-        Calculates position quantities with dynamic 4.0% available margin sizing.
+        Calculates position quantities with regime-adaptive available margin sizing:
+        4.0% in Trending markets vs 3.0% (0.75x) when Choppy 1H ADX regime is active (B10 rule).
         Enforces exchange minimum lot floors for BTC, ETH, SOL, XAU so orders are never rejected with Error 3010.
         Unified 100% Full Exit at TP1 (zero runner retracement; tp2_qty=0.0, tp3_qty=0.0 retained for tuple compat).
         Returns (total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt).
         """
         clean_sym = clean_contract_symbol(symbol)
-        # USER DIRECTIVE: Exact 4.0% Dynamic Margin Sizing based on AVAILABLE (Free) Margin on Broker
-        # Trade Margin is strictly 4.0% of Available Margin (e.g. ₹3,000 on ₹75,000 free margin).
+        from indicators import is_choppy_adx_regime
+        from market_cache import get_symbol_1h_adx_snapshot
+
+        adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(clean_sym)
+        choppy_entry = (
+            bool(is_choppy)
+            if is_choppy is not None
+            else is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=adx)
+        )
+        margin_mult = 0.75 if choppy_entry else 1.0  # B10: 3.0% margin in Chop vs 4.0% in Trend
         if available_margin_inr is not None and float(available_margin_inr) > 0:
-            margin_inr = round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * float(AUTO_TRADE_MARGIN_PCT)), 2)
+            margin_inr = round(
+                max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * float(AUTO_TRADE_MARGIN_PCT) * margin_mult),
+                2,
+            )
         elif self.margin_inr and float(self.margin_inr) > 0:
-            margin_inr = float(self.margin_inr)
+            margin_inr = (
+                round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(self.margin_inr) * margin_mult), 2)
+                if choppy_entry
+                else float(self.margin_inr)
+            )
         else:
-            margin_inr = float(AUTO_TRADE_MARGIN_INR)
+            margin_inr = (
+                round(max(float(AUTO_TRADE_MIN_MARGIN_INR), float(AUTO_TRADE_MARGIN_INR) * margin_mult), 2)
+                if choppy_entry
+                else float(AUTO_TRADE_MARGIN_INR)
+            )
 
         min_lot = get_exchange_min_qty(clean_sym)
         # Enforce Minimum Margin floor for high-priced coins (BTC, ETH, etc.) to ensure total_qty >= exchange min lot
@@ -1554,7 +1574,8 @@ class SharkExchangeExecutor:
         aligned_count: int = 4,
         adx: float = None,
         allow_during_maintenance: bool = False,
-        force_market: bool = False
+        force_market: bool = False,
+        is_choppy: bool = None,
     ) -> dict:
         if self._exec_lock is None:
             self._exec_lock = asyncio.Lock()
@@ -1564,6 +1585,7 @@ class SharkExchangeExecutor:
                 aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
+                is_choppy=is_choppy,
             )
             return res
 
@@ -1580,7 +1602,8 @@ class SharkExchangeExecutor:
         aligned_count: int = 4,
         adx: float = None,
         allow_during_maintenance: bool = False,
-        force_market: bool = False
+        force_market: bool = False,
+        is_choppy: bool = None,
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -1685,7 +1708,9 @@ class SharkExchangeExecutor:
             )
             await self.send_alert(msg)
             return {"status": "skipped", "reason": f"Insufficient available margin on broker (₹{avail_margin_inr:,.2f} INR)"}
-        total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt = self.calculate_position_size(clean_sym, entry, sl_price=sl, available_margin_inr=avail_margin_inr, adx=adx)
+        total_qty, tp1_qty, tp2_qty, tp3_qty, margin_usdt, notional_usdt = self.calculate_position_size(
+            clean_sym, entry, sl_price=sl, available_margin_inr=avail_margin_inr, adx=adx, is_choppy=is_choppy
+        )
         if total_qty <= 0:
             logger.error(f"Position size calculation resulted in 0 quantity for {clean_sym}.")
             return {"status": "error", "reason": "Invalid position size calculation"}
@@ -2907,13 +2932,26 @@ class SharkExchangeExecutor:
                             is_sl_outcome = False
                             is_pure_sl = False
                             pnl_cls = classify_realized_pnl_outcome(pnl_inr, entry_p, qty, self.usd_inr_rate)
-                            if tp1_was_hit or tp2_was_hit or pnl_cls == "WIN":
+                            is_chop_cash_locked = bool(st_sym and st_sym.get("chop_be_locked"))
+                            init_sl_chk = float((st_sym or {}).get("initial_sl") or 0.0)
+                            risk_unit = abs(entry_p - init_sl_chk) if (entry_p > 0 and init_sl_chk > 0 and init_sl_chk != entry_p) else 0.0
+                            expected_1r_inr = risk_unit * qty * float(self.usd_inr_rate or USD_INR_RATE) if (risk_unit > 0 and qty > 0) else 0.0
+                            is_sub_tp_chop_exit = bool(
+                                is_chop_cash_locked
+                                and (not tp1_was_hit)
+                                and (not tp2_was_hit)
+                                and (expected_1r_inr > 0 and pnl_inr < (0.65 * expected_1r_inr))
+                            )
+                            if tp1_was_hit or tp2_was_hit or (pnl_cls == "WIN" and not is_sub_tp_chop_exit):
                                 status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
                                 if is_trailed_tp:
                                     pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
-                            elif pnl_cls == "BE":
-                                status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
-                                # USER DIRECTIVE: BE counts as SL in consecutive-SL breaker (no reset on BE)
+                            elif pnl_cls == "BE" or is_sub_tp_chop_exit:
+                                if is_chop_cash_locked and pnl_inr > 0:
+                                    status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
+                                else:
+                                    status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
+                                # USER DIRECTIVE: BE & sub-0.65R chop cash-lock exits count in CB streak (only full/strong TP resets)
                                 is_sl_outcome = True
                             else:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
@@ -3147,24 +3185,28 @@ class SharkExchangeExecutor:
                     except Exception as e_sbe:
                         logger.debug(f"Anti-shock BE check error for {sym}: {e_sbe}")
 
-                # Global Auto-Breakeven (+0.90R for 1.5R, +1.15R/+1.20R for 2.2R Squeeze -> +0.12% Fee-Buffered CTC)
-                # Preserves +1.2R for BTC/ETH 1H Squeeze and 0.0 (disabled) for ETH 15M Tight Squeeze.
+                # B10 Regime-Adaptive Auto-Breakeven:
+                # - Choppy 1H ADX: +0.75R (+1.10R on 2.2R) locks +0.22% Cash-in-Hand.
+                # - Trending 1H ADX: +0.85R (1.5R), +1.20R (BTC/ETH 1H Sq), +1.15R (>=2.0R) locks +0.12% CTC.
                 reached_auto_be = False
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
                     try:
                         from config import is_btc_or_eth_symbol
-                        from market_cache import is_commodity_symbol
+                        from indicators import is_choppy_adx_regime, resolve_regime_auto_be_params
+                        from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol
                         uk_be = str((state_entry or {}).get("unique_key") or "")
                         is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
                         target_r_be = _resolve_target_r(state_entry)
-                        auto_be_r = float((state_entry or {}).get("auto_be_r") or 0.0)
-                        if auto_be_r <= 0.0 and not is_eth_tight_sq:
-                            if is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be):
-                                auto_be_r = 1.2
-                            elif target_r_be >= 2.0:
-                                auto_be_r = 1.15
-                            else:
-                                auto_be_r = 0.90
+                        adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
+                        entry_adx_val = (state_entry or {}).get("entry_adx")
+                        choppy_regime = is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=entry_adx_val)
+                        auto_be_r, be_buf_pct = resolve_regime_auto_be_params(
+                            target_r=target_r_be,
+                            is_choppy=choppy_regime,
+                            is_btc_or_eth_squeeze=(is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be)),
+                            explicit_auto_be_r=float((state_entry or {}).get("auto_be_r") or 0.0),
+                            is_eth_tight_squeeze=is_eth_tight_sq,
+                        )
                         if auto_be_r > 0 and be_risk_step > 0 and not is_commodity_symbol(sym):
                             prog_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
                             if prog_r >= (auto_be_r * 0.70):
@@ -3180,19 +3222,24 @@ class SharkExchangeExecutor:
                             or (direction == "SELL" and mark_p <= entry_price - auto_be_r * be_risk_step)
                         )
                         if reached_auto_be:
+                            is_chop_lock = bool(choppy_regime and be_buf_pct >= 0.0020)
+                            lock_hdr = "CHOP CASH-LOCK" if is_chop_lock else "AUTO-BREAKEVEN"
+                            lock_note = "+0.22% Cash-in-Hand" if is_chop_lock else "+0.12% Fee-Buffered BE"
                             alert_tmpl = (
-                                f"🛡️ <b>AUTO-BREAKEVEN ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                f"🛡️ <b>{lock_hdr} ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                 f"<b>Asset:</b> {sym} [{direction}]\n"
                                 f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
-                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered BE)"
+                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> ({lock_note})"
                             )
                             moved_be, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
                                 session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
-                                state_entry, "_auto_be", 0.0012, {"be_hit": True, "be_hit_time_shield": True}, sl_orders,
+                                state_entry, "_auto_be", be_buf_pct,
+                                {"be_hit": True, "be_hit_time_shield": True, "chop_be_locked": is_chop_lock},
+                                sl_orders,
                                 alert_msg=alert_tmpl,
                             )
                             if moved_be:
-                                logger.info(f"🛡️ AUTO-BREAKEVEN (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
+                                logger.info(f"🛡️ {lock_hdr} (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at {live_sl_order_p} ({lock_note})")
                     except Exception as e_abe:
                         logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
 
@@ -4058,6 +4105,7 @@ class MultiAccountExecutor:
         allow_during_maintenance: bool = False,
         force_market: bool = False,
         skip_accounts: list = None,
+        is_choppy: bool = None,
     ) -> dict:
         """
         Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
@@ -4092,6 +4140,7 @@ class MultiAccountExecutor:
                 tp3=tp3, aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
+                is_choppy=is_choppy,
             ))
             for acc in configured_accs
         ]

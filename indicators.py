@@ -113,6 +113,72 @@ def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, dir
     return (ref - dist) if is_buy else (ref + dist)
 
 
+def is_choppy_adx_regime(
+    adx1: float = None,
+    adx1_prev: float = None,
+    entry_adx: float = None,
+) -> bool:
+    """
+    Classifies coin regime as CHOPPY (True) vs TRENDING (False) via 1H ADX (B10 rule):
+      1) current 1H ADX < 25.0 (weak trend),
+      2) current 1H ADX < entry_adx - 1.5 while < 32.0 (momentum faded since entry), or
+      3) current 1H ADX < adx1_prev - 0.8 while < 28.0 (steep hourly rollover).
+    """
+    def _valid_adx(v):
+        try:
+            fv = float(v)
+            if fv == fv and fv > 0.0:
+                return fv
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    c_adx = _valid_adx(adx1)
+    e_adx = _valid_adx(entry_adx)
+    p_adx = _valid_adx(adx1_prev)
+
+    if c_adx is None:
+        return bool(e_adx is not None and e_adx < 25.0)
+    if c_adx < 25.0:
+        return True
+    if e_adx is not None and c_adx < (e_adx - 1.5) and c_adx < 32.0:
+        return True
+    if p_adx is not None and c_adx < (p_adx - 0.8) and c_adx < 28.0:
+        return True
+    return False
+
+
+def resolve_regime_auto_be_params(
+    target_r: float = 1.5,
+    *,
+    is_choppy: bool = False,
+    is_btc_or_eth_squeeze: bool = False,
+    explicit_auto_be_r: float = 0.0,
+    is_eth_tight_squeeze: bool = False,
+) -> tuple[float, float]:
+    """
+    Returns (auto_be_r, be_buffer_pct) under B10 regime rules:
+    - Choppy: +0.75R (scaled for >=2R targets) locking +0.22% Cash-in-Hand.
+    - Trending: +0.85R (1.5R), +1.20R (BTC/ETH 1H Squeeze), +1.15R (>=2.0R) locking +0.12% CTC.
+    """
+    if is_eth_tight_squeeze:
+        return 0.0, 0.0012
+    t_r = float(target_r or 1.5)
+    scale = (t_r / 1.5) if t_r > 0 else 1.0
+    exp_r = float(explicit_auto_be_r or 0.0)
+    if is_choppy:
+        if exp_r > 0:
+            return min(exp_r, round(0.75 * scale, 2)), 0.0022
+        return round(0.75 * scale, 2), 0.0022
+    if exp_r > 0:
+        return exp_r, 0.0012
+    if is_btc_or_eth_squeeze:
+        return 1.2, 0.0012
+    if t_r >= 2.0:
+        return 1.15, 0.0012
+    return 0.85, 0.0012
+
+
 def _compute_atr_from_df(df: pd.DataFrame, entry: float) -> float:
     """Computes latest closed ATR value from dataframe, falling back cleanly if short."""
     if df is not None and "atr" in df.columns:

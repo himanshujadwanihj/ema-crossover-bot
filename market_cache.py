@@ -86,14 +86,17 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
             else:
                 detail_str = f"{trend} Structure"
                 
+            prev_row = df.iloc[-3] if len(df) >= 3 else row
             raw_rsi = float(row.get('rsi', 0.0) or 0.0)
             raw_adx = float(row.get('adx', 0.0) or 0.0)
+            prev_adx = float(prev_row.get('adx', 0.0) or 0.0)
             tf_summary[tf] = {
                 "trend": trend,
                 "ema9": ema9,
                 "ema26": ema26,
                 "rsi": raw_rsi if raw_rsi == raw_rsi else 0.0,
                 "adx": raw_adx if raw_adx == raw_adx else 0.0,
+                "adx_prev": prev_adx if prev_adx == prev_adx else 0.0,
                 "bars_ago": bars_ago,
                 "cross_price": cross_price,
                 "detail": detail_str,
@@ -999,6 +1002,31 @@ def _canon_conflict_symbol(symbol: str) -> str:
         return to_shark_symbol(symbol or "")
     except Exception:
         return str(symbol or "").upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
+
+
+def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]:
+    """Returns cached latest closed (1H ADX, previous 1H ADX) for `symbol` if available."""
+    if not symbol or not MARKET_CACHE:
+        return None, None
+    entry = MARKET_CACHE.get(symbol)
+    if entry is None:
+        target_canon = _canon_conflict_symbol(symbol)
+        for k, v in MARKET_CACHE.items():
+            if _canon_conflict_symbol(k) == target_canon:
+                entry = v
+                break
+    if not isinstance(entry, dict):
+        return None, None
+    tf_1h = (entry.get("timeframes") or {}).get("1H") or {}
+    try:
+        adx_cur = float(tf_1h.get("adx") or 0.0)
+    except (TypeError, ValueError):
+        adx_cur = 0.0
+    try:
+        adx_prev = float(tf_1h.get("adx_prev") or 0.0)
+    except (TypeError, ValueError):
+        adx_prev = 0.0
+    return (adx_cur if adx_cur > 0 else None), (adx_prev if adx_prev > 0 else None)
 
 
 def candidate_priority_score(cand: dict) -> tuple:

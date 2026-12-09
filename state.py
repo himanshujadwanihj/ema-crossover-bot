@@ -140,6 +140,12 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -
     """
     state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
     now_iso = datetime.now(timezone.utc).isoformat()
+    entry_adx_val = cand.get("entry_adx_1h") if cand.get("entry_adx_1h") is not None else cand.get("adx")
+    try:
+        entry_adx_val = float(entry_adx_val) if entry_adx_val is not None and float(entry_adx_val) > 0 else None
+    except (TypeError, ValueError):
+        entry_adx_val = None
+    is_chop_entry = bool(cand.get("is_choppy_entry"))
     existing = _load().get(state_key)
     if not isinstance(existing, dict) or str(existing.get("outcome") or "").upper().startswith("CANCELLED_"):
         mark_sent(
@@ -155,7 +161,12 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -
             target_r=cand.get("target_r", 1.5),
             auto_be_r=cand.get("auto_be_r", 0.0),
             limit_expire_mins=cand.get("limit_expire_mins"),
+            entry_adx=entry_adx_val,
+            is_choppy_entry=is_chop_entry,
         )
+    prog_extra = {"is_choppy_entry": is_chop_entry}
+    if entry_adx_val is not None:
+        prog_extra["entry_adx"] = entry_adx_val
     update_trade_progress(
         state_key,
         shark_order_placed=True,
@@ -163,6 +174,7 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float) -
         sent_at=now_iso,
         limit_placed_at=now_iso,
         outcome="PENDING",
+        **prog_extra,
     )
     if cand.get("tf_label"):
         set_coin_cooldown(sym, cand.get("tf_label"))
@@ -360,7 +372,7 @@ def update_latest_shark_state(symbol: str, updates: dict) -> bool:
 
 
 
-def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = 1.5, auto_be_r: float = 0.0, limit_expire_mins: float = None) -> None:
+def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = 1.5, auto_be_r: float = 0.0, limit_expire_mins: float = None, entry_adx: float = None, is_choppy_entry: bool = False) -> None:
     state = _load()
     key = _make_key(symbol, tf, signal, candle_ts)
     risk = abs(entry - sl) if (entry and sl) else (entry * 0.01 if entry else 1.0)
@@ -372,6 +384,11 @@ def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 
     else:
         eff_tp2 = tp2 if (tp2 and tp2 <= eff_tp1) else eff_tp1
         eff_tp3 = tp3 if (tp3 and tp3 <= eff_tp2) else eff_tp2
+
+    try:
+        clean_entry_adx = float(entry_adx) if entry_adx is not None and float(entry_adx) > 0 else None
+    except (TypeError, ValueError):
+        clean_entry_adx = None
 
     now_iso = datetime.now(timezone.utc).isoformat()
     state[key] = {
@@ -385,6 +402,8 @@ def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 
         "cur_sl": sl,
         "target_r": target_r,
         "auto_be_r": float(auto_be_r or 0.0),
+        "entry_adx": clean_entry_adx,
+        "is_choppy_entry": bool(is_choppy_entry),
         "limit_expire_mins": float(limit_expire_mins) if limit_expire_mins else None,
         "tp": eff_tp1,
         "tp1": eff_tp1,
