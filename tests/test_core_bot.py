@@ -3817,6 +3817,40 @@ class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
                 bot_main._log_auto_filter_once(c_filt, "US Stock Token")
                 m_info.assert_called_once()
                 m_dbg.assert_called_once()
+
+            # 6. BE -> Next-Trail Profit Cut (<0.65R) is CB-neutral (does not +1 SL or falsely reset) & skips 3h cooldown
+            from executor import classify_closed_position_risk
+            rc_trail = classify_closed_position_risk(
+                pnl_inr=80.0, entry_price=100.0, qty=2.0, usd_inr_rate=100.0,
+                initial_sl=98.5, is_chop_cash_locked=True, is_continuation_trailed=True,
+            )
+            self.assertEqual(rc_trail["bucket"], "TRAIL_LOCK")
+            self.assertTrue(rc_trail["cb_neutral"])
+            self.assertFalse(rc_trail["is_pure_sl"])
+
+            mem_tr = {
+                "SOL/USDT|1H|BUY|t2": {
+                    "shark_order_placed": True, "outcome": "PENDING",
+                    "initial_sl": 98.5, "continuation_trailed": True, "chop_be_locked": True,
+                }
+            }
+            ex_pri.send_alert.reset_mock()
+            ex_pri._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT"}}
+            ex_pri.shark_get = AsyncMock(return_value=(200, [{
+                "positionId": "pos_next_trail_1", "symbol": "SOLUSDT", "positionType": "LONG",
+                "entryPrice": "100.0", "quantity": "2.0", "realizedProfitInMarginAsset": "80.0", "realizedProfit": "0.80",
+            }]))
+            with patch("state._load", side_effect=lambda: mem_tr), \
+                 patch("state._save", side_effect=lambda d: mem_tr.update(d)):
+                st.record_trade_result(True, "BTC/USDT")
+                st.record_trade_result(True, "ETH/USDT")
+                self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+                await ex_pri.sync_and_manage_live_orders(session=MagicMock())
+                self.assertEqual(st.get_circuit_breaker_status()["consecutive_sl_count"], 2)
+                self.assertEqual(st.get_circuit_breaker_status()["total_sl_today"], 2)
+                self.assertFalse(st.is_post_sl_cooldown("SOL/USDT", "BUY")[0])
+                self.assertEqual(mem_tr["SOL/USDT|1H|BUY|t2"]["outcome"], "SHARK_TRAIL_LOCK")
+                self.assertIn("NEXT-TRAIL PROFIT LOCK CUT", ex_pri.send_alert.call_args[0][0])
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)

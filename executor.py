@@ -247,6 +247,46 @@ def classify_realized_pnl_outcome(
     return "WIN" if pnl_val > be_thresh else "SL"
 
 
+def classify_closed_position_risk(
+    pnl_inr: float,
+    entry_price: float = 0.0,
+    qty: float = 0.0,
+    usd_inr_rate: float = USD_INR_RATE,
+    initial_sl: float = 0.0,
+    tp1_hit: bool = False,
+    tp2_hit: bool = False,
+    is_chop_cash_locked: bool = False,
+    is_continuation_trailed: bool = False,
+) -> dict:
+    """
+    Classifies a closed Shark position's risk outcome across 5 buckets:
+    - WIN: TP hit or profit >= 0.65R (resets CB SL streak; no 3h cooldown).
+    - TRAIL_LOCK: Positive Next-Trail cut beyond BE (0.18%..0.65R) — neutral on CB & no 3h cooldown.
+    - CHOP_LOCK: Sub-0.65R initial Chop Cash-Lock exit without higher trail — CB SL (+1), no 3h cooldown.
+    - BE: Flat fee-buffered breakeven close — CB SL (+1), no 3h cooldown.
+    - SL: Pure red stop-loss — CB SL (+1) and arms 3h same-direction cooldown.
+    """
+    pnl_val = float(pnl_inr or 0.0)
+    pnl_cls = classify_realized_pnl_outcome(pnl_val, entry_price, qty, usd_inr_rate)
+    rate_val = float(usd_inr_rate or USD_INR_RATE or 102.0)
+    risk_unit = (
+        abs(float(entry_price) - float(initial_sl))
+        if (entry_price and initial_sl and float(entry_price) > 0 and float(initial_sl) > 0 and float(initial_sl) != float(entry_price))
+        else 0.0
+    )
+    expected_1r_inr = risk_unit * abs(float(qty or 0.0)) * rate_val if (risk_unit > 0 and qty and abs(qty) > 0) else 0.0
+    is_sub_065r = bool(expected_1r_inr > 0 and pnl_val < (0.65 * expected_1r_inr))
+    if tp1_hit or tp2_hit or (pnl_cls == "WIN" and not is_sub_065r):
+        return {"bucket": "WIN", "outcome_tag": "SHARK_WIN", "is_sl_outcome": False, "is_pure_sl": False, "cb_neutral": False}
+    if pnl_cls == "WIN" and is_sub_065r and (is_continuation_trailed or not is_chop_cash_locked):
+        return {"bucket": "TRAIL_LOCK", "outcome_tag": "SHARK_TRAIL_LOCK", "is_sl_outcome": False, "is_pure_sl": False, "cb_neutral": True}
+    if is_chop_cash_locked and is_sub_065r:
+        return {"bucket": "CHOP_LOCK", "outcome_tag": "SHARK_CHOP_LOCK", "is_sl_outcome": True, "is_pure_sl": False, "cb_neutral": False}
+    if pnl_cls == "BE":
+        return {"bucket": "BE", "outcome_tag": "SHARK_BE", "is_sl_outcome": True, "is_pure_sl": False, "cb_neutral": False}
+    return {"bucket": "SL", "outcome_tag": "SHARK_SL", "is_sl_outcome": True, "is_pure_sl": True, "cb_neutral": False}
+
+
 def round_price(symbol: str, price: float):
     """
     Rounds price according to Shark Exchange precision rules:
@@ -2943,38 +2983,37 @@ class SharkExchangeExecutor:
                             trail_suffix = " (TRAILED TARGET)" if is_trailed_tp else ""
 
                             pnl_note = ""
-                            is_sl_outcome = False
-                            is_pure_sl = False
-                            pnl_cls = classify_realized_pnl_outcome(pnl_inr, entry_p, qty, self.usd_inr_rate)
                             is_chop_cash_locked = bool(st_sym and st_sym.get("chop_be_locked"))
                             init_sl_chk = float((st_sym or {}).get("initial_sl") or 0.0)
-                            risk_unit = abs(entry_p - init_sl_chk) if (entry_p > 0 and init_sl_chk > 0 and init_sl_chk != entry_p) else 0.0
-                            expected_1r_inr = risk_unit * qty * float(self.usd_inr_rate or USD_INR_RATE) if (risk_unit > 0 and qty > 0) else 0.0
-                            is_sub_tp_chop_exit = bool(
-                                is_chop_cash_locked
-                                and (not tp1_was_hit)
-                                and (not tp2_was_hit)
-                                and (expected_1r_inr > 0 and pnl_inr < (0.65 * expected_1r_inr))
+                            risk_cls = classify_closed_position_risk(
+                                pnl_inr=pnl_inr,
+                                entry_price=entry_p,
+                                qty=qty,
+                                usd_inr_rate=self.usd_inr_rate,
+                                initial_sl=init_sl_chk,
+                                tp1_hit=tp1_was_hit,
+                                tp2_hit=tp2_was_hit,
+                                is_chop_cash_locked=is_chop_cash_locked,
+                                is_continuation_trailed=is_trailed_tp,
                             )
-                            if tp1_was_hit or tp2_was_hit or (pnl_cls == "WIN" and not is_sub_tp_chop_exit):
+                            bucket = risk_cls["bucket"]
+                            closed_outcome_tag = risk_cls["outcome_tag"]
+                            is_sl_outcome = risk_cls["is_sl_outcome"]
+                            is_pure_sl = risk_cls["is_pure_sl"]
+                            cb_neutral = risk_cls["cb_neutral"]
+                            if bucket == "WIN":
                                 status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
-                                closed_outcome_tag = "SHARK_WIN"
                                 if is_trailed_tp:
                                     pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
-                            elif pnl_cls == "BE" or is_sub_tp_chop_exit:
-                                if is_chop_cash_locked and pnl_inr > 0:
-                                    status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
-                                    closed_outcome_tag = "SHARK_CHOP_LOCK"
-                                else:
-                                    status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
-                                    closed_outcome_tag = "SHARK_BE"
-                                # USER DIRECTIVE: BE & sub-0.65R chop cash-lock exits count in CB streak (only full/strong TP resets)
-                                is_sl_outcome = True
+                            elif bucket == "TRAIL_LOCK":
+                                status_txt = "🛡️ <b>REAL LIVE TRADE: NEXT-TRAIL PROFIT LOCK CUT (+Profit Kept) 💰</b>"
+                                pnl_note = "\n🛡️ <i>Trailed profit cut after BE: skipped from 3h SL cooldown and CB SL streak; same coin remains open for next valid setup.</i>"
+                            elif bucket == "CHOP_LOCK":
+                                status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
+                            elif bucket == "BE":
+                                status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
                             else:
                                 status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
-                                closed_outcome_tag = "SHARK_SL"
-                                is_sl_outcome = True
-                                is_pure_sl = True
 
                             # RISK CIRCUIT BREAKER & STATE CLOSE: strictly driven by Primary owner account only
                             if self._can_mutate_global_state():
@@ -2990,18 +3029,19 @@ class SharkExchangeExecutor:
                                 from state import record_trade_result, set_post_sl_cooldown
                                 if is_pure_sl:
                                     set_post_sl_cooldown(c_sym, pos_dir)
-                                cb_triggered, cb_state = record_trade_result(
-                                    is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
-                                    pause_minutes=120, max_consecutive_sl=5,
-                                )
-                                if cb_triggered:
-                                    from telegram_bot import send_circuit_breaker_alert
-                                    await send_circuit_breaker_alert(
-                                        cb_state["paused_until"],
-                                        cb_state["consecutive_sl_count"],
-                                        c_sym,
-                                        pause_minutes=120,
+                                if not cb_neutral:
+                                    cb_triggered, cb_state = record_trade_result(
+                                        is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
+                                        pause_minutes=120, max_consecutive_sl=5,
                                     )
+                                    if cb_triggered:
+                                        from telegram_bot import send_circuit_breaker_alert
+                                        await send_circuit_breaker_alert(
+                                            cb_state["paused_until"],
+                                            cb_state["consecutive_sl_count"],
+                                            c_sym,
+                                            pause_minutes=120,
+                                        )
 
                             sign = "+" if pnl_inr >= 0 else ""
                             alert_msg = (
