@@ -7,6 +7,7 @@ exchanges (Delta Exchange, CoinDCX Futures, Binance Futures).
 """
 
 import os
+import re
 import time
 import hmac
 import hashlib
@@ -14,6 +15,7 @@ import json
 import random
 import asyncio
 import logging
+from urllib.parse import urlparse
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,38 +26,90 @@ from config import SHARK_BASE_URL, clean_contract_symbol, to_shark_symbol
 logger = logging.getLogger("exchange_adapter")
 
 
+def extract_proxy_ip(proxy_url: Optional[str]) -> str:
+    """Extracts the proxy host/IP without exposing credentials."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        return (urlparse(raw).hostname or "").strip()
+    except Exception:
+        return ""
+
+
 class _GlobalSharkRateLimiter:
     """
-    Process-wide async rate pacer + 429 cooldown barrier for Shark Exchange outbound calls.
-    Rebinds its asyncio.Lock transparently if invoked across distinct event loops (e.g., tests).
+    Sharded async rate pacer + 429 cooldown barrier for Shark Exchange outbound calls.
+    Isolates pacing and 429 backoff per (api_key, proxy_host) cohort so one account's
+    rate limit never freezes 100+ customers across other API keys or proxy IPs.
     """
 
     def __init__(self):
         self._loop_id: Optional[int] = None
-        self._lock: Optional[asyncio.Lock] = None
-        self._next_slot_at: float = 0.0
-        self._cooldown_until: float = 0.0
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._key_next_at: Dict[str, float] = {}
+        self._proxy_next_at: Dict[str, float] = {}
+        self._cooldowns: Dict[str, float] = {}
 
-    def _get_lock(self) -> asyncio.Lock:
+    def _get_lock(self, bucket: str) -> asyncio.Lock:
         loop_id = id(asyncio.get_running_loop())
-        if self._lock is None or self._loop_id != loop_id:
+        if self._loop_id != loop_id:
             self._loop_id = loop_id
-            self._lock = asyncio.Lock()
-        return self._lock
+            self._locks = {}
+        lock = self._locks.get(bucket)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[bucket] = lock
+        return lock
 
-    def trigger_cooldown(self, seconds: float) -> None:
+    def trigger_cooldown(self, seconds: float, api_key: str = "", proxy_url: Optional[str] = None) -> None:
         now = time.monotonic()
-        self._cooldown_until = max(self._cooldown_until, now + max(0.2, min(seconds, 15.0)))
+        dur = max(0.2, min(float(seconds), 15.0))
+        k_tok = (api_key or "").strip()
+        p_host = extract_proxy_ip(proxy_url)
+        if k_tok:
+            key_bucket = f"k:{k_tok}"
+            self._cooldowns[key_bucket] = max(self._cooldowns.get(key_bucket, 0.0), now + dur)
+        elif p_host:
+            prx_bucket = f"p:{p_host}"
+            self._cooldowns[prx_bucket] = max(self._cooldowns.get(prx_bucket, 0.0), now + min(dur, 3.0))
+        else:
+            self._cooldowns["global"] = max(self._cooldowns.get("global", 0.0), now + dur)
 
-    async def acquire(self) -> None:
-        max_rps = max(1.0, float(os.getenv("SHARK_MAX_RPS", "15.0")))
-        min_gap = 1.0 / max_rps
-        lock = self._get_lock()
-        async with lock:
+    async def acquire(self, api_key: str = "", proxy_url: Optional[str] = None) -> None:
+        per_key_rps = max(1.0, float(os.getenv("SHARK_PER_KEY_RPS", os.getenv("SHARK_MAX_RPS", "12.0"))))
+        per_proxy_rps = max(per_key_rps, float(os.getenv("SHARK_PER_PROXY_RPS", "60.0")))
+        key_gap = 1.0 / per_key_rps
+        proxy_gap = 1.0 / per_proxy_rps
+
+        k_tok = (api_key or "").strip()
+        p_host = extract_proxy_ip(proxy_url) or "direct"
+        key_bucket = f"k:{k_tok or 'anon'}"
+        proxy_bucket = f"p:{p_host}"
+
+        key_lock = self._get_lock(key_bucket)
+        async with key_lock:
             now = time.monotonic()
-            wait_until = max(now, self._next_slot_at, self._cooldown_until)
-            self._next_slot_at = wait_until + min_gap
-        sleep_s = wait_until - time.monotonic()
+            k_wait = max(
+                now,
+                self._key_next_at.get(key_bucket, 0.0),
+                self._cooldowns.get(key_bucket, 0.0),
+                self._cooldowns.get("global", 0.0),
+            )
+            self._key_next_at[key_bucket] = k_wait + key_gap
+
+        proxy_lock = self._get_lock(proxy_bucket)
+        async with proxy_lock:
+            now2 = time.monotonic()
+            p_wait = max(
+                now2,
+                k_wait,
+                self._proxy_next_at.get(proxy_bucket, 0.0),
+                self._cooldowns.get(proxy_bucket, 0.0),
+            )
+            self._proxy_next_at[proxy_bucket] = p_wait + proxy_gap
+
+        sleep_s = p_wait - time.monotonic()
         if sleep_s > 0:
             await asyncio.sleep(sleep_s)
 
@@ -130,7 +184,7 @@ SUPPORTED_EXCHANGES: Dict[str, Dict[str, Any]] = {
 
 
 def get_configured_proxy_url(proxy_url: Optional[str] = None) -> Optional[str]:
-    """Resolves the static-IP outbound proxy URL from explicit arg or standard env vars."""
+    """Resolves the primary static-IP outbound proxy URL from explicit arg or standard env vars."""
     for candidate in (
         proxy_url,
         os.getenv("SHARK_PROXY_URL"),
@@ -142,6 +196,57 @@ def get_configured_proxy_url(proxy_url: Optional[str] = None) -> Optional[str]:
         if val:
             return val
     return None
+
+
+def get_proxy_pool_max_per_ip() -> int:
+    """Maximum customer accounts assigned per static proxy IP cohort (default 25)."""
+    try:
+        return max(1, int(os.getenv("SHARK_PROXY_MAX_USERS_PER_IP", "25") or "25"))
+    except Exception:
+        return 25
+
+
+def get_configured_proxy_pool() -> List[Dict[str, str]]:
+    """
+    Parses ordered static proxy pool from SHARK_PROXY_POOL (plus primary SHARK_PROXY_URL).
+    Returns [{"ip": "198.23.243.226", "url": "http://user:pass@198.23.243.226:6361"}, ...]
+    deduplicated by IP in deterministic cohort order.
+    """
+    raw_pool = (os.getenv("SHARK_PROXY_POOL") or "").strip()
+    candidates: List[str] = []
+    primary = get_configured_proxy_url()
+    if raw_pool:
+        for part in re.split(r"[\s,;]+", raw_pool):
+            val = part.strip()
+            if val:
+                candidates.append(val)
+    if primary:
+        p_ip = extract_proxy_ip(primary)
+        if not candidates or (p_ip and all(extract_proxy_ip(c) != p_ip for c in candidates)):
+            candidates.insert(0, primary)
+
+    out: List[Dict[str, str]] = []
+    seen_ips = set()
+    for url_str in candidates:
+        ip = extract_proxy_ip(url_str)
+        if not ip or ip in seen_ips:
+            continue
+        seen_ips.add(ip)
+        out.append({"ip": ip, "url": url_str})
+    return out
+
+
+def resolve_proxy_url_for_ip(assigned_ip: Optional[str] = None) -> Optional[str]:
+    """Resolves full authenticated proxy URL for a user's sticky assigned_proxy_ip."""
+    target_ip = (assigned_ip or "").strip()
+    pool = get_configured_proxy_pool()
+    if target_ip:
+        for entry in pool:
+            if entry["ip"] == target_ip:
+                return entry["url"]
+    if pool:
+        return pool[0]["url"]
+    return get_configured_proxy_url()
 
 
 class ExchangeAdapter(ABC):
@@ -251,7 +356,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
                 return cached[1], cached[2]
 
         for attempt in range(1, max(1, _retries) + 1):
-            await _RATE_LIMITER.acquire()
+            await _RATE_LIMITER.acquire(self.api_key, self.proxy_url)
             p = dict(clean_params)
             p["timestamp"] = str(int(time.time() * 1000))
             query_str = "&".join(f"{k}={v}" for k, v in sorted(p.items()))
@@ -275,7 +380,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
                         except Exception:
                             wait_s = 1.0 * attempt + random.uniform(0.1, 0.4)
                         wait_s = max(0.3, min(wait_s, 10.0))
-                        _RATE_LIMITER.trigger_cooldown(wait_s)
+                        _RATE_LIMITER.trigger_cooldown(wait_s, self.api_key, self.proxy_url)
                         logger.warning(f"Shark GET {endpoint} -> 429 Rate Limit; backing off {wait_s:.2f}s (attempt {attempt}/{_retries})")
                         await asyncio.sleep(wait_s)
                         continue
@@ -300,7 +405,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
         clean = sanitize_payload(payload)
         url = f"{self.base_url}{endpoint}"
         for attempt in range(1, _retries + 1):
-            await _RATE_LIMITER.acquire()
+            await _RATE_LIMITER.acquire(self.api_key, self.proxy_url)
             try:
                 clean["timestamp"] = int(time.time() * 1000)
                 body_str = json.dumps(clean, separators=(",", ":"))
@@ -323,7 +428,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
                         except Exception:
                             wait_s = 1.5 * attempt + random.uniform(0.1, 0.5)
                         wait_s = max(0.5, min(wait_s, 10.0))
-                        _RATE_LIMITER.trigger_cooldown(wait_s)
+                        _RATE_LIMITER.trigger_cooldown(wait_s, self.api_key, self.proxy_url)
                         logger.warning(f"Shark POST {endpoint} -> 429 Rate Limit; backing off {wait_s:.2f}s (attempt {attempt}/{_retries})")
                         await asyncio.sleep(wait_s)
                         continue
@@ -351,7 +456,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
         clean = sanitize_payload(payload)
         url = f"{self.base_url}{endpoint}"
         for attempt in range(1, max(1, _retries) + 1):
-            await _RATE_LIMITER.acquire()
+            await _RATE_LIMITER.acquire(self.api_key, self.proxy_url)
             clean["timestamp"] = int(time.time() * 1000)
             body_str = json.dumps(clean, separators=(",", ":"))
             sig = hmac.new(self.api_secret.encode("utf-8"), body_str.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -370,7 +475,7 @@ class SharkExchangeAdapter(ExchangeAdapter):
                         data = await resp.text()
                     if resp.status == 429 and attempt < _retries:
                         wait_s = 1.2 * attempt + random.uniform(0.1, 0.4)
-                        _RATE_LIMITER.trigger_cooldown(wait_s)
+                        _RATE_LIMITER.trigger_cooldown(wait_s, self.api_key, self.proxy_url)
                         await asyncio.sleep(wait_s)
                         continue
                     if resp.status in (200, 201):

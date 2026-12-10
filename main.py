@@ -1957,7 +1957,9 @@ async def main_loop():
         site = web.TCPSite(runner, "0.0.0.0", port_env)
         await site.start()
         logger.info(f"🚀 AlphaSniper SaaS Website online on port {port_env}!")
-        async with aiohttp.ClientSession() as session:
+        http_limit = max(100, int(os.getenv("SAAS_HTTP_POOL_LIMIT", "500") or "500"))
+        connector = aiohttp.TCPConnector(limit=http_limit, limit_per_host=0, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(connector=connector) as session:
             signal_worker.ensure_started(session, enable_shield=True)
             try:
                 while True:

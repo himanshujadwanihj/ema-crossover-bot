@@ -4247,17 +4247,38 @@ class MultiAccountExecutor:
     Seeds legacy env accounts into encrypted SaaS database and dynamically manages
     all subscribed & enabled customer accounts with bounded execution concurrency.
     """
+    _loaded_accounts_revision: int | None = None
+    _loaded_db_path: str | None = None
+    _last_reload_monotonic: float = 0.0
+
     def __init__(self):
         self.accounts: list[SharkExchangeExecutor] = []
-        self._max_concurrency: int = int(os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "10"))
+        is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+        default_conc = "35" if is_saas_web else "10"
+        self._max_concurrency: int = max(1, int(os.getenv("SAAS_MAX_EXEC_CONCURRENCY", default_conc)))
         self._parity_synced_pos_ids: set[tuple[str, str]] = set()
         self._parity_retry_ts: dict[str, float] = {}
-        self._dispatch_sem = asyncio.Semaphore(15)
+        self._dispatch_sem: asyncio.Semaphore | None = None
+        self._dispatch_sem_loop_id: int | None = None
+        self._loaded_accounts_revision: int | None = None
+        self._loaded_db_path: str | None = None
+        self._last_reload_monotonic: float = 0.0
         self._init_accounts()
+
+    def _get_dispatch_sem(self) -> asyncio.Semaphore:
+        loop_id = id(asyncio.get_running_loop())
+        cur_sem = getattr(self, "_dispatch_sem", None)
+        cur_loop = getattr(self, "_dispatch_sem_loop_id", None)
+        if cur_sem is None or (cur_loop is not None and cur_loop != loop_id):
+            self._dispatch_sem_loop_id = loop_id
+            self._dispatch_sem = asyncio.Semaphore(max(15, int(getattr(self, "_max_concurrency", 35))))
+        elif cur_loop is None:
+            self._dispatch_sem_loop_id = loop_id
+        return self._dispatch_sem
 
     async def _run_bounded(self, coro_fn, max_retries: int = 2):
         """Executes an account coroutine under concurrency cap with jittered retry for high-scale stability."""
-        async with self._dispatch_sem:
+        async with self._get_dispatch_sem():
             for attempt in range(max_retries + 1):
                 try:
                     return await coro_fn()
@@ -4284,12 +4305,23 @@ class MultiAccountExecutor:
             logger.warning(f"Legacy SaaS seed note: {e_seed}")
         self.reload_accounts()
 
-    def reload_accounts(self) -> None:
+    def reload_accounts(self, force: bool = False) -> None:
         """Reloads active exchange accounts from encrypted SaaS database.
+        Skips redundant Fernet decryption sweeps when DB revision has not changed (up to 120s TTL).
         Accounts with expired/inactive subscriptions are unloaded automatically unless
         they still hold an open/resting position that needs SL/TP bracket protection.
         """
         db = get_saas_db()
+        cur_rev = db.get_accounts_revision() if hasattr(db, "get_accounts_revision") else None
+        now_m = time.monotonic()
+        if (
+            not force
+            and cur_rev is not None
+            and self._loaded_accounts_revision == cur_rev
+            and self._loaded_db_path == db.db_path
+            and (now_m - self._last_reload_monotonic) < 120.0
+        ):
+            return
         rows = db.get_all_configured_accounts(include_secrets=True, only_enabled=False)
         existing_by_id = {acc.account_id: acc for acc in self.accounts if acc.account_id is not None}
         loaded: list[SharkExchangeExecutor] = []
@@ -4314,6 +4346,7 @@ class MultiAccountExecutor:
                 leverage=row.get("leverage", 10),
                 max_concurrent_trades=row.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=row.get("max_daily_loss_inr", 0.0),
+                proxy_url=row.get("proxy_url"),
                 is_primary_risk_source=False,
             )
             if prev:
@@ -4345,6 +4378,9 @@ class MultiAccountExecutor:
                 for i, cfg in enumerate(get_shark_accounts())
             ]
         self.accounts = loaded
+        self._loaded_accounts_revision = cur_rev
+        self._loaded_db_path = db.db_path
+        self._last_reload_monotonic = time.monotonic()
         logger.info(f"🚀 MultiAccountExecutor loaded {len(self.accounts)} active account(s): {[a.name for a in self.accounts]}")
 
     def get_account_by_user_id(self, user_id: int) -> SharkExchangeExecutor:
@@ -4369,6 +4405,7 @@ class MultiAccountExecutor:
                 leverage=r.get("leverage", 10),
                 max_concurrent_trades=r.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
+                proxy_url=r.get("proxy_url"),
             )
         return None
 
@@ -4392,6 +4429,7 @@ class MultiAccountExecutor:
                 leverage=r.get("leverage", 10),
                 max_concurrent_trades=r.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
+                proxy_url=r.get("proxy_url"),
             )
         return None
 
@@ -4533,15 +4571,18 @@ class MultiAccountExecutor:
         return any(r is True for r in results)
 
     async def get_open_position(self, session: aiohttp.ClientSession, symbol: str) -> dict:
-        # Check primary first, then secondary configured accounts
-        p = await self.primary.get_open_position(session, symbol)
-        if p:
-            return p
-        for acc in self.accounts:
-            if acc != self.primary and acc.is_configured():
-                p_sub = await acc.get_open_position(session, symbol)
-                if p_sub:
-                    return p_sub
+        configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        if not configured_accs:
+            return None
+        if len(configured_accs) == 1:
+            return await configured_accs[0].get_open_position(session, symbol)
+        results = await asyncio.gather(*[
+            self._run_bounded(lambda a=acc: a.get_open_position(session, symbol), max_retries=1)
+            for acc in configured_accs
+        ], return_exceptions=True)
+        for res in results:
+            if isinstance(res, dict) and res:
+                return res
         return None
 
     async def has_active_trade_on_exchange(self, session: aiohttp.ClientSession, symbol: str, signal: str = None) -> bool:
@@ -4555,7 +4596,7 @@ class MultiAccountExecutor:
         if not configured_accs:
             return False
         checks = await asyncio.gather(*[
-            acc.has_active_trade_on_exchange(session, symbol, signal=signal)
+            self._run_bounded(lambda a=acc: a.has_active_trade_on_exchange(session, symbol, signal=signal), max_retries=1)
             for acc in configured_accs
         ], return_exceptions=True)
         return all(isinstance(c, bool) and c for c in checks)
@@ -4566,7 +4607,7 @@ class MultiAccountExecutor:
         if not configured_accs:
             return False
         checks = await asyncio.gather(*[
-            acc.has_active_same_dir_position(session, symbol, signal)
+            self._run_bounded(lambda a=acc: a.has_active_same_dir_position(session, symbol, signal), max_retries=1)
             for acc in configured_accs
         ], return_exceptions=True)
         return any(c is True for c in checks)
@@ -4581,8 +4622,10 @@ class MultiAccountExecutor:
     ) -> dict:
         """Checks directional risk slots per account; tracks blocked_accounts so full accounts strictly keep their cap."""
         configured_accs = [acc for acc in self.accounts if acc.is_configured()]
-        if len(configured_accs) <= 1:
-            res_single = await self.primary.get_directional_risk_slots(
+        if not configured_accs:
+            return {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "blocked_accounts": [], "reason": "OK"}
+        if len(configured_accs) == 1:
+            res_single = await configured_accs[0].get_directional_risk_slots(
                 session,
                 signal=signal,
                 max_at_risk=max_at_risk,
@@ -4590,7 +4633,7 @@ class MultiAccountExecutor:
                 symbol=symbol,
             )
             res_single = dict(res_single)
-            res_single["blocked_accounts"] = [] if res_single.get("allowed", False) else [self.primary.name]
+            res_single["blocked_accounts"] = [] if res_single.get("allowed", False) else [configured_accs[0].name]
             return res_single
         results = await asyncio.gather(*[
             self._run_bounded(
@@ -4734,8 +4777,11 @@ class MultiAccountExecutor:
 
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """Monitors, heals, and trails orders across ALL accounts with bounded concurrency and idle throttling."""
-        sem = asyncio.Semaphore(max(1, getattr(self, "_max_concurrency", 10)))
-        idle_interval = max(5.0, float(os.getenv("SHARK_IDLE_SYNC_INTERVAL_SECONDS", "20")))
+        is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+        default_conc = 35 if is_saas_web else 10
+        sem = asyncio.Semaphore(max(1, getattr(self, "_max_concurrency", default_conc)))
+        default_idle = "45" if is_saas_web else "20"
+        idle_interval = max(5.0, float(os.getenv("SHARK_IDLE_SYNC_INTERVAL_SECONDS", default_idle)))
         now_m = time.monotonic()
 
         async def _sync_one(acc_obj):
@@ -4752,7 +4798,8 @@ class MultiAccountExecutor:
         tasks = [_sync_one(acc) for acc in configured_accs]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if len(configured_accs) >= 2 and not all(acc._was_idle for acc in configured_accs):
+        # Cross-account fill parity is strictly for 2-account master+partner worker mode, never multi-tenant SaaS
+        if len(configured_accs) >= 2 and not is_saas_web and not all(acc._was_idle for acc in configured_accs):
             try:
                 await self.sync_accounts_fill_parity(session)
             except Exception as e_par:

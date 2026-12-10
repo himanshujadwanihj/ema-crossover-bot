@@ -1078,6 +1078,10 @@
       }
       const ov = await ovRes.json();
       currentUser = ov.user;
+      if (ov.static_egress_ip) {
+        const sipEl = document.getElementById('static-ip-display');
+        if (sipEl) sipEl.textContent = ov.static_egress_ip;
+      }
       renderAffiliateBoxes(ov.affiliate || plansData.affiliate || {});
       document.getElementById('auth-section').classList.add('hidden');
       document.getElementById('app-section').classList.remove('hidden');
@@ -1924,9 +1928,12 @@
       const wm = d.worker || {};
       const rev = d.revenue_summary || {};
       const tot = d.ledger_totals || {};
-      const ipStat = d.static_egress_ip
-        ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
-        : 'Static IP: NOT SET (Dynamic)';
+      const pool = Array.isArray(d.proxy_pool) ? d.proxy_pool : [];
+      const ipStat = pool.length > 1
+        ? `Proxy Pool: ${pool.length} IPs (${pool.reduce((s, p) => s + Number(p.assigned_users || 0), 0)}/${pool.reduce((s, p) => s + Number(p.capacity || 0), 0)} slots)`
+        : (d.static_egress_ip
+          ? `Static IP: ${d.static_egress_ip}${d.proxy_configured ? ' (Proxy Active)' : ''}`
+          : 'Static IP: NOT SET (Dynamic)');
       document.getElementById('admin-stats-line').textContent = `Users: ${d.total_users} (Paid Customers: ${d.paid_customers ?? 0}) | Signal Subs: ${d.active_signals_subscribers} | Auto-Trade Subs: ${d.active_autotrade_subscribers} | Connected Bots: ${d.connected_bots} | Kill Switch: ${d.global_trading_paused ? 'PAUSED' : 'LIVE'} | ${ipStat}`;
 
       const kpiEl = document.getElementById('admin-kpi-grid');
@@ -2032,7 +2039,7 @@
               <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${activeUser ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">${activeUser ? 'ACTIVE' : 'SUSPENDED'}</span>
               ${roleBadge}
             </td>
-            <td><div class="font-bold text-white">${escHtml(u.full_name || '-')}</div><div class="text-slate-400">${escHtml(u.email || '')}</div></td>
+            <td><div class="font-bold text-white">${escHtml(u.full_name || '-')}</div><div class="text-slate-400">${escHtml(u.email || '')}</div>${u.assigned_proxy_ip ? `<div class="text-[10px] text-emerald-300 font-mono">IP: ${escHtml(u.assigned_proxy_ip)}</div>` : ''}</td>
             <td class="font-mono">${escHtml(u.telegram_chat_id || '-')}</td>
             <td>
               <div class="font-mono text-slate-200">${escHtml(u.shark_uid || 'No UID')}</div>

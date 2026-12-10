@@ -4689,5 +4689,124 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                 sdb._saas_db_singleton = orig_singleton
 
 
+class TestHighScaleProxyPoolAndBottlenecks(unittest.IsolatedAsyncioTestCase):
+    async def test_sticky_25_per_ip_sharding_rate_limiter_and_executor_scale(self):
+        import json
+        import tempfile
+        import time as _t
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiohttp.test_utils import make_mocked_request
+        import exchange_adapter as ea
+        import executor as ex_mod
+        import saas_db as sdb
+        import saas_routes
+        from saas_security import create_access_token
+
+        fake_pool = (
+            "http://u:p@198.51.100.11:6001,"
+            "http://u:p@198.51.100.22:6002,"
+            "http://u:p@198.51.100.33:6003"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "scale_pool.db")
+            orig_singleton = sdb._saas_db_singleton
+            try:
+                with patch.dict(os.environ, {
+                    "SHARK_PROXY_POOL": fake_pool,
+                    "SHARK_PROXY_URL": "http://u:p@198.51.100.11:6001",
+                    "SHARK_PROXY_MAX_USERS_PER_IP": "2",
+                    "SAAS_WEB_ONLY": "true",
+                }):
+                    store = sdb.SaaSStore(db_path=db_path)
+                    sdb._saas_db_singleton = store
+
+                    # Verify default cap without override env equals 25
+                    with patch.dict(os.environ, {"SHARK_PROXY_MAX_USERS_PER_IP": ""}):
+                        self.assertEqual(ea.get_proxy_pool_max_per_ip(), 25)
+                    self.assertEqual(ea.get_proxy_pool_max_per_ip(), 2)
+
+                    # Cohort 1 (2 users) -> 198.51.100.11, Cohort 2 (2 users) -> .22, Cohort 3 -> .33
+                    users = []
+                    for idx in range(5):
+                        u = store.create_user(f"scale{idx}@test.local", "Pass12345!", full_name=f"User {idx}")
+                        users.append(u)
+                    ips = [u["assigned_proxy_ip"] for u in users]
+                    self.assertEqual(ips, [
+                        "198.51.100.11",
+                        "198.51.100.11",
+                        "198.51.100.22",
+                        "198.51.100.22",
+                        "198.51.100.33",
+                    ])
+
+                    # Connect accounts on User 0 (Slot 1) and User 2 (Slot 2)
+                    acc0 = store.upsert_exchange_account(users[0]["id"], "key_user0_abcdef", "sec_user0_abcdef", label="Acc0")
+                    acc2 = store.upsert_exchange_account(users[2]["id"], "key_user2_abcdef", "sec_user2_abcdef", label="Acc2")
+                    store.set_subscription(users[0]["id"], "autotrade_monthly", status="active", duration_days=30)
+                    store.set_subscription(users[2]["id"], "autotrade_monthly", status="active", duration_days=30)
+
+                    # Overview exposes sticky per-user IP and never raw proxy creds
+                    tok0 = create_access_token(users[0]["id"], role="customer")
+                    tok2 = create_access_token(users[2]["id"], role="customer")
+                    r_ov0 = await saas_routes.api_my_overview(make_mocked_request("GET", "/api/my/overview", headers={"Authorization": f"Bearer {tok0}"}))
+                    r_ov2 = await saas_routes.api_my_overview(make_mocked_request("GET", "/api/my/overview", headers={"Authorization": f"Bearer {tok2}"}))
+                    d_ov0 = json.loads(r_ov0.text)
+                    d_ov2 = json.loads(r_ov2.text)
+                    self.assertEqual(d_ov0["static_egress_ip"], "198.51.100.11")
+                    self.assertEqual(d_ov2["static_egress_ip"], "198.51.100.22")
+                    self.assertNotIn("u:p@", r_ov2.text)
+
+                    # Test Connection routes through user's exact assigned proxy URL
+                    mock_adapter = MagicMock()
+                    mock_adapter.test_connection = AsyncMock(return_value={"ok": True, "message": "OK"})
+                    with patch("saas_routes.create_exchange_adapter", return_value=mock_adapter) as mock_cea:
+                        req_tst = make_mocked_request("POST", f"/api/my/accounts/{acc2['id']}/test", headers={"Authorization": f"Bearer {tok2}"})
+                        req_tst.match_info["id"] = str(acc2["id"])
+                        r_tst = await saas_routes.api_my_accounts_test(req_tst)
+                        self.assertEqual(r_tst.status, 200)
+                        self.assertEqual(mock_cea.call_args.kwargs.get("proxy_url"), "http://u:p@198.51.100.22:6002")
+
+                    # MultiAccountExecutor propagates per-user proxy URL, caches revision, and skips parity on SaaS web
+                    mae = ex_mod.MultiAccountExecutor()
+                    self.assertEqual(len(mae.accounts), 2)
+                    self.assertEqual(mae.accounts[0].adapter.proxy_url, "http://u:p@198.51.100.11:6001")
+                    self.assertEqual(mae.accounts[1].adapter.proxy_url, "http://u:p@198.51.100.22:6002")
+
+                    with patch.object(store, "get_all_configured_accounts", wraps=store.get_all_configured_accounts) as spy_all:
+                        mae.reload_accounts()  # unchanged revision -> skipped
+                        self.assertEqual(spy_all.call_count, 0)
+                        store.set_exchange_account_enabled(acc2["id"], False)  # bumps revision
+                        mae.reload_accounts()
+                        self.assertEqual(spy_all.call_count, 1)
+                        self.assertEqual(len(mae.accounts), 1)
+                        store.set_exchange_account_enabled(acc2["id"], True)
+                        mae.reload_accounts()
+                        self.assertEqual(len(mae.accounts), 2)
+
+                    # sync_and_manage_live_orders skips O(N^2) fill parity in SAAS_WEB_ONLY=true
+                    for a in mae.accounts:
+                        a.sync_and_manage_live_orders = AsyncMock(return_value=None)
+                        a._was_idle = False
+                    with patch.object(mae, "sync_accounts_fill_parity", AsyncMock()) as mock_par:
+                        await mae.sync_and_manage_live_orders(MagicMock())
+                        mock_par.assert_not_called()
+
+                    # get_directional_risk_slots safely handles 0 accounts (no self.primary crash)
+                    mae.accounts = []
+                    self.assertIsNone(await mae.get_open_position(MagicMock(), "BTC/USDT"))
+                    r_empty_slots = await mae.get_directional_risk_slots(MagicMock(), "BUY")
+                    self.assertTrue(r_empty_slots["allowed"])
+
+                    # Sharded rate limiter isolates 429 cooldown per api_key without blocking other keys
+                    ea.reset_shark_rate_limiter_for_tests()
+                    ea._RATE_LIMITER.trigger_cooldown(5.0, api_key="bad_key", proxy_url="http://u:p@198.51.100.11:6001")
+                    t0 = _t.monotonic()
+                    await ea._RATE_LIMITER.acquire(api_key="healthy_key", proxy_url="http://u:p@198.51.100.22:6002")
+                    self.assertLess(_t.monotonic() - t0, 0.5)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

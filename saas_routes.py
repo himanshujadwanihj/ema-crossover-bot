@@ -24,7 +24,12 @@ from aiohttp import web
 
 from saas_db import PLAN_ENTITLEMENTS, PUBLIC_PLAN_CODES, get_configured_admin_emails, get_saas_db
 from saas_security import create_access_token, verify_access_token, verify_password, verify_telegram_login
-from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter, get_configured_proxy_url
+from exchange_adapter import (
+    SUPPORTED_EXCHANGES,
+    create_exchange_adapter,
+    get_configured_proxy_url,
+    get_configured_proxy_pool,
+)
 from billing import (
     get_billing_capabilities,
     create_checkout_link,
@@ -527,11 +532,13 @@ async def _get_worker_accounts_overview_async() -> list:
 
 
 def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]:
-    db_path = get_saas_db().db_path
+    db = get_saas_db()
+    db_path = db.db_path
     persistent_db = bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or db_path.startswith("/data"))
     vault_ok = bool((os.getenv("VAULT_ENCRYPTION_KEY") or "").strip())
     static_ip = _get_static_egress_ip()
-    proxy_ok = bool(get_configured_proxy_url())
+    pool_stats = db.get_proxy_pool_stats()
+    proxy_ok = bool(get_configured_proxy_pool() or get_configured_proxy_url())
     admin_secret_ok = bool((os.getenv("ADMIN_API_SECRET") or "").strip())
     live_worker_url_ok = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
     tg_ok = bool((os.getenv("TELEGRAM_BOT_TOKEN") or "").strip())
@@ -545,17 +552,24 @@ def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]
     custom_upi_ok = bool(upi_id and upi_id.lower() != "alphasniper@upi")
     free_cpns = [
         str(c.get("code") or "")
-        for c in get_saas_db().list_coupons(include_inactive=False)
+        for c in db.list_coupons(include_inactive=False)
         if c.get("is_active")
         and not c.get("is_expired")
         and not c.get("is_exhausted")
         and str(c.get("discount_type") or "") == "percent"
         and float(c.get("discount_value") or 0) >= 100.0
     ]
+    if len(pool_stats) > 1:
+        total_used = sum(int(x.get("assigned_users") or 0) for x in pool_stats)
+        total_cap = sum(int(x.get("capacity") or 0) for x in pool_stats)
+        per_ip_cap = int(pool_stats[0].get("capacity") or 25)
+        ip_detail = f"{len(pool_stats)} Static IPs active ({total_used}/{total_cap} slots @ {per_ip_cap}/IP)"
+    else:
+        ip_detail = f"{static_ip} (Proxy active)" if (static_ip and proxy_ok) else (static_ip or "Missing SHARK_PROXY_URL / STATIC_EGRESS_IP")
     checks = [
         {"key": "persistent_db", "label": "Persistent SQLite Volume (/data)", "ok": persistent_db, "detail": db_path},
         {"key": "vault_encryption", "label": "API Key Vault Encryption", "ok": vault_ok, "detail": "Fernet AES-256 active" if vault_ok else "Using dev fallback key"},
-        {"key": "static_ip_proxy", "label": "Dedicated Static Proxy IP", "ok": bool(static_ip and proxy_ok), "detail": f"{static_ip} (Proxy active)" if (static_ip and proxy_ok) else (static_ip or "Missing SHARK_PROXY_URL / STATIC_EGRESS_IP")},
+        {"key": "static_ip_proxy", "label": "Dedicated Static Proxy Pool", "ok": bool((static_ip or pool_stats) and proxy_ok), "detail": ip_detail},
         {"key": "customer_autotrade", "label": "Customer SaaS Auto-Trading", "ok": auto_trading_ok, "detail": "AUTO_TRADING_ENABLED=true" if auto_trading_ok else "Set AUTO_TRADING_ENABLED=true"},
         {"key": "worker_bridge", "label": "Worker -> SaaS Execution Bridge", "ok": bool(admin_secret_ok and live_worker_url_ok and worker_metrics.get("running")), "detail": f"Queue={worker_metrics.get('queue_depth', 0)}, Batches={worker_metrics.get('processed_batches', 0)}, ShieldCycles={worker_metrics.get('shield_cycles', 0)}" if (admin_secret_ok and live_worker_url_ok) else "Set LIVE_WORKER_URL & ADMIN_API_SECRET"},
         {"key": "telegram_outbound", "label": "Customer Telegram OTP & Alerts (DM)", "ok": bool(filter_tg_ok or tg_ok), "detail": f"@Alpha_Crypto_SignalBot={'Ready' if filter_tg_ok else 'Missing'} | Main Bot={'Ready' if tg_ok else 'Optional'}"},
@@ -585,16 +599,21 @@ async def api_my_overview(request: web.Request) -> web.Response:
         db.mark_onboarding_completed(user["id"])
     logs = db.get_user_audit_logs(user["id"], limit=30)
     latest_checkout = db.get_latest_user_checkout(user["id"])
+    user_proxy = db.get_or_assign_user_proxy(user["id"])
+    user_static_ip = user_proxy.get("ip") or _get_static_egress_ip()
+    user_clean = _sanitize_user(user)
+    if user_static_ip:
+        user_clean["assigned_proxy_ip"] = user_static_ip
     worker_accounts = await _get_worker_account_names_async() if user.get("role") == "admin" else []
     return json_ok({
-        "user": _sanitize_user(user),
+        "user": user_clean,
         "entitlements": ent,
         "accounts": accounts,
         "worker_accounts": worker_accounts,
         "audit_logs": logs,
         "latest_checkout": latest_checkout,
         "next_step": next_step,
-        "static_egress_ip": _get_static_egress_ip(),
+        "static_egress_ip": user_static_ip,
         "affiliate": db.get_affiliate_config(),
         "supported_exchanges": SUPPORTED_EXCHANGES,
         "global_trading_paused": db.is_global_trading_paused(),
@@ -822,10 +841,13 @@ async def _run_exchange_account_test(acc_id: int, actor_uid: int) -> Tuple[int, 
     acc = db.get_exchange_account(acc_id, include_secrets=True)
     if not acc:
         return 404, {"error": "Account not found."}
+    user_proxy = db.get_or_assign_user_proxy(acc["user_id"])
+    proxy_url = acc.get("proxy_url") or user_proxy.get("url") or None
     adapter = create_exchange_adapter(
         exchange=acc["exchange"],
         api_key=acc["api_key"],
         api_secret=acc["api_secret"],
+        proxy_url=proxy_url,
     )
     async with aiohttp.ClientSession() as s:
         res = await adapter.test_connection(s)
@@ -1107,10 +1129,12 @@ async def api_admin_overview(request: web.Request) -> web.Response:
         "total_bank_withdrawn_inr": round(worker_bank_total + saas_bank_total, 2),
     }
     worker_metrics = signal_worker.get_metrics()
+    proxy_pool = get_saas_db().get_proxy_pool_stats()
     overview["worker"] = worker_metrics
     overview["readiness"] = _get_saas_system_readiness(worker_metrics)
     overview["static_egress_ip"] = _get_static_egress_ip()
-    overview["proxy_configured"] = bool(get_configured_proxy_url())
+    overview["proxy_configured"] = bool(get_configured_proxy_pool() or get_configured_proxy_url())
+    overview["proxy_pool"] = proxy_pool
     return json_ok(overview, request=request)
 
 

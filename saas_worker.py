@@ -16,7 +16,9 @@ import aiohttp
 
 logger = logging.getLogger("saas_worker")
 
-MAX_EXECUTION_CONCURRENCY = int(os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "10"))
+MAX_EXECUTION_CONCURRENCY = int(
+    os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "35" if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes") else "10")
+)
 
 
 class SignalFanoutWorker:
@@ -511,11 +513,12 @@ async def process_onboarding_reminders(now_dt: Optional[datetime] = None) -> Lis
                 continue
 
         reminder_num = sent_count + 1
+        user_ip_hint = str(cand.get("assigned_proxy_ip") or "").strip() or static_ip
         msg = format_onboarding_reminder_message(
             cand,
             stage=stage,
             portal_url=portal_url,
-            static_ip=static_ip,
+            static_ip=user_ip_hint,
             reminder_num=reminder_num,
         )
         ok_tg, tg_reason = await send_saas_telegram_dm(tg_cid, msg)
@@ -704,10 +707,17 @@ async def dispatch_candidate_batch(
             )
             blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
         if is_same_dir_continuation and blocked_acc_names:
+            acc_by_name = {a.name: a for a in executor.get_all_configured_accounts()}
+            blocked_pairs = [(b_name, acc_by_name.get(b_name)) for b_name in blocked_acc_names]
+            pos_res_list = await asyncio.gather(*[
+                b_acc.get_open_position(session, sym) if b_acc else asyncio.sleep(0, result=None)
+                for _, b_acc in blocked_pairs
+            ], return_exceptions=True)
             filtered_blocked = []
-            for b_name in blocked_acc_names:
-                b_acc = next((a for a in executor.get_all_configured_accounts() if a.name == b_name), None)
-                b_pos = await b_acc.get_open_position(session, sym) if b_acc else None
+            for (b_name, _), b_pos in zip(blocked_pairs, pos_res_list):
+                if isinstance(b_pos, Exception):
+                    filtered_blocked.append(b_name)
+                    continue
                 b_qty = abs(float((b_pos or {}).get("quantity") or (b_pos or {}).get("positionAmount") or 0))
                 if b_qty <= 0:
                     filtered_blocked.append(b_name)

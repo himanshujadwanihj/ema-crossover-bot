@@ -25,6 +25,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 
 from saas_security import get_vault, hash_password, mask_secret
+from exchange_adapter import get_configured_proxy_pool, get_proxy_pool_max_per_ip, resolve_proxy_url_for_ip
 
 logger = logging.getLogger("saas_db")
 
@@ -125,7 +126,95 @@ class SaaSStore:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or default_db_path()
         self._lock = threading.RLock()
+        self._accounts_revision = 1
         self._init_schema()
+
+    def get_accounts_revision(self) -> int:
+        return int(self._accounts_revision)
+
+    def _bump_accounts_revision(self) -> None:
+        self._accounts_revision += 1
+
+    def _pick_proxy_ip_for_conn(self, conn: sqlite3.Connection) -> str:
+        """Selects the first static proxy IP with fewer than SHARK_PROXY_MAX_USERS_PER_IP users (25)."""
+        pool = get_configured_proxy_pool()
+        if not pool:
+            return ""
+        cap = get_proxy_pool_max_per_ip()
+        rows = conn.execute(
+            "SELECT assigned_proxy_ip, COUNT(*) AS cnt FROM users WHERE assigned_proxy_ip != '' GROUP BY assigned_proxy_ip"
+        ).fetchall()
+        counts = {str(r["assigned_proxy_ip"]): int(r["cnt"] or 0) for r in rows}
+        for entry in pool:
+            ip = entry["ip"]
+            if counts.get(ip, 0) < cap:
+                return ip
+        # Overflow beyond len(pool) * cap: balance across least-loaded slot cleanly
+        best = min(pool, key=lambda e: counts.get(e["ip"], 0))
+        return best["ip"]
+
+    def _backfill_proxy_assignments_conn(self, conn: sqlite3.Connection) -> int:
+        """Pins any existing unassigned users to sticky proxy IP cohorts up to cap per IP."""
+        pool = get_configured_proxy_pool()
+        if not pool:
+            return 0
+        rows = conn.execute(
+            "SELECT id FROM users WHERE COALESCE(assigned_proxy_ip, '') = '' ORDER BY id ASC"
+        ).fetchall()
+        updated = 0
+        for r in rows:
+            ip = self._pick_proxy_ip_for_conn(conn)
+            if not ip:
+                break
+            conn.execute("UPDATE users SET assigned_proxy_ip = ? WHERE id = ?", (ip, int(r["id"])))
+            updated += 1
+        if updated:
+            self._bump_accounts_revision()
+        return updated
+
+    def get_or_assign_user_proxy(self, user_id: int) -> Dict[str, str]:
+        """Returns user's sticky assigned static IP & proxy URL, assigning cleanly if unset."""
+        pool = get_configured_proxy_pool()
+        pool_ips = {e["ip"] for e in pool}
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT assigned_proxy_ip FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            current_ip = str(row["assigned_proxy_ip"] or "").strip() if row else ""
+            if current_ip and (not pool_ips or current_ip in pool_ips):
+                return {"ip": current_ip, "url": resolve_proxy_url_for_ip(current_ip) or ""}
+            if row and pool:
+                new_ip = self._pick_proxy_ip_for_conn(conn)
+                if new_ip:
+                    conn.execute(
+                        "UPDATE users SET assigned_proxy_ip = ?, updated_at = ? WHERE id = ?",
+                        (new_ip, _utc_now_iso(), int(user_id)),
+                    )
+                    self._bump_accounts_revision()
+                    return {"ip": new_ip, "url": resolve_proxy_url_for_ip(new_ip) or ""}
+        fb_url = resolve_proxy_url_for_ip(current_ip) or ""
+        return {"ip": current_ip or (pool[0]["ip"] if pool else ""), "url": fb_url}
+
+    def get_proxy_pool_stats(self) -> List[Dict[str, Any]]:
+        """Returns per-IP cohort assignment counts and max capacity for Admin monitoring."""
+        pool = get_configured_proxy_pool()
+        if not pool:
+            return []
+        cap = get_proxy_pool_max_per_ip()
+        with self._lock, self._connect() as conn:
+            self._backfill_proxy_assignments_conn(conn)
+            rows = conn.execute(
+                "SELECT assigned_proxy_ip, COUNT(*) AS cnt FROM users WHERE assigned_proxy_ip != '' GROUP BY assigned_proxy_ip"
+            ).fetchall()
+        counts = {str(r["assigned_proxy_ip"]): int(r["cnt"] or 0) for r in rows}
+        return [
+            {
+                "slot": idx + 1,
+                "ip": entry["ip"],
+                "assigned_users": counts.get(entry["ip"], 0),
+                "capacity": cap,
+                "available": max(0, cap - counts.get(entry["ip"], 0)),
+            }
+            for idx, entry in enumerate(pool)
+        ]
 
     @contextmanager
     def _connect(self):
@@ -344,6 +433,7 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN affiliate_status TEXT DEFAULT 'pending'",
                     "ALTER TABLE users ADD COLUMN last_portal_seen_at TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN last_portal_left_at TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN assigned_proxy_ip TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN coupon_code TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN discount_inr INTEGER DEFAULT 0",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
@@ -352,6 +442,7 @@ class SaaSStore:
                         conn.execute(col_sql)
                     except sqlite3.OperationalError:
                         pass
+                self._backfill_proxy_assignments_conn(conn)
 
                 # Seed starter discount coupons once on fresh installs (non-destructive if deleted later)
                 seeded_row = conn.execute(
@@ -459,10 +550,11 @@ class SaaSStore:
             effective_plan = "unpaid"
 
         with self._lock, self._connect() as conn:
+            assigned_ip = self._pick_proxy_ip_for_conn(conn)
             cur = conn.execute(
                 """
-                INSERT INTO users (email, password_hash, full_name, role, telegram_chat_id, telegram_username, referred_by, shark_uid, affiliate_status, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO users (email, password_hash, full_name, role, telegram_chat_id, telegram_username, referred_by, shark_uid, affiliate_status, assigned_proxy_ip, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     norm_email,
@@ -474,6 +566,7 @@ class SaaSStore:
                     (referred_by or "").strip()[:64],
                     (shark_uid or "").strip()[:64],
                     aff_status,
+                    assigned_ip,
                     now,
                     now,
                 ),
@@ -584,6 +677,7 @@ class SaaSStore:
         vals.append(int(user_id))
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", vals)
+        self._bump_accounts_revision()
         return self.get_user_by_id(user_id)
 
     def set_user_role(
@@ -865,6 +959,7 @@ class SaaSStore:
                 """,
                 (int(user_id), plan_code, status, provider, provider_customer_id, provider_sub_id, now, vu_iso, now),
             )
+        self._bump_accounts_revision()
         return self.get_subscription(user_id)
 
     def get_entitlements(self, user_id: int) -> Dict[str, Any]:
@@ -1013,13 +1108,14 @@ class SaaSStore:
                     ),
                 )
                 target_id = cur.lastrowid
+        self._bump_accounts_revision()
         return self.get_exchange_account(target_id, include_secrets=False)
 
     def get_exchange_account(self, account_id: int, include_secrets: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id, u.assigned_proxy_ip
                 FROM exchange_accounts ea
                 JOIN users u ON u.id = ea.user_id
                 WHERE ea.id = ?
@@ -1034,7 +1130,7 @@ class SaaSStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id, u.assigned_proxy_ip
                 FROM exchange_accounts ea
                 JOIN users u ON u.id = ea.user_id
                 WHERE ea.user_id = ?
@@ -1050,7 +1146,10 @@ class SaaSStore:
                 "DELETE FROM exchange_accounts WHERE id = ? AND user_id = ?",
                 (int(account_id), int(user_id)),
             )
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._bump_accounts_revision()
+        return deleted
 
     def update_account_test_result(self, account_id: int, status: str, message: str) -> None:
         now = _utc_now_iso()
@@ -1069,6 +1168,7 @@ class SaaSStore:
             )
             if cur.rowcount <= 0:
                 return None
+        self._bump_accounts_revision()
         return self.get_exchange_account(account_id, include_secrets=False)
 
     def get_all_configured_accounts(self, include_secrets: bool = True, only_enabled: bool = False) -> List[Dict[str, Any]]:
@@ -1076,7 +1176,7 @@ class SaaSStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id, u.is_active AS user_active
+                SELECT ea.*, u.email, u.full_name, u.role, u.telegram_chat_id, u.assigned_proxy_ip, u.is_active AS user_active
                 FROM exchange_accounts ea
                 JOIN users u ON u.id = ea.user_id
                 ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, ea.id ASC
@@ -1099,6 +1199,8 @@ class SaaSStore:
         vault = get_vault()
         enc_k = row.pop("encrypted_api_key", "")
         enc_s = row.pop("encrypted_api_secret", "")
+        assigned_ip = str(row.get("assigned_proxy_ip") or "").strip()
+        row["assigned_proxy_ip"] = assigned_ip
         if include_secrets:
             try:
                 row["api_key"] = vault.decrypt(enc_k)
@@ -1107,6 +1209,7 @@ class SaaSStore:
                 logger.error(f"Failed decrypting credentials for account {row.get('id')}: {e}")
                 row["api_key"] = ""
                 row["api_secret"] = ""
+            row["proxy_url"] = resolve_proxy_url_for_ip(assigned_ip)
         row["bot_enabled"] = bool(row.get("bot_enabled", 1))
         return row
 
@@ -1261,6 +1364,8 @@ class SaaSStore:
                         ),
                     )
                     newly_expired.append(dict(r))
+        if newly_expired:
+            self._bump_accounts_revision()
         return newly_expired
 
     def get_active_trade_state(self, account_id: int, symbol: str) -> Optional[Dict[str, Any]]:
