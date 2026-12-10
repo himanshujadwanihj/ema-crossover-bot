@@ -39,6 +39,24 @@ def default_db_path() -> str:
     return os.path.join(base_dir, "saas_platform.db")
 
 
+def get_configured_admin_emails() -> List[str]:
+    """
+    Returns explicitly configured admin emails from ADMIN_EMAIL and ADMIN_EMAILS.
+    Supports comma/semicolon/whitespace separation; never injects default fallback addresses.
+    """
+    raw = f"{os.getenv('ADMIN_EMAIL') or ''},{os.getenv('ADMIN_EMAILS') or ''}"
+    out: List[str] = []
+    seen = set()
+    for part in re.split(r"[,;\s]+", raw):
+        em = part.strip().lower()
+        if not em or "@" not in em or "." not in em.split("@")[-1]:
+            continue
+        if em not in seen:
+            seen.add(em)
+            out.append(em)
+    return out
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -361,6 +379,7 @@ class SaaSStore:
                         "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('coupons_seeded_v1', '1', ?)",
                         (now_s,),
                     )
+            self.sync_configured_admin_emails()
 
     # ── Platform Settings (Kill Switch, Egress Config, Affiliate Config) ────────
     def get_setting(self, key: str, default: str = "") -> str:
@@ -567,6 +586,50 @@ class SaaSStore:
             conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", vals)
         return self.get_user_by_id(user_id)
 
+    def set_user_role(
+        self,
+        user_id: int,
+        role: str,
+        allow_last_admin_demote: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Promotes a user to admin or demotes back to customer while protecting the last admin."""
+        norm_role = str(role or "").strip().lower()
+        if norm_role not in ("admin", "customer"):
+            raise ValueError("Role must be 'admin' or 'customer'.")
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            if not row:
+                return None
+            if norm_role == "customer" and row["role"] == "admin" and not allow_last_admin_demote:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
+                ).fetchone()
+                if int((cnt_row[0] if cnt_row else 0) or 0) <= 1:
+                    raise ValueError("Cannot remove the last active admin.")
+            if norm_role == "admin":
+                conn.execute(
+                    "UPDATE users SET role = 'admin', affiliate_status = 'verified', is_active = 1, updated_at = ? WHERE id = ?",
+                    (now, int(user_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE users SET role = 'customer', updated_at = ? WHERE id = ?",
+                    (now, int(user_id)),
+                )
+        return self.get_user_by_id(user_id)
+
+    def sync_configured_admin_emails(self) -> List[int]:
+        """Promotes any existing user matching ADMIN_EMAIL / ADMIN_EMAILS to admin."""
+        promoted_ids: List[int] = []
+        for em in get_configured_admin_emails():
+            u = self.get_user_by_email(em)
+            if u and u.get("role") != "admin":
+                upd = self.set_user_role(u["id"], "admin")
+                if upd:
+                    promoted_ids.append(int(upd["id"]))
+        return promoted_ids
+
     def reset_user_password(self, user_id: int, new_password: str) -> Optional[Dict[str, Any]]:
         if not new_password or len(new_password) < 6:
             raise ValueError("Password must be at least 6 characters.")
@@ -709,23 +772,43 @@ class SaaSStore:
         telegram_chat_id: Optional[str] = None,
         full_name: str = "Master Admin",
     ) -> Dict[str, Any]:
-        existing = self.get_user_by_email(email)
+        # Support comma/semicolon-separated ADMIN_EMAIL and ADMIN_EMAILS cleanly
+        self.sync_configured_admin_emails()
+        parts = [p.strip().lower() for p in re.split(r"[,;\s]+", email or "") if p.strip() and "@" in p]
+        primary_email = parts[0] if parts else (email or "").strip().lower()
+
+        existing = self.get_user_by_email(primary_email)
+        effective_tg = telegram_chat_id
         if not existing and telegram_chat_id:
-            existing = self.get_user_by_telegram(telegram_chat_id)
+            tg_holder = self.get_user_by_telegram(telegram_chat_id)
+            if tg_holder:
+                holder_email = (tg_holder.get("email") or "").strip().lower()
+                if not holder_email or holder_email.endswith("@alphasniper.local"):
+                    existing = tg_holder
+                else:
+                    # Keep old account intact and avoid UNIQUE(telegram_chat_id) collision on new ADMIN_EMAIL
+                    effective_tg = None
+
         if existing:
             if existing.get("role") != "admin":
-                with self._lock, self._connect() as conn:
-                    conn.execute("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?", (_utc_now_iso(), existing["id"]))
-            return self.get_user_by_id(existing["id"])
-        return self.create_user(
-            email=email,
-            password=password,
-            full_name=full_name,
-            role="admin",
-            telegram_chat_id=telegram_chat_id,
-            default_plan="autotrade_quarterly",
-            trial_days=3650,
-        )
+                self.set_user_role(existing["id"], "admin")
+            primary_admin = self.get_user_by_id(existing["id"])
+        else:
+            primary_admin = self.create_user(
+                email=primary_email,
+                password=password,
+                full_name=full_name,
+                role="admin",
+                telegram_chat_id=effective_tg,
+                default_plan="autotrade_quarterly",
+                trial_days=3650,
+            )
+
+        for extra_em in parts[1:]:
+            u_extra = self.get_user_by_email(extra_em)
+            if u_extra and u_extra.get("role") != "admin":
+                self.set_user_role(u_extra["id"], "admin")
+        return primary_admin
 
     # ── Subscriptions & Entitlements ───────────────────────────────────────────
     def get_subscription(self, user_id: int) -> Optional[Dict[str, Any]]:

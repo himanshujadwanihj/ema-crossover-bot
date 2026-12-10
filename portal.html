@@ -2027,11 +2027,19 @@
             : `<button onclick="toggleUserActive(${u.id}, true)" class="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300">✓ Activate</button>`
         );
         const revokeBtn = u.role === 'admin' ? '' : `<button onclick="revokeSub(${u.id})" class="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300">✕ Revoke</button>`;
+        const isSelf = currentUser && Number(currentUser.id) === Number(u.id);
+        const roleBadge = u.role === 'admin' ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-500/20 text-purple-300">👑 ADMIN</span>` : '';
+        const roleBtn = isSelf
+          ? ''
+          : (u.role === 'admin'
+            ? `<button onclick="setUserRole(${u.id}, 'customer')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">👤 Demote</button>`
+            : `<button onclick="setUserRole(${u.id}, 'admin')" class="px-2 py-1 rounded bg-purple-500/20 hover:bg-purple-500/35 text-purple-300">👑 Make Admin</button>`);
         return `
           <tr>
             <td class="py-2 font-mono">
               <div>#${u.id}</div>
               <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${activeUser ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">${activeUser ? 'ACTIVE' : 'SUSPENDED'}</span>
+              ${roleBadge}
             </td>
             <td><div class="font-bold text-white">${escHtml(u.full_name || '-')}</div><div class="text-slate-400">${escHtml(u.email || '')}</div></td>
             <td class="font-mono">${escHtml(u.telegram_chat_id || '-')}</td>
@@ -2054,6 +2062,7 @@
               <div class="flex flex-wrap gap-1">
                 <button onclick="verifyUserAffiliate(${u.id}, 'verified')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✓ Partner</button>
                 <button onclick="resetUserPassword(${u.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">🔑 PW</button>
+                ${roleBtn}
                 ${isSuspendedBtn}
               </div>
             </td>
@@ -2299,6 +2308,24 @@
         alert(d.error || 'Failed to update user status');
         return;
       }
+      await loadAdminOverview();
+    }
+
+    async function setUserRole(userId, nextRole) {
+      const msg = nextRole === 'admin'
+        ? `Promote user #${userId} to full Admin (unlocks Admin Control & all customer management)?`
+        : `Remove Admin access from user #${userId} and revert to customer role?`;
+      if (!confirm(msg)) return;
+      const res = await apiFetch(`/api/admin/users/${userId}/role`, {
+        method: 'POST',
+        body: JSON.stringify({ role: nextRole }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        alert(d.error || 'Failed to update user role');
+        return;
+      }
+      alert(nextRole === 'admin' ? `User #${userId} is now an Admin!` : `User #${userId} reverted to Customer.`);
       await loadAdminOverview();
     }
 

@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional, Tuple
 import aiohttp
 from aiohttp import web
 
-from saas_db import PLAN_ENTITLEMENTS, PUBLIC_PLAN_CODES, get_saas_db
+from saas_db import PLAN_ENTITLEMENTS, PUBLIC_PLAN_CODES, get_configured_admin_emails, get_saas_db
 from saas_security import create_access_token, verify_access_token, verify_password, verify_telegram_login
 from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter, get_configured_proxy_url
 from billing import (
@@ -264,18 +264,21 @@ async def api_auth_signup(request: web.Request) -> web.Response:
         if db.get_user_by_telegram(tg_chat_id):
             return json_err("This Telegram Chat ID is already linked to another account.", status=409)
 
+    is_env_admin = email in set(get_configured_admin_emails())
     trial_days = max(0, int(os.getenv("SAAS_DEFAULT_TRIAL_DAYS", "0")))
     user = db.create_user(
         email=email,
         password=password,
         full_name=full_name or email.split("@")[0],
-        role="customer",
+        role="admin" if is_env_admin else "customer",
         telegram_chat_id=tg_chat_id,
-        default_plan="free_trial" if trial_days > 0 else "unpaid",
-        trial_days=trial_days,
+        default_plan="autotrade_quarterly" if is_env_admin else ("free_trial" if trial_days > 0 else "unpaid"),
+        trial_days=3650 if is_env_admin else trial_days,
         referred_by=referred_by,
         shark_uid=shark_uid,
     )
+    if is_env_admin:
+        db.log_audit(user["id"], "admin", "promoted", "Created as Admin via ADMIN_EMAIL / ADMIN_EMAILS configuration")
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, status=201, request=request)
@@ -299,6 +302,11 @@ async def api_auth_login(request: web.Request) -> web.Response:
         return json_err("Invalid email or password.", status=401, request=request)
     if not user.get("is_active", 1):
         return json_err("Account has been suspended by administrator.", status=403, request=request)
+    if user.get("role") != "admin" and email in set(get_configured_admin_emails()):
+        promoted = db.set_user_role(user["id"], "admin")
+        if promoted:
+            user = promoted
+            db.log_audit(user["id"], "admin", "promoted", "Auto-promoted to Admin via ADMIN_EMAIL / ADMIN_EMAILS configuration")
 
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
@@ -1219,6 +1227,38 @@ async def api_admin_toggle_user(request: web.Request) -> web.Response:
     return json_ok({"user": _sanitize_user(updated)})
 
 
+async def api_admin_user_role(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    uid_raw = request.match_info.get("id", "")
+    if not uid_raw.isdigit():
+        return json_err("Invalid user id.", status=400, request=request)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    target_uid = int(uid_raw)
+    if admin_user and int(admin_user.get("id") or 0) == target_uid:
+        return json_err("You cannot change your own admin role while signed in.", status=400, request=request)
+    role = str(body.get("role") or "").strip().lower()
+    db = get_saas_db()
+    try:
+        updated = db.set_user_role(target_uid, role)
+    except ValueError as ve:
+        return json_err(str(ve), status=400, request=request)
+    if not updated:
+        return json_err("User not found.", status=404, request=request)
+    db.log_audit(
+        target_uid,
+        "admin",
+        f"role_{updated['role']}",
+        f"Admin #{(admin_user or {}).get('id') or '?'} updated role to {updated['role']}",
+    )
+    from executor import executor
+    executor.reload_accounts()
+    return json_ok({"user": _sanitize_user(updated)}, request=request)
+
+
 async def api_admin_revoke_subscription(request: web.Request) -> web.Response:
     admin_user, err_resp = require_admin(request)
     if err_resp is not None:
@@ -1957,6 +1997,7 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/admin/subscriptions/revoke", api_admin_revoke_subscription)
     app.router.add_post("/api/admin/checkouts/{ref}/approve", api_admin_approve_checkout)
     app.router.add_post("/api/admin/users/{id}/toggle", api_admin_toggle_user)
+    app.router.add_post("/api/admin/users/{id}/role", api_admin_user_role)
     app.router.add_post("/api/admin/users/{id}/affiliate", api_admin_user_affiliate_verify)
     app.router.add_post("/api/admin/users/{id}/reset-password", api_admin_reset_user_password)
     app.router.add_get("/api/admin/coupons", api_admin_coupons_list)
