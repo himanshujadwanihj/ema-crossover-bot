@@ -1130,8 +1130,11 @@
       }
       renderPlans(ent);
       renderOnboardingWizard(ov);
+      window.__currentOnboardingStep = ov.next_step || '';
+      window.__onboardingComplete = Boolean(currentUser.role === 'admin' || ['ready_trading', 'ready_signals'].includes(ov.next_step));
 
       const urlParams = new URLSearchParams(window.location.search);
+      const urlTabParam = (urlParams.get('tab') || '').trim().toLowerCase();
       const urlPayRef = (urlParams.get('razorpay_payment_link_id') || urlParams.get('razorpay_payment_id') || '').trim();
       const hasPendingCheckout = Boolean((ov.latest_checkout && ov.latest_checkout.status === 'pending') || urlParams.get('payment') === 'success');
       if (urlPayRef) pendingCheckoutRef = urlPayRef;
@@ -1152,13 +1155,17 @@
         }
         if (currentUser.role === 'admin') {
           const hasWorkerOrSaas = Boolean((ov.accounts || []).length || (ov.worker_accounts || []).length);
-          if (window.location.pathname === '/admin' || urlParams.get('tab') === 'admin' || !hasWorkerOrSaas) {
+          if (window.location.pathname === '/admin' || urlTabParam === 'admin' || !hasWorkerOrSaas) {
             showTab('admin');
+          } else if (['setup', 'billing', 'portfolio'].includes(urlTabParam)) {
+            showTab(urlTabParam);
           } else {
             showTab('portfolio');
           }
         } else {
-          if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
+          if (['setup', 'billing', 'portfolio'].includes(urlTabParam)) {
+            showTab(urlTabParam);
+          } else if (window.__pendingSelectedPlan && plansCatalog[window.__pendingSelectedPlan] && !ent.has_autotrade) {
             const pm = plansCatalog[window.__pendingSelectedPlan];
             showTab('billing');
             const msgEl = document.getElementById('billing-msg');
@@ -2566,6 +2573,30 @@
         showPwErr(data.error || 'Failed to change password.');
       }
     }
+
+    // ── Midway Exit Presence Beacon (Triggers Polite Setup Reminder Only When Incomplete) ──
+    let __lastPortalExitPing = 0;
+    function notifyPortalExitMidway() {
+      if (!currentUser || currentUser.role === 'admin' || window.__onboardingComplete) return;
+      const nowMs = Date.now();
+      if (nowMs - __lastPortalExitPing < 15000) return;
+      __lastPortalExitPing = nowMs;
+      try {
+        const hdrs = { 'Content-Type': 'application/json' };
+        if (token) hdrs['Authorization'] = 'Bearer ' + token;
+        fetch('/api/my/portal-exit', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ step: window.__currentOnboardingStep || '' }),
+          keepalive: true,
+          credentials: 'same-origin',
+        }).catch(() => {});
+      } catch (e) {}
+    }
+    window.addEventListener('pagehide', notifyPortalExitMidway);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') notifyPortalExitMidway();
+    });
 
     // ── Handle ?reset_token= from Email / Telegram reset link (Inline UI) ────
     (function initResetTokenFromUrl() {

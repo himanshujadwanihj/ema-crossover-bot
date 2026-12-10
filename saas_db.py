@@ -302,6 +302,21 @@ class SaaSStore:
 
                     CREATE INDEX IF NOT EXISTS idx_cr_coupon_user
                         ON coupon_redemptions(coupon_id, user_id);
+
+                    CREATE TABLE IF NOT EXISTS onboarding_reminders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        stage TEXT NOT NULL,
+                        reminder_count INTEGER NOT NULL DEFAULT 0,
+                        last_sent_at TEXT DEFAULT '',
+                        completed_at TEXT DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(user_id, stage)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_or_user_stage
+                        ON onboarding_reminders(user_id, stage);
                     """
                 )
                 # Non-destructive column upgrades for existing SQLite databases
@@ -309,6 +324,8 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN referred_by TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN shark_uid TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN affiliate_status TEXT DEFAULT 'pending'",
+                    "ALTER TABLE users ADD COLUMN last_portal_seen_at TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN last_portal_left_at TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN coupon_code TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN discount_inr INTEGER DEFAULT 0",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
@@ -1544,6 +1561,84 @@ class SaaSStore:
                 "UPDATE checkout_sessions SET status = ?, updated_at = ? WHERE reference_id = ?",
                 (str(status).strip().lower(), now, str(reference_id).strip()),
             )
+
+    # ── Portal Presence & Onboarding Reminder Persistence ─────────────────────
+    def touch_portal_activity(self, user_id: int) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET last_portal_seen_at = ? WHERE id = ?",
+                (now, int(user_id)),
+            )
+
+    def mark_portal_left(self, user_id: int) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET last_portal_left_at = ? WHERE id = ?",
+                (now, int(user_id)),
+            )
+
+    def get_user_onboarding_reminders(self, user_id: int) -> Dict[str, Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM onboarding_reminders WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchall()
+        return {str(r["stage"]): dict(r) for r in rows}
+
+    def record_onboarding_reminder_sent(self, user_id: int, stage: str) -> None:
+        now = _utc_now_iso()
+        stg = str(stage or "").strip()
+        if not stg:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO onboarding_reminders (user_id, stage, reminder_count, last_sent_at, completed_at, created_at, updated_at)
+                VALUES (?, ?, 1, ?, '', ?, ?)
+                ON CONFLICT(user_id, stage) DO UPDATE SET
+                    reminder_count = onboarding_reminders.reminder_count + 1,
+                    last_sent_at = excluded.last_sent_at,
+                    completed_at = '',
+                    updated_at = excluded.updated_at
+                """,
+                (int(user_id), stg, now, now, now),
+            )
+
+    def mark_onboarding_completed(self, user_id: int) -> None:
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE onboarding_reminders SET completed_at = ?, updated_at = ? WHERE user_id = ? AND completed_at = ''",
+                (now, now, int(user_id)),
+            )
+
+    def list_onboarding_candidates(self) -> List[Dict[str, Any]]:
+        """Lists active customer accounts with a linked Telegram Chat ID for setup-completion checks."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM users
+                WHERE role = 'customer'
+                  AND is_active = 1
+                  AND telegram_chat_id IS NOT NULL
+                  AND TRIM(telegram_chat_id) != ''
+                  AND LOWER(COALESCE(email, '')) NOT LIKE 'legacy\\_%@alphasniper.local' ESCAPE '\\'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            u = dict(r)
+            u.pop("password_hash", None)
+            u["subscription"] = self.get_subscription(u["id"])
+            u["entitlements"] = self.get_entitlements(u["id"])
+            u["accounts"] = self.get_user_exchange_accounts(u["id"], include_secrets=False)
+            u["latest_checkout"] = self.get_latest_user_checkout(u["id"])
+            u["onboarding_reminders"] = self.get_user_onboarding_reminders(u["id"])
+            out.append(u)
+        return out
 
     # ── Admin Aggregations ─────────────────────────────────────────────────────
     def list_all_users_admin(self) -> List[Dict[str, Any]]:

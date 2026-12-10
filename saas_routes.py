@@ -556,11 +556,15 @@ async def api_my_overview(request: web.Request) -> web.Response:
         return err_resp
     from web_dashboard import get_all_ledger_summaries
     db = get_saas_db()
+    db.touch_portal_activity(user["id"])
     ent = db.get_entitlements(user["id"])
     accounts = _attach_ledger_summaries(
         db.get_user_exchange_accounts(user["id"], include_secrets=False),
         get_all_ledger_summaries(),
     )
+    next_step = _compute_next_onboarding_step(user, ent, accounts)
+    if next_step in ("ready_trading", "ready_signals"):
+        db.mark_onboarding_completed(user["id"])
     logs = db.get_user_audit_logs(user["id"], limit=30)
     latest_checkout = db.get_latest_user_checkout(user["id"])
     worker_accounts = await _get_worker_account_names_async() if user.get("role") == "admin" else []
@@ -571,12 +575,21 @@ async def api_my_overview(request: web.Request) -> web.Response:
         "worker_accounts": worker_accounts,
         "audit_logs": logs,
         "latest_checkout": latest_checkout,
-        "next_step": _compute_next_onboarding_step(user, ent, accounts),
+        "next_step": next_step,
         "static_egress_ip": _get_static_egress_ip(),
         "affiliate": db.get_affiliate_config(),
         "supported_exchanges": SUPPORTED_EXCHANGES,
         "global_trading_paused": db.is_global_trading_paused(),
     })
+
+
+async def api_my_portal_exit(request: web.Request) -> web.Response:
+    """Lightweight beacon recorded when an onboarding user leaves/closes /portal midway."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    get_saas_db().mark_portal_left(user["id"])
+    return json_ok({"ok": True}, request=request)
 
 
 async def api_my_profile_update(request: web.Request) -> web.Response:
@@ -705,6 +718,7 @@ async def api_my_accounts_create(request: web.Request) -> web.Response:
         return json_err("Valid API Key and API Secret are required (min 10 chars).", status=400)
 
     db = get_saas_db()
+    db.touch_portal_activity(user["id"])
     aff_cfg = db.get_affiliate_config()
     shark_uid_in = (body.get("shark_uid") or user.get("shark_uid") or "").strip()[:64]
     if aff_cfg.get("require_shark_uid") and not shark_uid_in:
@@ -798,6 +812,9 @@ async def _run_exchange_account_test(acc_id: int, actor_uid: int) -> Tuple[int, 
     async with aiohttp.ClientSession() as s:
         res = await adapter.test_connection(s)
     db.update_account_test_result(acc_id, "ok" if res.get("ok") else "error", res.get("message", ""))
+    db.touch_portal_activity(actor_uid)
+    if res.get("ok"):
+        db.mark_onboarding_completed(actor_uid)
     db.log_audit(actor_uid, "test_connection", "ok" if res.get("ok") else "error", res.get("message", ""), account_id=acc_id)
     return (200 if res.get("ok") else 400), res
 
@@ -862,6 +879,7 @@ async def api_create_order(request: web.Request) -> web.Response:
     user, err_resp = require_auth(request)
     if err_resp is not None:
         return err_resp
+    get_saas_db().touch_portal_activity(user["id"])
     body, err = await _read_json_body(request)
     if err is not None:
         return err
@@ -1896,6 +1914,7 @@ def register_saas_routes(app: web.Application) -> None:
 
     # Authenticated Customer Portal
     app.router.add_get("/api/my/overview", api_my_overview)
+    app.router.add_post("/api/my/portal-exit", api_my_portal_exit)
     app.router.add_put("/api/my/profile", api_my_profile_update)
     app.router.add_get("/api/my/live-stats", api_my_live_stats)
     app.router.add_post("/api/my/accounts", api_my_accounts_create)

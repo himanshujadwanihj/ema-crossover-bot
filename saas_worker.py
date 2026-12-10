@@ -6,9 +6,11 @@ Enforces bounded concurrency, per-user error isolation, and audit logging.
 """
 
 import os
+import html
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -26,6 +28,7 @@ class SignalFanoutWorker:
         self._expiry_task: Optional[asyncio.Task] = None
         self._payment_task: Optional[asyncio.Task] = None
         self._shield_task: Optional[asyncio.Task] = None
+        self._onboarding_task: Optional[asyncio.Task] = None
         self._max_queue_size = max_queue_size
         self._running = False
         self._processed_batches = 0
@@ -49,10 +52,13 @@ class SignalFanoutWorker:
         if enable_shield and (self._shield_task is None or self._shield_task.done()):
             self._shield_task = asyncio.create_task(self._saas_shield_loop(session))
             logger.info("🛡️ SaaS Live Position & Entry Order Shield started.")
+        if enable_shield and (self._onboarding_task is None or self._onboarding_task.done()):
+            self._onboarding_task = asyncio.create_task(self._onboarding_reminder_loop())
+            logger.info("🔔 SaaS Onboarding Reminder Watcher started.")
 
     async def stop(self) -> None:
         self._running = False
-        for t in (self._task, self._expiry_task, self._payment_task, self._shield_task):
+        for t in (self._task, self._expiry_task, self._payment_task, self._shield_task, self._onboarding_task):
             if t and not t.done():
                 t.cancel()
                 try:
@@ -96,6 +102,21 @@ class SignalFanoutWorker:
                 break
             except Exception as e_exp:
                 logger.warning(f"Subscription expiry watcher error: {e_exp}")
+            await asyncio.sleep(interval)
+
+    async def _onboarding_reminder_loop(self) -> None:
+        interval = max(20, int(os.getenv("SAAS_ONBOARDING_CHECK_INTERVAL_SECONDS", "60")))
+        try:
+            await asyncio.sleep(15)
+        except asyncio.CancelledError:
+            return
+        while self._running:
+            try:
+                await process_onboarding_reminders()
+            except asyncio.CancelledError:
+                break
+            except Exception as e_rem:
+                logger.warning(f"Onboarding reminder watcher error: {e_rem}")
             await asyncio.sleep(interval)
 
     async def enqueue_batch(
@@ -237,6 +258,266 @@ async def process_subscription_expiries() -> List[Dict[str, Any]]:
 
     logger.info(f"Processed {len(expired_users)} lapsed subscription(s); auto-trading halted for expired accounts.")
     return expired_users
+
+
+def _resolve_static_ip_hint() -> str:
+    try:
+        from saas_routes import _get_static_egress_ip
+        return _get_static_egress_ip()
+    except Exception:
+        return (os.getenv("STATIC_EGRESS_IP") or "").strip()
+
+
+def classify_onboarding_reminder_stage(candidate: Dict[str, Any]) -> Tuple[str, Optional[datetime]]:
+    """
+    Determines whether a customer left portal onboarding incomplete and returns
+    (stage, reference_activity_dt). Returns ('complete', None) or ('skip', None)
+    when no reminder should be sent.
+    """
+    from saas_db import _parse_iso
+
+    ent = candidate.get("entitlements") or {}
+    accounts = candidate.get("accounts") or []
+    sub = candidate.get("subscription") or {}
+    latest_chk = candidate.get("latest_checkout") or {}
+
+    if not ent.get("has_signals") and not ent.get("has_autotrade"):
+        if ent.get("status") == "expired":
+            return "skip", None
+        ref_dt = _parse_iso(latest_chk.get("created_at")) or _parse_iso(candidate.get("created_at"))
+        return "pending_payment", ref_dt
+
+    if ent.get("has_autotrade"):
+        if not accounts:
+            ref_dt = _parse_iso(sub.get("updated_at")) or _parse_iso(latest_chk.get("updated_at")) or _parse_iso(candidate.get("created_at"))
+            return "connect_exchange", ref_dt
+        if not any(a.get("last_test_status") == "ok" for a in accounts):
+            latest_acc = accounts[0]
+            ref_dt = (
+                _parse_iso(latest_acc.get("last_tested_at"))
+                or _parse_iso(latest_acc.get("updated_at"))
+                or _parse_iso(latest_acc.get("created_at"))
+            )
+            return "test_connection", ref_dt
+        return "complete", None
+
+    # Signals-only active user with Telegram linked is ready
+    return "complete", None
+
+
+def format_onboarding_reminder_message(
+    candidate: Dict[str, Any],
+    stage: str,
+    portal_url: str,
+    static_ip: str = "",
+    reminder_num: int = 1,
+) -> str:
+    """Formats a courteous, consultative Telegram DM for an incomplete SaaS setup stage."""
+    raw_name = (candidate.get("full_name") or "").strip()
+    first_name = html.escape(raw_name.split()[0] if raw_name else "Trader")
+    ent = candidate.get("entitlements") or {}
+    accounts = candidate.get("accounts") or []
+    latest_chk = candidate.get("latest_checkout") or {}
+    plan_name = html.escape(str(ent.get("plan_name") or ent.get("plan_code") or "AlphaSniper Plan"))
+    days_left = int(ent.get("days_left") or 0)
+    prefix = "Final Gentle Reminder • " if reminder_num >= 2 else ""
+
+    base = portal_url.rstrip("/")
+    setup_link = f"{base}?tab=setup"
+    billing_link = f"{base}?tab=billing"
+    ip_line = (
+        f"• Add Static Server IP <code>{html.escape(static_ip)}</code> to your Shark IP Whitelist\n"
+        if static_ip else
+        "• Whitelist the Static Server IP displayed in your Setup tab\n"
+    )
+
+    if stage == "pending_payment":
+        chk_plan = str(latest_chk.get("plan_code") or "")
+        started_note = (
+            "We noticed you started checkout for your AlphaSniper subscription before completing payment."
+            if chk_plan else
+            "Your AlphaSniper portal account is registered, and your subscription isn't active yet."
+        )
+        return (
+            f"👋 <b>{prefix}Complete Your AlphaSniper Onboarding</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Hi {first_name},\n\n"
+            f"{started_note}\n\n"
+            f"<b>Why traders connect AlphaSniper:</b>\n"
+            f"• <b>100% Non-Custodial:</b> Capital stays inside your own Shark Exchange account\n"
+            f"• <b>Automated Risk Rules:</b> Fixed 10x leverage, 3–4% dynamic margin, Auto-BE &amp; SL/TP shields\n"
+            f"• <b>Instant INR Checkout:</b> UPI, Cards &amp; NetBanking via Razorpay India (from ₹1,000/mo)\n\n"
+            f"👉 <b>Resume Checkout Anytime:</b> {html.escape(billing_link)}\n\n"
+            f"<i>Questions before activating? WhatsApp +91 8006223423 — happy to assist.</i>"
+        )
+
+    if stage == "connect_exchange":
+        return (
+            f"⚡ <b>{prefix}Action Needed: Connect Shark Exchange API</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Hi {first_name},\n\n"
+            f"Your <b>{plan_name}</b> plan is <b>Paid &amp; Active</b> ({days_left}d remaining), "
+            f"but your Shark Exchange API key is not connected yet — so auto-trading hasn't started.\n\n"
+            f"<b>2-Minute Setup Checklist:</b>\n"
+            f"1. Shark Exchange → <b>Profile → API Management → Create New Key</b>\n"
+            f"2. Enable <b>Read</b> + <b>Trade</b> permissions (keep <b>Withdrawals OFF</b>)\n"
+            f"{ip_line}"
+            f"4. Paste your Key &amp; Secret in Setup and click <b>Test Connection</b>\n\n"
+            f"👉 <b>Finish Setup Now:</b> {html.escape(setup_link)}\n\n"
+            f"<i>Your funds never leave Shark Exchange. Need setup assistance? WhatsApp +91 8006223423.</i>"
+        )
+
+    # stage == "test_connection"
+    acc = accounts[0] if accounts else {}
+    label = html.escape(str(acc.get("label") or "Shark Main"))
+    last_status = str(acc.get("last_test_status") or "").strip().lower()
+    raw_err = str(acc.get("last_test_message") or "").strip()
+
+    if last_status == "error":
+        err_snip = html.escape(raw_err[:120]) if raw_err else "Authentication or IP whitelist mismatch"
+        return (
+            f"⚠️ <b>{prefix}Shark Exchange API Needs Verification</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Hi {first_name},\n\n"
+            f"Your encrypted API key (<b>{label}</b>) could not pass its connection test yet, "
+            f"so your <b>{plan_name}</b> auto-trader is still paused.\n\n"
+            f"<b>Last Check Note:</b> <code>{err_snip}</code>\n\n"
+            f"<b>Quick Fixes:</b>\n"
+            f"{ip_line}"
+            f"• Confirm <b>Read</b> + <b>Trade</b> permissions are enabled (Withdrawals OFF)\n"
+            f"• Re-save API Key &amp; Secret without extra spaces and click <b>Test Connection</b>\n\n"
+            f"👉 <b>Verify Connection:</b> {html.escape(setup_link)}\n\n"
+            f"<i>Need help troubleshooting? Message WhatsApp +91 8006223423.</i>"
+        )
+
+    return (
+        f"🔌 <b>{prefix}1 Click Left to Activate Auto-Trading</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Hi {first_name},\n\n"
+        f"Your Shark Exchange key (<b>{label}</b>) is securely saved &amp; encrypted, "
+        f"but <b>Test Connection</b> hasn't been completed yet on your <b>{plan_name}</b> plan.\n\n"
+        f"{ip_line}"
+        f"• Open the Setup tab and click <b>Test Connection</b> once so live entries &amp; SL/TP protection unlock.\n\n"
+        f"👉 <b>Complete Test Connection:</b> {html.escape(setup_link)}\n\n"
+        f"<i>Questions? WhatsApp +91 8006223423.</i>"
+    )
+
+
+async def process_onboarding_reminders(now_dt: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """
+    Sends courteous, anti-spam Telegram setup reminders to customers who left the portal
+    midway before finishing payment, Shark API linking, or connection testing.
+    """
+    if os.getenv("SAAS_ONBOARDING_REMINDERS_ENABLED", "true").lower() not in ("1", "true", "yes"):
+        return []
+
+    from saas_db import get_saas_db, _parse_iso
+    from billing import send_saas_telegram_dm
+
+    db = get_saas_db()
+    candidates = db.list_onboarding_candidates()
+    if not candidates:
+        return []
+
+    now = now_dt or datetime.now(timezone.utc)
+    base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+    portal_url = f"{base_url}/portal" if base_url else "/portal"
+    static_ip = _resolve_static_ip_hint()
+
+    paid_leave_min = max(1, int(os.getenv("SAAS_PAID_LEAVE_REMINDER_MINUTES", "3")))
+    paid_idle_min = max(3, int(os.getenv("SAAS_PAID_IDLE_REMINDER_MINUTES", "10")))
+    unpaid_leave_min = max(2, int(os.getenv("SAAS_UNPAID_LEAVE_REMINDER_MINUTES", "15")))
+    unpaid_idle_min = max(5, int(os.getenv("SAAS_UNPAID_IDLE_REMINDER_MINUTES", "25")))
+    followup_hours = max(2, int(os.getenv("SAAS_SETUP_FOLLOWUP_HOURS", "24")))
+    unpaid_lookback_hours = max(12, int(os.getenv("SAAS_ONBOARDING_UNPAID_LOOKBACK_HOURS", "72")))
+
+    sent_results: List[Dict[str, Any]] = []
+    for cand in candidates:
+        uid = int(cand["id"])
+        tg_cid = str(cand.get("telegram_chat_id") or "").strip()
+        if not tg_cid:
+            continue
+
+        stage, ref_dt = classify_onboarding_reminder_stage(cand)
+        if stage == "complete":
+            db.mark_onboarding_completed(uid)
+            continue
+        if stage == "skip":
+            continue
+
+        seen_dt = _parse_iso(cand.get("last_portal_seen_at"))
+        left_dt = _parse_iso(cand.get("last_portal_left_at"))
+        explicitly_left = bool(left_dt and (not seen_dt or left_dt >= seen_dt))
+
+        # Avoid interrupting a customer currently interacting with the portal
+        if not explicitly_left and seen_dt and (now - seen_dt).total_seconds() < 120:
+            continue
+
+        rem_map = cand.get("onboarding_reminders") or {}
+        stage_rem = rem_map.get(stage)
+        sent_count = int(stage_rem.get("reminder_count") or 0) if stage_rem else 0
+        if sent_count >= 2:
+            continue
+
+        # Cross-stage cooldown: never message same customer twice within 5 minutes
+        recent_any = any(
+            (_parse_iso(r.get("last_sent_at")) and (now - _parse_iso(r.get("last_sent_at"))).total_seconds() < 300)
+            for r in rem_map.values()
+        )
+        if recent_any:
+            continue
+
+        if sent_count == 0:
+            anchor_candidates = [dt for dt in (ref_dt, seen_dt, left_dt) if dt is not None]
+            if not anchor_candidates:
+                continue
+            latest_touch = max(anchor_candidates)
+
+            if stage == "pending_payment":
+                if (now - latest_touch).total_seconds() > unpaid_lookback_hours * 3600:
+                    continue
+                wait_min = unpaid_leave_min if explicitly_left else unpaid_idle_min
+            else:
+                wait_min = paid_leave_min if explicitly_left else paid_idle_min
+
+            wait_base = left_dt if (explicitly_left and left_dt) else latest_touch
+            if (now - wait_base).total_seconds() < wait_min * 60:
+                continue
+        else:
+            last_sent_dt = _parse_iso(stage_rem.get("last_sent_at") if stage_rem else "")
+            if not last_sent_dt or (now - last_sent_dt).total_seconds() < followup_hours * 3600:
+                continue
+
+        reminder_num = sent_count + 1
+        msg = format_onboarding_reminder_message(
+            cand,
+            stage=stage,
+            portal_url=portal_url,
+            static_ip=static_ip,
+            reminder_num=reminder_num,
+        )
+        ok_tg, tg_reason = await send_saas_telegram_dm(tg_cid, msg)
+        if ok_tg:
+            db.record_onboarding_reminder_sent(uid, stage)
+            db.log_audit(
+                uid,
+                "onboarding",
+                f"reminder_{reminder_num}",
+                f"Sent polite Telegram setup reminder #{reminder_num} for stage '{stage}' via {tg_reason}.",
+            )
+            sent_results.append({
+                "user_id": uid,
+                "telegram_chat_id": tg_cid,
+                "stage": stage,
+                "reminder_num": reminder_num,
+                "channel": tg_reason,
+            })
+        else:
+            logger.debug(f"Onboarding reminder skipped/failed for user {uid} ({stage}): {tg_reason}")
+
+    if sent_results:
+        logger.info(f"Sent {len(sent_results)} polite onboarding reminder(s) via Telegram.")
+    return sent_results
 
 
 async def dispatch_candidate_batch(
