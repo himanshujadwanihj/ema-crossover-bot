@@ -369,7 +369,7 @@ def format_onboarding_reminder_message(
             f"{started_note}\n\n"
             f"<b>Why traders connect AlphaSniper:</b>\n"
             f"• <b>100% Non-Custodial:</b> Capital stays inside your own Shark Exchange account\n"
-            f"• <b>Automated Risk Rules:</b> Fixed 10x leverage, 3–4% dynamic margin, Auto-BE &amp; SL/TP shields\n"
+            f"• <b>Automated Risk Rules:</b> Fixed 10x leverage, 3–4% dynamic margin, Auto-BE &amp; 1:1+ Full-Trail shields\n"
             f"• <b>Instant INR Checkout:</b> UPI, Cards &amp; NetBanking via Razorpay India (from ₹1,000/mo)\n\n"
             f"👉 <b>Resume Checkout Anytime:</b> {html.escape(billing_link)}\n\n"
             f"<i>Questions before activating? WhatsApp +91 8006223423 — happy to assist.</i>"
@@ -552,6 +552,8 @@ def _serialize_fanout_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
         "aligned_count", "adx", "entry_adx_1h", "is_choppy_entry",
         "force_market", "is_btc_3m_scalp", "is_runaway_chase",
         "is_btc_continuation_trail", "setup_type", "reason",
+        "target_r", "full_trail_mode", "trail_trigger_r", "trail_lock_r",
+        "trail_gap_r", "auto_be_r", "limit_expire_mins", "unique_key", "tf_label",
     ):
         if k in cand:
             v = cand[k]
@@ -762,6 +764,11 @@ async def dispatch_candidate_batch(
                 preserve_tp=bool(cand.get("is_btc_3m_scalp")),
                 skip_accounts=blocked_acc_names,
                 is_choppy=cand.get("is_choppy_entry"),
+                target_r=float(cand.get("target_r") or 5.0),
+                full_trail_mode=bool(cand.get("full_trail_mode", True)),
+                trail_trigger_r=float(cand.get("trail_trigger_r") or 1.25),
+                trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
+                trail_gap_r=float(cand.get("trail_gap_r") or 0.0),
             )
         except Exception as e_exec:
             logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

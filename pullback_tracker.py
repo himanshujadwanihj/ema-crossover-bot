@@ -436,6 +436,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                         continue
 
                 sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data)
+                from indicators import build_full_trail_runner_fields
+                _ft_pb = build_full_trail_runner_fields(retest_price, sl, sig_type, symbol)
+                tp1, tp2 = _ft_pb["tp1"], _ft_pb["tp2"]
+                rr1, rr2 = _ft_pb["rr1"], _ft_pb["rr2"]
+                lbl1, lbl2 = _ft_pb["lbl1"], _ft_pb["lbl2"]
                 
                 # Dynamic Retest Trailing Hook:
                 # If an active trade is already open on this coin, evaluate if this confirmed retest allows trailing SL
@@ -558,8 +563,24 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     )
                     if not is_ret_queued:
                         continue
-                    mark_sent(symbol, unique_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
-                    mark_sent(symbol, unified_key, sig_type, dedup_ts, entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2)
+                    mark_sent(
+                        symbol, unique_key, sig_type, dedup_ts,
+                        entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2,
+                        target_r=_ft_pb["target_r"],
+                        full_trail_mode=True,
+                        trail_trigger_r=_ft_pb["trail_trigger_r"],
+                        trail_lock_r=_ft_pb["trail_lock_r"],
+                        trail_gap_r=_ft_pb["trail_gap_r"],
+                    )
+                    mark_sent(
+                        symbol, unified_key, sig_type, dedup_ts,
+                        entry=retest_price, sl=sl, tp=tp1, tp1=tp1, tp2=tp2,
+                        target_r=_ft_pb["target_r"],
+                        full_trail_mode=True,
+                        trail_trigger_r=_ft_pb["trail_trigger_r"],
+                        trail_lock_r=_ft_pb["trail_lock_r"],
+                        trail_gap_r=_ft_pb["trail_gap_r"],
+                    )
                     logger.info(f"Sent {ema_name} {action_name} Alert for {symbol} {tf_label} {trend}")
                     set_coin_cooldown(symbol, tf_label)
                 # Global 3h Gold HTF cooldown is now armed in main.py ONLY when Shark trade execution succeeds.
@@ -582,6 +603,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     "tp1": tp1,
                     "tp2": tp2,
                     "tp": tp1,
+                    "target_r": _ft_pb["target_r"],
+                    "full_trail_mode": True,
+                    "trail_trigger_r": _ft_pb["trail_trigger_r"],
+                    "trail_lock_r": _ft_pb["trail_lock_r"],
+                    "trail_gap_r": _ft_pb["trail_gap_r"],
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
                     "is_1h_4h_bull_long": is_1h_4h_bull,

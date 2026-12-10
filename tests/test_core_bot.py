@@ -2062,7 +2062,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 sig_t5 = mc.detect_t5_daily_bottom_long("SOL/USDT", tf_t5)
                 self.assertIsNotNone(sig_t5, "Expected T5 BUY on 1D<30 + PDL/12H sweep + 1H BullDiv + EMA9 reclaim + BuyVol")
                 self.assertEqual(sig_t5["signal"], "BUY")
-                self.assertAlmostEqual(sig_t5["target_r"], 2.0)
+                self.assertAlmostEqual(sig_t5["target_r"], 5.0)
                 self.assertLess(sig_t5["min_1d_rsi_48h"], 30.0)
                 self.assertGreater(sig_t5["delta_pct"], 0.0)
 
@@ -2100,7 +2100,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 t5_cands = [x for x in (t5_res or []) if x.get("is_t5_bottom_long")]
                 self.assertTrue(t5_cands, f"Expected T5 bottom BUY candidate in process_symbol_async, got {t5_res}")
                 self.assertEqual(t5_cands[0]["signal"], "BUY")
-                self.assertAlmostEqual(t5_cands[0]["target_r"], 2.0)
+                self.assertAlmostEqual(t5_cands[0]["target_r"], 5.0)
 
             tb.BATCH_CROSSOVERS.clear()
             tb.BATCH_BREAKOUTS.clear()
@@ -4161,17 +4161,31 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_regime_auto_be_params(5.0, is_choppy=True, explicit_auto_be_r=0.75, is_full_trail=True), (0.75, 0.0022))
         self.assertEqual(resolve_regime_auto_be_params(5.0, is_choppy=False, explicit_auto_be_r=0.85, is_full_trail=True), (0.85, 0.0012))
 
+        from indicators import resolve_full_trail_gap_r
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.50)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.45)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.55)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=True), 0.45)
+
         sl_none, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101200.0, 99000.0, 0.0)
         self.assertIsNone(sl_none)
         self.assertFalse(armed)
-        sl_arm, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101550.0, 100120.0, pk)
+        sl_arm, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101280.0, 100120.0, pk)
         self.assertTrue(armed)
-        self.assertAlmostEqual(sl_arm, 101000.0, places=1)
+        self.assertAlmostEqual(sl_arm, 101020.0, places=1)
         sl_step, pk, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102500.0, sl_arm, pk, already_armed=True)
-        self.assertAlmostEqual(sl_step, 101750.0, places=1)
+        self.assertAlmostEqual(sl_step, 102000.0, places=1)
         sl_pb, pk_pb, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102100.0, sl_step, pk, already_armed=True)
         self.assertIsNone(sl_pb)
         self.assertAlmostEqual(pk_pb, 2.5, places=3)
+
+        # Tight SL (0.65% BTC): waits past +1.32R so full +1.02R sits safely >= 0.20% from mark
+        sl_t_wait, pk_t, armed_t = compute_full_trail_step_sl("BUY", 100000.0, 650.0, 100820.0, 100120.0, 0.0)
+        self.assertIsNone(sl_t_wait)
+        self.assertFalse(armed_t)
+        sl_t_lock, pk_t, armed_t = compute_full_trail_step_sl("BUY", 100000.0, 650.0, 100870.0, 100120.0, pk_t)
+        self.assertTrue(armed_t)
+        self.assertAlmostEqual(sl_t_lock, 100663.0, places=1)
 
     def test_evaluate_btc_3m_15m_setup_gates_and_bounds(self):
         from indicators import evaluate_btc_3m_15m_setup, _compute_indicators
@@ -4804,6 +4818,49 @@ class TestHighScaleProxyPoolAndBottlenecks(unittest.IsolatedAsyncioTestCase):
                     t0 = _t.monotonic()
                     await ea._RATE_LIMITER.acquire(api_key="healthy_key", proxy_url="http://u:p@198.51.100.22:6002")
                     self.assertLess(_t.monotonic() - t0, 0.5)
+
+                    # SaaS fanout serialization & DB trade state persistence for 1:1+ Full-Trail
+                    import saas_worker as sw
+                    ser = sw._serialize_fanout_candidate({
+                        "symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.5,
+                        "tp1": 107.5, "tp2": 107.5, "target_r": 5.0, "full_trail_mode": True,
+                        "trail_trigger_r": 1.25, "trail_lock_r": 1.02, "trail_gap_r": 0.0,
+                        "unique_key": "1H_EMA_CROSS_BUY_x", "tf_label": "1H",
+                    })
+                    self.assertTrue(ser["full_trail_mode"])
+                    self.assertEqual(ser["target_r"], 5.0)
+                    self.assertAlmostEqual(ser["trail_trigger_r"], 1.25)
+                    self.assertAlmostEqual(ser["trail_lock_r"], 1.02)
+
+                    store.upsert_trade_state(
+                        user_id=users[0]["id"], account_id=acc0["id"], symbol="SOLUSDT", direction="BUY",
+                        status="open", entry_price=100.0, initial_sl=98.5, cur_sl=100.12,
+                        tp1=107.5, tp2=107.5, quantity=2.0,
+                        target_r=5.0, full_trail_mode=True, trail_trigger_r=1.25, trail_lock_r=1.02,
+                    )
+                    ten_ex = ex_mod.SharkExchangeExecutor("Cust1", "cust_key_12345678", "cust_sec_12345678", "http://127.0.0.1")
+                    ten_ex.user_id = users[0]["id"]
+                    ten_ex.account_id = acc0["id"]
+                    ten_ex.send_alert = AsyncMock()
+                    ten_ex.modify_stop_loss = AsyncMock(return_value=True)
+                    ten_ex.close_position_market = AsyncMock(return_value=True)
+                    ten_ex.place_tp_limits = AsyncMock(return_value=True)
+                    ten_ex.get_open_positions = AsyncMock(return_value=[{
+                        "positionId": "pos_s1", "symbol": "SOLUSDT", "positionType": "LONG",
+                        "entryPrice": "100.0", "quantity": "2.0", "markPrice": "101.90",
+                    }])
+                    ten_ex.get_open_orders = AsyncMock(return_value=[
+                        {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "100.12"},
+                        {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "107.5", "side": "SELL", "quantity": "2.0"},
+                    ])
+                    with patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=101.90)), \
+                         patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+                        await ten_ex.sync_and_manage_live_orders(session=MagicMock())
+                    ten_ex.modify_stop_loss.assert_awaited()
+                    self.assertAlmostEqual(ten_ex.modify_stop_loss.call_args[0][3], 101.53, delta=0.02)
+                    loaded_st = ten_ex._load_account_symbol_state("SOLUSDT")
+                    self.assertTrue(loaded_st["full_trail_armed"])
+                    self.assertGreaterEqual(loaded_st["full_trail_peak_r"], 1.25)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 

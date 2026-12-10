@@ -534,13 +534,13 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 if t5_has_taker and t5_delta < -5.0:
                                     logger.info(f"FILTERED T5 BOTTOM LONG: {symbol} — closed 1H taker delta {t5_delta:+.1f}% < -5.0%.")
                                 else:
-                                    from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent
+                                    from indicators import build_full_trail_runner_fields, clamp_sl_to_asset_bounds, get_min_sl_percent
                                     entry_t5 = round_price(symbol, t5_res["entry"])
                                     sl_t5 = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry_t5, t5_res["raw_sl"], "BUY"))
-                                    risk_t5 = abs(entry_t5 - sl_t5) if (entry_t5 and sl_t5 and entry_t5 != sl_t5) else (entry_t5 * get_min_sl_percent(symbol))
-                                    target_r_t5 = 2.0
-                                    tp1_t5 = round_price(symbol, entry_t5 + target_r_t5 * risk_t5)
-                                    tp2_t5 = tp1_t5
+                                    _ft_t5 = build_full_trail_runner_fields(entry_t5, sl_t5, "BUY", symbol)
+                                    target_r_t5 = _ft_t5["target_r"]
+                                    tp1_t5 = _ft_t5["tp1"]
+                                    tp2_t5 = _ft_t5["tp2"]
                                     cross_type_t5 = f"🎯 1D<30 Bottom Reclaim LONG (T5 {t5_res['sweep_tag']} + BullDiv + EMA9 ✅)"
 
                                     from telegram_bot import queue_alert
@@ -556,8 +556,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         candle_time=t5_ts,
                                         macro_struct=macro_struct,
                                         tp1=tp1_t5, tp2=tp2_t5,
-                                        rr1=target_r_t5, rr2=target_r_t5,
-                                        lbl1="2.0R Target (100% Exit)", lbl2="2.0R Target (100% Exit)",
+                                        rr1=_ft_t5["rr1"], rr2=_ft_t5["rr2"],
+                                        lbl1=_ft_t5["lbl1"], lbl2=_ft_t5["lbl2"],
                                         tf_data=tf_data,
                                         is_special_list=(symbol in SPECIAL_LIST),
                                         rsi=t5_res["rsi_1h"],
@@ -577,7 +577,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         is_t5_bottom_long=True,
                                     )
                                     if t5_queued:
-                                        mark_sent(symbol, unique_t5_key, "BUY", t5_ts, entry=entry_t5, sl=sl_t5, tp=tp1_t5, tp1=tp1_t5, tp2=tp2_t5, target_r=target_r_t5)
+                                        mark_sent(
+                                            symbol, unique_t5_key, "BUY", t5_ts,
+                                            entry=entry_t5, sl=sl_t5, tp=tp1_t5, tp1=tp1_t5, tp2=tp2_t5,
+                                            target_r=target_r_t5, full_trail_mode=True,
+                                            trail_trigger_r=_ft_t5["trail_trigger_r"],
+                                            trail_lock_r=_ft_t5["trail_lock_r"],
+                                            trail_gap_r=_ft_t5["trail_gap_r"],
+                                        )
                                         logger.info(
                                             f"🎯 T5 DAILY-BOTTOM RECLAIM LONG TRIGGERED for {symbol} @ {entry_t5} "
                                             f"SL={sl_t5} TP={tp1_t5} (1D_RSI={t5_res['daily_rsi']:.1f}, 48hMin={t5_res['min_1d_rsi_48h']:.1f}, "
@@ -588,10 +595,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             "signal": "BUY",
                                             "entry": entry_t5,
                                             "sl": sl_t5,
-                                            "tp1": tp1_t5,
-                                            "tp2": tp2_t5,
-                                            "tp": tp1_t5,
-                                            "target_r": target_r_t5,
+                                            **_ft_t5,
                                             "auto_be_r": 0.0,
                                             "aligned_count": 4,
                                             "is_3_htf_aligned": True,
@@ -830,11 +834,13 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         cross_type = "🩸 1H Range Breakdown (Volume Expansion + CVD ✅)" if not has_radar else "🩸 1H Long-Squeeze Breakdown (Retest Limit + CVD ✅)"
 
                                 if sq_signal:
+                                    from indicators import build_full_trail_runner_fields
                                     dyn_sl = sl
-                                    rr1 = target_r
-                                    rr2 = target_r
-                                    lbl1 = f"{target_r}R Target (100% Exit)"
-                                    lbl2 = lbl1
+                                    _ft_sq = build_full_trail_runner_fields(entry, dyn_sl, sq_signal, symbol)
+                                    tp1, tp2 = _ft_sq["tp1"], _ft_sq["tp2"]
+                                    target_r = _ft_sq["target_r"]
+                                    rr1, rr2 = _ft_sq["rr1"], _ft_sq["rr2"]
+                                    lbl1, lbl2 = _ft_sq["lbl1"], _ft_sq["lbl2"]
 
                                     from telegram_bot import queue_alert
                                     sq_queued = await queue_alert(
@@ -859,7 +865,15 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     )
                                     auto_be_1h = 1.2 if (is_btc_eth_1h and not is_trap_reversal) else 0.0
                                     if sq_queued:
-                                        mark_sent(symbol, unique_sq_key, sq_signal, candle_ts, entry=entry, sl=dyn_sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r, auto_be_r=auto_be_1h)
+                                        mark_sent(
+                                            symbol, unique_sq_key, sq_signal, candle_ts,
+                                            entry=entry, sl=dyn_sl, tp=tp1, tp1=tp1, tp2=tp2,
+                                            target_r=target_r, auto_be_r=auto_be_1h,
+                                            full_trail_mode=True,
+                                            trail_trigger_r=_ft_sq["trail_trigger_r"],
+                                            trail_lock_r=_ft_sq["trail_lock_r"],
+                                            trail_gap_r=_ft_sq["trail_gap_r"],
+                                        )
                                         if has_radar:
                                             mark_radar_triggered(symbol)
                                         logger.info(f"💥 DEDICATED 1H BREAKOUT/BREAKDOWN/REVERSAL TRIGGERED for {symbol} ({sq_signal}) @ {entry} (Target: {target_r}R = {tp1}, AutoBE={auto_be_1h}R)")
@@ -871,10 +885,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             "signal": sq_signal,
                                             "entry": entry,
                                             "sl": dyn_sl,
-                                            "tp1": tp1,
-                                            "tp2": tp2,
-                                            "tp": tp1,
-                                            "target_r": target_r,
+                                            **_ft_sq,
                                             "auto_be_r": auto_be_1h,
                                             "aligned_count": 4,  # High-conviction verified setup with CVD + volume
                                             "is_3_htf_aligned": True,
@@ -1051,13 +1062,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                         candle_15_ts = str(df_15m_rc.index[-2])
                         unique_rc_key = f"15M_RunawayChase_{rc_signal}_{candle_15_ts}"
                         if is_btc_ok and not is_already_sent(symbol, unique_rc_key, rc_signal, candle_15_ts):
-                            target_r = 2.2
                             live_15m_close = float(df_15m_rc['close'].iloc[-1])
                             if rc_signal == "BUY":
                                 raw_entry = min(max(c15_close, live_15m_close), c15_close * 1.0015) if live_15m_close > c15_close else c15_close
                             else:
                                 raw_entry = max(min(c15_close, live_15m_close), c15_close * 0.9985) if live_15m_close < c15_close else c15_close
-                            from indicators import compute_atr_liquidity_sl
+                            from indicators import build_full_trail_runner_fields, compute_atr_liquidity_sl
                             entry = round_price(symbol, raw_entry)
                             raw_sl_rc = (entry - max(1.25 * atr_1h_rc, entry * 0.012)) if rc_signal == "BUY" else (entry + max(1.25 * atr_1h_rc, entry * 0.012))
                             sl = round_price(
@@ -1067,9 +1077,9 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     symbol=symbol, tf_data=tf_data, atr_override=atr_1h_rc,
                                 ),
                             )
-                            risk = abs(entry - sl) if (entry and sl and entry != sl) else (c15_close * 0.015)
-                            tp1 = round_price(symbol, (entry + target_r * risk) if rc_signal == "BUY" else (entry - target_r * risk))
-                            tp2 = tp1
+                            _ft_rc = build_full_trail_runner_fields(entry, sl, rc_signal, symbol)
+                            tp1, tp2 = _ft_rc["tp1"], _ft_rc["tp2"]
+                            target_r = _ft_rc["target_r"]
 
                             micro_rc = await fetch_futures_microstructure_async(session, symbol, rc_signal, df=df_15m_rc, closed_only=True)
                             cvd_m_rc = micro_rc.get("cvd_metrics") or {}
@@ -1131,8 +1141,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     candle_time=candle_15_ts,
                                     macro_struct=macro_struct,
                                     tp1=tp1, tp2=tp2,
-                                    rr1=target_r, rr2=target_r,
-                                    lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
+                                    rr1=_ft_rc["rr1"], rr2=_ft_rc["rr2"],
+                                    lbl1=_ft_rc["lbl1"], lbl2=_ft_rc["lbl2"],
                                     tf_data=tf_data,
                                     is_special_list=(symbol in SPECIAL_LIST),
                                     rsi=rsi_15_rc,
@@ -1159,17 +1169,21 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     is_runaway_chase=True,
                                 )
                                 if rc_queued:
-                                    mark_sent(symbol, unique_rc_key, rc_signal, candle_15_ts, entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2, target_r=target_r)
+                                    mark_sent(
+                                        symbol, unique_rc_key, rc_signal, candle_15_ts,
+                                        entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2,
+                                        target_r=target_r, full_trail_mode=True,
+                                        trail_trigger_r=_ft_rc["trail_trigger_r"],
+                                        trail_lock_r=_ft_rc["trail_lock_r"],
+                                        trail_gap_r=_ft_rc["trail_gap_r"],
+                                    )
                                     set_coin_cooldown(symbol, "15M_RUNAWAY")
                                     rc_candidate = {
                                         "symbol": symbol,
                                         "signal": rc_signal,
                                         "entry": entry,
                                         "sl": sl,
-                                        "tp1": tp1,
-                                        "tp2": tp2,
-                                        "tp": tp1,
-                                        "target_r": target_r,
+                                        **_ft_rc,
                                         "aligned_count": max(aligned_rc, 2),
                                         "is_3_htf_aligned": aligned_rc >= 3,
                                         "is_30m_early": False,
@@ -1177,7 +1191,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         "is_runaway_chase": True,
                                         "unique_key": unique_rc_key,
                                         "candle_ts": candle_15_ts,
-                                        "rr2": target_r,
                                         "rsi": rsi_15_rc,
                                         "adx": adx_rc_eval,
                                         "adx_1h": adx_1h_rc,
@@ -1270,22 +1283,19 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     raw_entry = min(c15_close, retest_lim) if eth_sq_sig == "BUY" else max(c15_close, retest_lim)
                                     entry = round_price(symbol, raw_entry)
 
-                                    from indicators import clamp_sl_to_asset_bounds
+                                    from indicators import build_full_trail_runner_fields, clamp_sl_to_asset_bounds
                                     if eth_sq_sig == "BUY":
                                         raw_sl = min(float(df_15m_rc['low'].iloc[-6:-1].min()) - 0.3 * atr_15_sq, box_mid)
                                         sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY"))
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
-                                        tp1 = round_price(symbol, entry + 2.2 * risk)
                                         cross_type_eth_sq = "🚀 ETH 15M Tight 12H Squeeze Breakout (Pullback Limit + CVD ✅)"
                                     else:
                                         raw_sl = max(float(df_15m_rc['high'].iloc[-6:-1].max()) + 0.3 * atr_15_sq, box_mid)
                                         sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (entry * 0.01)
-                                        tp1 = round_price(symbol, entry - 2.2 * risk)
                                         cross_type_eth_sq = "🩸 ETH 15M Tight 12H Squeeze Breakdown (Pullback Limit + CVD ✅)"
 
-                                    tp2 = tp1
-                                    target_r = 2.2
+                                    _ft_eth = build_full_trail_runner_fields(entry, sl, eth_sq_sig, symbol)
+                                    tp1, tp2 = _ft_eth["tp1"], _ft_eth["tp2"]
+                                    target_r = _ft_eth["target_r"]
                                     from telegram_bot import queue_alert
                                     eth_sq_queued = await queue_alert(
                                         symbol=symbol,
@@ -1299,8 +1309,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         candle_time=candle_15_ts_sq,
                                         macro_struct=macro_struct,
                                         tp1=tp1, tp2=tp2,
-                                        rr1=target_r, rr2=target_r,
-                                        lbl1="2.2R Target (100% Exit)", lbl2="2.2R Target (100% Exit)",
+                                        rr1=_ft_eth["rr1"], rr2=_ft_eth["rr2"],
+                                        lbl1=_ft_eth["lbl1"], lbl2=_ft_eth["lbl2"],
                                         tf_data=tf_data,
                                         is_special_list=(symbol in SPECIAL_LIST),
                                         rsi=rsi_15_sq,
@@ -1313,6 +1323,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             symbol, unique_eth_sq_key, eth_sq_sig, candle_15_ts_sq,
                                             entry=entry, sl=sl, tp=tp1, tp1=tp1, tp2=tp2,
                                             target_r=target_r, auto_be_r=0.0, limit_expire_mins=45.0,
+                                            full_trail_mode=True,
+                                            trail_trigger_r=_ft_eth["trail_trigger_r"],
+                                            trail_lock_r=_ft_eth["trail_lock_r"],
+                                            trail_gap_r=_ft_eth["trail_gap_r"],
                                         )
                                         set_coin_cooldown(symbol, "15M_TIGHT_SQUEEZE")
                                         aligned_eth_sq = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == ("bullish" if eth_sq_sig == "BUY" else "bearish"))
@@ -1321,10 +1335,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             "signal": eth_sq_sig,
                                             "entry": entry,
                                             "sl": sl,
-                                            "tp1": tp1,
-                                            "tp2": tp2,
-                                            "tp": tp1,
-                                            "target_r": target_r,
+                                            **_ft_eth,
                                             "auto_be_r": 0.0,
                                             "limit_expire_mins": 45.0,
                                             "aligned_count": max(aligned_eth_sq, 2),
@@ -1335,7 +1346,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             "is_eth_tight_squeeze": True,
                                             "unique_key": unique_eth_sq_key,
                                             "candle_ts": candle_15_ts_sq,
-                                            "rr2": target_r,
                                             "rsi": rsi_15_sq,
                                             "adx": adx_15_sq,
                                             "tf_label": "15M",
@@ -1513,6 +1523,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 # Pass candle_time_utc (candle open time in UTC) to queue_alert so calculate_candle_close_time calculates the exact close time accurately
                 open_time_iso = candle_time_utc.isoformat()
                 
+                from indicators import build_full_trail_runner_fields
+                _ft_x = build_full_trail_runner_fields(entry, sl, signal, symbol)
+                tp1, tp2, tp = _ft_x["tp1"], _ft_x["tp2"], _ft_x["tp"]
+                rr1, rr2, rr = _ft_x["rr1"], _ft_x["rr2"], _ft_x["rr"]
+                lbl1, lbl2 = _ft_x["lbl1"], _ft_x["lbl2"]
+
                 # Queue alert for Telegram (Bug #3 fix: only mark sent & append candidate if queue_alert accepted it)
                 from telegram_bot import queue_alert
                 is_queued = await queue_alert(
@@ -1527,7 +1543,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 if not is_queued:
                     record_quiet_scan_event("RSI / Quality Filter (ADX / Body / RSI)", f"{symbol} {label} {signal}")
                     # Mark candle sent so it doesn't endlessly re-process the exact same completed candle every 5 seconds
-                    mark_sent(symbol, unique_key, signal, candle_ts, entry=entry, sl=sl, tp=tp, tp1=tp1, tp2=tp2)
+                    mark_sent(symbol, unique_key, signal, candle_ts, entry=entry, sl=sl, tp=tp, tp1=tp1, tp2=tp2, target_r=_ft_x["target_r"], full_trail_mode=True, trail_trigger_r=_ft_x["trail_trigger_r"], trail_lock_r=_ft_x["trail_lock_r"], trail_gap_r=_ft_x["trail_gap_r"])
                     continue
                 
                 is_3_htf_aligned = (
@@ -1538,7 +1554,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states.get(t, "neutral").lower() == target_trend)
                 is_30m_early = "30M Early Cross" in cross_type
 
-                mark_sent(symbol, unique_key, signal, candle_ts, entry=entry, sl=sl, tp=tp, tp1=tp1, tp2=tp2)
+                mark_sent(
+                    symbol, unique_key, signal, candle_ts,
+                    entry=entry, sl=sl, tp=tp, tp1=tp1, tp2=tp2,
+                    target_r=_ft_x["target_r"], full_trail_mode=True,
+                    trail_trigger_r=_ft_x["trail_trigger_r"],
+                    trail_lock_r=_ft_x["trail_lock_r"],
+                    trail_gap_r=_ft_x["trail_gap_r"],
+                )
                 from state import set_coin_cooldown
                 set_coin_cooldown(symbol, tf=label)
 
@@ -1549,9 +1572,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     "signal": signal,
                     "entry": entry,
                     "sl": sl,
-                    "tp1": tp1,
-                    "tp2": tp2,
-                    "tp": tp,
+                    **_ft_x,
                     "aligned_count": aligned_count,
                     "is_3_htf_aligned": is_3_htf_aligned,
                     "is_1h_4h_bull_long": is_1h_4h_bull,
@@ -1560,7 +1581,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     "is_special": is_special,
                     "unique_key": unique_key,
                     "candle_ts": candle_ts,
-                    "rr2": rr2 or 1.5,
                     "adx": cross.get("adx"),
                     "rsi": rsi,
                     "volume": cross.get("volume"),

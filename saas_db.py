@@ -436,6 +436,13 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN assigned_proxy_ip TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN coupon_code TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN discount_inr INTEGER DEFAULT 0",
+                    "ALTER TABLE user_trade_states ADD COLUMN target_r REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN full_trail_mode INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE user_trade_states ADD COLUMN trail_trigger_r REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN trail_lock_r REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN trail_gap_r REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN full_trail_armed INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE user_trade_states ADD COLUMN full_trail_peak_r REAL DEFAULT 0.0",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
                 ):
                     try:
@@ -1231,9 +1238,18 @@ class SaaSStore:
         tp1_hit_at: str = "",
         quantity: float = 0.0,
         realized_pnl_inr: float = 0.0,
+        target_r: float = 0.0,
+        full_trail_mode: Optional[bool] = None,
+        trail_trigger_r: float = 0.0,
+        trail_lock_r: float = 0.0,
+        trail_gap_r: float = 0.0,
+        full_trail_armed: Optional[bool] = None,
+        full_trail_peak_r: float = 0.0,
     ) -> None:
         now = _utc_now_iso()
         sym = str(symbol).upper()
+        ft_mode_i = -1 if full_trail_mode is None else (1 if full_trail_mode else 0)
+        ft_arm_i = -1 if full_trail_armed is None else (1 if full_trail_armed else 0)
         with self._lock, self._connect() as conn:
             existing = conn.execute(
                 "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
@@ -1255,6 +1271,13 @@ class SaaSStore:
                         tp1_hit_at = CASE WHEN ? != '' THEN ? ELSE tp1_hit_at END,
                         quantity = CASE WHEN ? > 0 THEN ? ELSE quantity END,
                         realized_pnl_inr = CASE WHEN ? != 0 THEN ? ELSE realized_pnl_inr END,
+                        target_r = CASE WHEN ? > 0 THEN ? ELSE target_r END,
+                        full_trail_mode = CASE WHEN ? >= 0 THEN ? ELSE full_trail_mode END,
+                        trail_trigger_r = CASE WHEN ? > 0 THEN ? ELSE trail_trigger_r END,
+                        trail_lock_r = CASE WHEN ? > 0 THEN ? ELSE trail_lock_r END,
+                        trail_gap_r = CASE WHEN ? > 0 THEN ? ELSE trail_gap_r END,
+                        full_trail_armed = CASE WHEN ? = 1 THEN 1 ELSE full_trail_armed END,
+                        full_trail_peak_r = CASE WHEN ? > full_trail_peak_r THEN ? ELSE full_trail_peak_r END,
                         closed_at = CASE WHEN ? != '' THEN ? ELSE closed_at END,
                         updated_at = ?
                     WHERE id = ?
@@ -1281,6 +1304,19 @@ class SaaSStore:
                         float(quantity or 0),
                         float(realized_pnl_inr or 0),
                         float(realized_pnl_inr or 0),
+                        float(target_r or 0),
+                        float(target_r or 0),
+                        ft_mode_i,
+                        ft_mode_i,
+                        float(trail_trigger_r or 0),
+                        float(trail_trigger_r or 0),
+                        float(trail_lock_r or 0),
+                        float(trail_lock_r or 0),
+                        float(trail_gap_r or 0),
+                        float(trail_gap_r or 0),
+                        ft_arm_i,
+                        float(full_trail_peak_r or 0),
+                        float(full_trail_peak_r or 0),
                         closed_at,
                         closed_at,
                         now,
@@ -1293,9 +1329,11 @@ class SaaSStore:
                     INSERT INTO user_trade_states (
                         user_id, account_id, symbol, direction, status, client_order_id,
                         entry_price, initial_sl, cur_sl, tp1, tp2, tp1_hit, tp1_hit_at,
-                        quantity, realized_pnl_inr, opened_at, closed_at, updated_at
+                        quantity, realized_pnl_inr, target_r, full_trail_mode,
+                        trail_trigger_r, trail_lock_r, trail_gap_r, full_trail_armed,
+                        full_trail_peak_r, opened_at, closed_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(user_id),
@@ -1313,6 +1351,13 @@ class SaaSStore:
                         tp1_hit_at,
                         float(quantity or 0),
                         float(realized_pnl_inr or 0),
+                        float(target_r or 0),
+                        1 if full_trail_mode else 0,
+                        float(trail_trigger_r or 0),
+                        float(trail_lock_r or 0),
+                        float(trail_gap_r or 0),
+                        1 if full_trail_armed else 0,
+                        float(full_trail_peak_r or 0),
                         now,
                         closed_at,
                         now,
