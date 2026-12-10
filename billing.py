@@ -48,6 +48,17 @@ def get_billing_capabilities() -> Dict[str, Any]:
     }
 
 
+def _get_razorpay_proxy_url() -> Optional[str]:
+    explicit = (os.getenv("RAZORPAY_PROXY_URL") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from exchange_adapter import get_configured_proxy_url
+        return get_configured_proxy_url()
+    except Exception:
+        return None
+
+
 def verify_razorpay_signature(raw_body: bytes, signature_header: str, secret: Optional[str] = None) -> bool:
     sec = (secret if secret is not None else os.getenv("RAZORPAY_WEBHOOK_SECRET", "")).strip()
     if not sec or not signature_header:
@@ -185,11 +196,17 @@ async def create_checkout_link(
         payload["callback_url"] = f"{clean_base}/portal?payment=success"
         payload["callback_method"] = "get"
     auth = aiohttp.BasicAuth(key_id, key_sec)
+    proxy_url = _get_razorpay_proxy_url()
+    post_kwargs: Dict[str, Any] = {
+        "auth": auth,
+        "json": payload,
+        "timeout": aiohttp.ClientTimeout(total=12),
+    }
+    if proxy_url:
+        post_kwargs["proxy"] = proxy_url
     async with session.post(
         "https://api.razorpay.com/v1/payment_links",
-        auth=auth,
-        json=payload,
-        timeout=aiohttp.ClientTimeout(total=12),
+        **post_kwargs,
     ) as resp:
         data = await resp.json()
         if resp.status in (200, 201) and data.get("short_url"):
@@ -396,7 +413,14 @@ def _is_razorpay_auth_error(exc: Exception) -> bool:
 def _sdk_create_order_sync(key_id: str, key_sec: str, order_req: Dict[str, Any]) -> Dict[str, Any]:
     if razorpay is None:
         raise RuntimeError("razorpay SDK is not installed on the server.")
-    client = razorpay.Client(auth=(key_id, key_sec))
+    proxy_url = _get_razorpay_proxy_url()
+    if proxy_url:
+        import requests
+        sess = requests.Session()
+        sess.proxies = {"http": proxy_url, "https": proxy_url}
+        client = razorpay.Client(session=sess, auth=(key_id, key_sec))
+    else:
+        client = razorpay.Client(auth=(key_id, key_sec))
     return client.order.create(data=order_req)
 
 
@@ -653,11 +677,19 @@ async def verify_checkout_session_status(
     key_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
     if not key_id or not key_sec:
         return {"status": "pending", "reason": "razorpay keys not configured"}
-    async with session.get(
-        f"https://api.razorpay.com/v1/payment_links/{ref_id}",
-        auth=aiohttp.BasicAuth(key_id, key_sec),
-        timeout=aiohttp.ClientTimeout(total=10),
-    ) as resp:
+    proxy_url = _get_razorpay_proxy_url()
+    get_kwargs: Dict[str, Any] = {
+        "auth": aiohttp.BasicAuth(key_id, key_sec),
+        "timeout": aiohttp.ClientTimeout(total=10),
+    }
+    if proxy_url:
+        get_kwargs["proxy"] = proxy_url
+    rzp_url = (
+        f"https://api.razorpay.com/v1/orders/{ref_id}"
+        if ref_id.startswith("order_")
+        else f"https://api.razorpay.com/v1/payment_links/{ref_id}"
+    )
+    async with session.get(rzp_url, **get_kwargs) as resp:
         if resp.status != 200:
             return {"status": "pending", "http_status": resp.status}
         data = await resp.json()

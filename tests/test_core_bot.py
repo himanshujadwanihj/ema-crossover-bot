@@ -4616,6 +4616,16 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                 env_secret = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
                 if env_secret:
                     self.assertNotIn(env_secret, portal_html)
+
+                # Verify Razorpay Orders SDK routes through configured static egress proxy
+                with patch.dict(os.environ, {"SHARK_PROXY_URL": "http://u:p@198.23.243.226:6361", "RAZORPAY_PROXY_URL": ""}), \
+                     patch("razorpay.Client") as mock_rzp_cls:
+                    mock_rzp_cls.return_value.order.create.return_value = {"id": "order_prx_1", "amount": 1000, "currency": "INR"}
+                    out_prx = billing._sdk_create_order_sync(fake_key_id, fake_secret, {"amount": 1000, "currency": "INR"})
+                    self.assertEqual(out_prx["id"], "order_prx_1")
+                    sess_arg = mock_rzp_cls.call_args.kwargs.get("session")
+                    self.assertIsNotNone(sess_arg)
+                    self.assertEqual(sess_arg.proxies.get("https"), "http://u:p@198.23.243.226:6361")
             finally:
                 sdb._saas_db_singleton = orig_singleton
 
