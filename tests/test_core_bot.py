@@ -4535,6 +4535,41 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(store.get_entitlements(user["id"])["has_autotrade"])
                     self.assertEqual(store.get_checkout_session("order_TestStandard123")["status"], "pending")
 
+                    # Plan mismatch spoof in /api/verify-payment MUST be rejected (400)
+                    def _mock_sig_order(kid, sec, payload):
+                        return {"id": "order_SigSpoof1", "amount": payload["amount"], "currency": "INR", "receipt": payload["receipt"], "status": "created"}
+                    with patch("billing._sdk_create_order_sync", side_effect=_mock_sig_order):
+                        req_sig_ord = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                        req_sig_ord.json = AsyncMock(return_value={"plan_code": "signals_monthly"})
+                        r_sig_ord = await saas_routes.api_create_order(req_sig_ord)
+                        self.assertEqual(r_sig_ord.status, 200)
+                    spoof_sig = hmac.new(fake_secret.encode("utf-8"), b"order_SigSpoof1|pay_Spoof1", hashlib.sha256).hexdigest()
+                    req_spoof_ver = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                    req_spoof_ver.json = AsyncMock(return_value={
+                        "razorpay_order_id": "order_SigSpoof1",
+                        "razorpay_payment_id": "pay_Spoof1",
+                        "razorpay_signature": spoof_sig,
+                        "plan_code": "autotrade_quarterly",
+                    })
+                    r_spoof = await saas_routes.api_verify_payment(req_spoof_ver)
+                    self.assertEqual(r_spoof.status, 400)
+
+                    # Arbitrary raw-amount order without plan_code CANNOT activate any plan!
+                    def _mock_raw_amt_order(kid, sec, payload):
+                        return {"id": "order_RawAmt1", "amount": payload["amount"], "currency": "INR", "receipt": payload["receipt"], "status": "created"}
+                    with patch("billing._sdk_create_order_sync", side_effect=_mock_raw_amt_order):
+                        req_raw_ord = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                        req_raw_ord.json = AsyncMock(return_value={"amount": 100})
+                        self.assertEqual((await saas_routes.api_create_order(req_raw_ord)).status, 200)
+                    raw_sig = hmac.new(fake_secret.encode("utf-8"), b"order_RawAmt1|pay_Raw1", hashlib.sha256).hexdigest()
+                    req_raw_ver = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                    req_raw_ver.json = AsyncMock(return_value={
+                        "razorpay_order_id": "order_RawAmt1",
+                        "razorpay_payment_id": "pay_Raw1",
+                        "razorpay_signature": raw_sig,
+                    })
+                    self.assertEqual((await saas_routes.api_verify_payment(req_raw_ver)).status, 400)
+
                     # Valid HMAC-SHA256(order_id|payment_id, KEY_SECRET) -> activates plan cleanly
                     valid_sig = hmac.new(
                         fake_secret.encode("utf-8"),

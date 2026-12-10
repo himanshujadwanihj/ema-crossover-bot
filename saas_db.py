@@ -889,6 +889,13 @@ class SaaSStore:
                 enc_key = vault.encrypt(api_key.strip())
                 enc_sec = vault.encrypt(api_secret.strip())
                 masked = mask_secret(api_key.strip())
+                unique_label = label.strip() or "Shark Main"
+                dup_lbl = conn.execute(
+                    "SELECT id FROM exchange_accounts WHERE LOWER(label) = LOWER(?) AND user_id != ? LIMIT 1",
+                    (unique_label, int(user_id)),
+                ).fetchone()
+                if dup_lbl:
+                    unique_label = f"{unique_label} (#{int(user_id)})"
                 cur = conn.execute(
                     """
                     INSERT INTO exchange_accounts (
@@ -900,7 +907,7 @@ class SaaSStore:
                     """,
                     (
                         int(user_id),
-                        label.strip() or "Shark Main",
+                        unique_label,
                         norm_exchange,
                         enc_key,
                         enc_sec,

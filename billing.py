@@ -536,7 +536,7 @@ async def create_razorpay_order(
         return 500, {"ok": False, "error": "Razorpay Orders API returned an invalid response.", "code": "razorpay_api_error"}
 
     order_id = str(order_res["id"]).strip()
-    persisted_plan = plan_clean or "autotrade_monthly"
+    persisted_plan = plan_clean
     db.create_checkout_session(
         user_id=int(user_id),
         plan_code=persisted_plan,
@@ -608,15 +608,20 @@ async def verify_razorpay_payment_and_activate(
     sess = db.get_checkout_session(oid)
     if sess is not None and int(sess["user_id"]) != int(user_id):
         return 403, {"ok": False, "verified": False, "error": "Order does not belong to the authenticated account."}
+    if sess is None:
+        return 400, {"ok": False, "verified": False, "error": "Unknown checkout order session."}
 
-    resolved_plan = str(plan_code or (sess.get("plan_code") if sess else "") or "autotrade_monthly").strip()
-    if resolved_plan not in PLAN_ENTITLEMENTS:
-        return 400, {"ok": False, "verified": False, "error": f"Unknown plan code '{resolved_plan}'."}
+    sess_plan = str(sess.get("plan_code") or "").strip()
+    if not sess_plan or sess_plan not in PLAN_ENTITLEMENTS or sess_plan in ("free_trial", "unpaid"):
+        return 400, {"ok": False, "verified": False, "error": "Order is not tied to a valid purchasable plan."}
+    if plan_code and str(plan_code).strip() != sess_plan:
+        return 400, {"ok": False, "verified": False, "error": "Plan mismatch with checkout order session."}
 
-    resolved_coupon = str(coupon_code or (sess.get("coupon_code") if sess else "") or "").strip()
+    resolved_plan = sess_plan
+    resolved_coupon = str(sess.get("coupon_code") or coupon_code or "").strip()
     default_minor = int(PLAN_ENTITLEMENTS[resolved_plan].get("price_inr", 0) or 0) * 100
-    amount_minor = int((sess.get("amount_minor") if sess else 0) or default_minor)
-    currency = str((sess.get("currency") if sess else "") or "INR")
+    amount_minor = int(sess.get("amount_minor") or default_minor)
+    currency = str(sess.get("currency") or "INR")
 
     db.record_payment_event_if_new(
         provider="razorpay",
@@ -694,14 +699,18 @@ async def verify_checkout_session_status(
             return {"status": "pending", "http_status": resp.status}
         data = await resp.json()
     p_status = str(data.get("status") or "").lower()
-    if p_status == "paid":
+    expected_minor = int(checkout_row.get("amount_minor") or 0)
+    paid_minor = int(data.get("amount_paid") or expected_minor or 0)
+    if p_status == "paid" and paid_minor >= expected_minor:
+        if plan_code not in PLAN_ENTITLEMENTS or plan_code in ("free_trial", "unpaid"):
+            return {"status": "skipped", "reason": "non_plan_order"}
         db.record_payment_event_if_new(
             provider="razorpay",
             event_id=f"poll_rzp_{ref_id}",
             status="payment_link.paid",
             user_id=uid,
             plan_code=plan_code,
-            amount_minor=int(data.get("amount_paid") or checkout_row.get("amount_minor") or 0),
+            amount_minor=paid_minor,
             currency=str(data.get("currency") or "INR").upper(),
             raw_payload=json.dumps(data)[:4000],
         )
@@ -778,6 +787,16 @@ def process_webhook_event(
 
     if user_id and plan_code in PLAN_ENTITLEMENTS:
         if is_activation:
+            sess_row = db.get_checkout_session(provider_sub_id) if provider_sub_id else None
+            if sess_row:
+                sess_plan = str(sess_row.get("plan_code") or "").strip()
+                if not sess_plan or sess_plan not in PLAN_ENTITLEMENTS or sess_plan in ("free_trial", "unpaid"):
+                    return 200, {"status": "ignored_non_plan_order", "event_id": event_id}
+                if amount_minor and int(sess_row.get("amount_minor") or 0) > amount_minor:
+                    return 400, {"error": "Paid amount is lower than order session amount.", "event_id": event_id}
+                plan_code = sess_plan
+            elif plan_code in ("free_trial", "unpaid"):
+                return 200, {"status": "ignored_invalid_plan", "event_id": event_id}
             act_res = activate_subscription_for_payment(
                 user_id=user_id,
                 plan_code=plan_code,

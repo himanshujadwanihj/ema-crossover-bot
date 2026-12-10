@@ -159,11 +159,14 @@ class SignalFanoutWorker:
             try:
                 job = await self._queue.get()
                 try:
+                    if os.getenv("SAAS_WEB_ONLY", "false").lower() not in ("1", "true", "yes"):
+                        asyncio.create_task(forward_batch_to_saas_web(job["candidates"], job.get("shock_ctx")))
                     await dispatch_candidate_batch(
                         session=session,
                         top_candidates=job["candidates"],
                         notify_rejection_cb=job.get("notify_rejection_cb"),
                         shock_ctx=job.get("shock_ctx"),
+                        _skip_remote_forward=True,
                     )
                     self._processed_batches += 1
                     self._last_batch_at = _t.time()
@@ -520,22 +523,106 @@ async def process_onboarding_reminders(now_dt: Optional[datetime] = None) -> Lis
     return sent_results
 
 
+def _serialize_fanout_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k in (
+        "symbol", "signal", "entry", "sl", "tp1", "tp2",
+        "aligned_count", "adx", "entry_adx_1h", "is_choppy_entry",
+        "force_market", "is_btc_3m_scalp", "is_runaway_chase",
+        "is_btc_continuation_trail", "setup_type", "reason",
+    ):
+        if k in cand:
+            v = cand[k]
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                out[k] = v
+    return out
+
+
+async def _post_remote_saas_fanout(url: str, secret: str, payload: Dict[str, Any]) -> bool:
+    async with aiohttp.ClientSession() as s:
+        async with s.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as resp:
+            if resp.status == 200:
+                return True
+            txt = await resp.text()
+            logger.warning(f"Worker->SaaS signal fanout returned {resp.status}: {txt[:160]}")
+            return False
+
+
+async def forward_batch_to_saas_web(
+    candidates: List[Dict[str, Any]],
+    shock_ctx: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Forwards signal batches from Worker service to SaaS Web (/api/internal/saas-fanout)
+    so paying portal subscribers execute entries concurrently.
+    """
+    if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes"):
+        return False
+    if os.getenv("SAAS_REMOTE_FANOUT_ENABLED", "true").lower() not in ("1", "true", "yes"):
+        return False
+    secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not secret:
+        return False
+
+    explicit_url = (os.getenv("SAAS_FANOUT_URL") or "").strip().rstrip("/")
+    db_path = (os.getenv("SAAS_DB_PATH") or "").lower()
+    if not explicit_url and ("temp" in db_path or "alphasniper_saas_test_" in db_path):
+        return False
+
+    base_url = explicit_url or (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        return False
+
+    clean_cands = [
+        _serialize_fanout_candidate(c)
+        for c in (candidates or [])
+        if isinstance(c, dict) and c.get("symbol") and c.get("signal")
+    ]
+    if not clean_cands:
+        return False
+
+    safe_shock = {}
+    if isinstance(shock_ctx, dict):
+        for sk in ("active", "is_clean_cascade", "reason", "pct_move"):
+            if sk in shock_ctx and (isinstance(shock_ctx[sk], (str, int, float, bool)) or shock_ctx[sk] is None):
+                safe_shock[sk] = shock_ctx[sk]
+
+    target_endpoint = base_url if base_url.endswith("/api/internal/saas-fanout") else f"{base_url}/api/internal/saas-fanout"
+    try:
+        return await _post_remote_saas_fanout(target_endpoint, secret, {"candidates": clean_cands, "shock_ctx": safe_shock})
+    except Exception as e_fwd:
+        logger.warning(f"Worker->SaaS signal fanout failed (non-blocking): {e_fwd}")
+        return False
+
+
 async def dispatch_candidate_batch(
     session: aiohttp.ClientSession,
     top_candidates: List[Dict[str, Any]],
     notify_rejection_cb=None,
     shock_ctx: Optional[Dict[str, Any]] = None,
+    _skip_remote_forward: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Executes a ranked batch of signal candidates through MultiAccountExecutor
     with per-account concurrency bounds and audit recording.
     """
+    if not _skip_remote_forward and os.getenv("SAAS_WEB_ONLY", "false").lower() not in ("1", "true", "yes"):
+        asyncio.create_task(forward_batch_to_saas_web(top_candidates, shock_ctx))
+
     from executor import executor, to_shark_symbol
     from state import record_shark_order_state, record_trade_activity_ts
     from indicators import get_btc_shock_context
     from market_cache import is_commodity_symbol, is_stock_symbol
 
     executor.reload_accounts()
+    if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes") and not executor.get_all_configured_accounts():
+        logger.debug("SAAS_WEB_ONLY dispatch skipped: 0 active customer exchange accounts configured.")
+        return []
     results_summary: List[Dict[str, Any]] = []
     batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
     batch_touched_shark_syms = set()
@@ -639,7 +726,7 @@ async def dispatch_candidate_batch(
                 cand["entry"],
                 cand["sl"],
                 cand["tp1"],
-                cand["tp2"],
+                cand.get("tp2"),
                 aligned_count=stars,
                 adx=cand.get("entry_adx_1h") or cand.get("adx"),
                 force_market=bool(cand.get("force_market", False)),
@@ -665,14 +752,17 @@ async def dispatch_candidate_batch(
             if sh_sym not in batch_submitted_by_dir[cand_dir]:
                 batch_submitted_by_dir[cand_dir].append(sh_sym)
             t_qty = shark_res.get("total_qty", 0)
-            record_shark_order_state(
-                sym,
-                sig,
-                cand,
-                t_qty,
-                filled_immediately=bool(shark_res.get("filled_immediately")),
-            )
-            record_trade_activity_ts()
+            try:
+                record_shark_order_state(
+                    sym,
+                    sig,
+                    cand,
+                    t_qty,
+                    filled_immediately=bool(shark_res.get("filled_immediately")),
+                )
+                record_trade_activity_ts()
+            except Exception as e_st:
+                logger.debug(f"Non-fatal state update error for {sym}: {e_st}")
             try:
                 from main import reset_quiet_scan_stats
                 reset_quiet_scan_stats()

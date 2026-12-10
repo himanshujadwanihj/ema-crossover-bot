@@ -1035,8 +1035,14 @@
     }
 
     async function bootPortal() {
-      const plansRes = await fetch('/api/plans');
-      const plansData = await plansRes.json();
+      let plansRes;
+      let plansData = {};
+      try {
+        plansRes = await fetch('/api/plans');
+        if (plansRes.ok) plansData = await plansRes.json();
+      } catch (ePlans) {
+        console.warn('Plans fetch error:', ePlans);
+      }
       plansCatalog = plansData.plans || {};
       billingCaps = plansData.billing_capabilities || {};
       emailOtpEnabled = Boolean(plansData.email_otp_enabled);
@@ -1268,17 +1274,26 @@
       e.preventDefault();
       const fb = document.getElementById('ex-feedback');
       fb.classList.add('hidden');
-      const res = await apiFetch('/api/my/accounts', {
-        method: 'POST',
-        body: JSON.stringify({
-          exchange: document.getElementById('ex-name').value,
-          label: document.getElementById('ex-label').value,
-          shark_uid: document.getElementById('ex-shark-uid').value,
-          api_key: document.getElementById('ex-key').value,
-          api_secret: document.getElementById('ex-secret').value,
-        }),
-      });
-      const data = await res.json();
+      let res;
+      let data = {};
+      try {
+        res = await apiFetch('/api/my/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            exchange: document.getElementById('ex-name').value,
+            label: document.getElementById('ex-label').value,
+            shark_uid: document.getElementById('ex-shark-uid').value,
+            api_key: document.getElementById('ex-key').value,
+            api_secret: document.getElementById('ex-secret').value,
+          }),
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (eEx) {
+        fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.textContent = 'Network error saving exchange account. Please retry.';
+        fb.classList.remove('hidden');
+        return;
+      }
       fb.classList.remove('hidden');
       if (!res.ok) {
         fb.className = 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
@@ -1294,9 +1309,24 @@
     }
 
     async function testAccount(accId) {
-      const res = await apiFetch(`/api/my/accounts/${accId}/test`, { method: 'POST' });
-      const data = await res.json();
-      alert(data.message || (res.ok ? 'Connection verified!' : 'Connection failed'));
+      let res;
+      let data = {};
+      try {
+        res = await apiFetch(`/api/my/accounts/${accId}/test`, { method: 'POST' });
+        data = await res.json().catch(() => ({}));
+      } catch (eTst) {
+        alert('Network error testing connection. Please retry.');
+        return;
+      }
+      const fb = document.getElementById('ex-feedback');
+      if (fb) {
+        fb.classList.remove('hidden');
+        fb.className = res.ok
+          ? 'p-2.5 rounded-lg text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+          : 'p-2.5 rounded-lg text-xs bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        fb.textContent = data.message || data.error || (res.ok ? 'Connection verified!' : 'Connection failed');
+      }
+      alert(data.message || data.error || (res.ok ? 'Connection verified!' : 'Connection failed'));
       await bootPortal();
     }
 
@@ -1713,6 +1743,11 @@
               showBillingMsg(`❌ Payment verification failed: ${(verData && escHtml(verData.error)) || 'Signature mismatch.'}`, true);
               return;
             }
+            if (paymentPollTimer) {
+              clearInterval(paymentPollTimer);
+              paymentPollTimer = null;
+            }
+            pendingCheckoutRef = '';
             clearAppliedCoupon();
             showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code> — Opening your access...`);
             window.__initialTabChosen = false;
@@ -1724,7 +1759,7 @@
         },
         modal: {
           ondismiss: function () {
-            showBillingMsg('⚠️ Payment cancelled by user. You can retry checkout whenever ready.', true);
+            showBillingMsg('⚠️ Checkout closed. If you already completed UPI/card payment, we are still checking status automatically below.', true);
           },
         },
       };
@@ -1735,6 +1770,8 @@
         const desc = errObj.description || errObj.reason || 'Payment failed at Razorpay gateway.';
         showBillingMsg(`❌ Payment Failed: ${escHtml(desc)}`, true);
       });
+      pendingCheckoutRef = od.order_id || od.id || '';
+      if (pendingCheckoutRef) startBackgroundPaymentWatcher(pendingCheckoutRef);
       rzp.open();
       return 'handled';
     }
@@ -1836,11 +1873,7 @@
         }
         window.__initialTabChosen = false;
         await bootPortal();
-        if (d.next_step === 'connect_exchange' || d.next_step === 'test_connection' || d.next_step === 'link_telegram') {
-          showTab('setup');
-        } else if (d.next_step === 'ready_trading' || d.next_step === 'ready_signals') {
-          showTab('portfolio');
-        }
+        navigateAfterPayment(d.next_step);
       } else if (manual && latest.status === 'pending') {
         document.getElementById('payment-verifying-text').textContent = '⏳ Payment still pending confirmation with gateway — auto-checking every 4s in background...';
       }
@@ -2011,7 +2044,7 @@
         const st = String(c.status || 'pending').toLowerCase();
         const stCls = st === 'paid' ? 'bg-emerald-500/20 text-emerald-300' : (st === 'pending' ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-700 text-slate-300');
         const actionBtn = st === 'pending'
-          ? `<button type="button" onclick="approveCheckoutSession('${escHtml(c.reference_id)}')" class="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">✓ Approve UPI</button>`
+          ? `<button type="button" onclick="approveCheckoutSession('${escHtml(c.reference_id)}')" class="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">${c.provider === 'manual_upi' ? '✓ Approve UPI' : '✓ Manual Activate'}</button>`
           : '<span class="text-[10px] text-slate-500">—</span>';
         return `
           <tr>
@@ -2036,7 +2069,7 @@
           <td><div class="text-white">${escHtml(l.full_name || l.email || ('#' + l.user_id))}</div></td>
           <td class="font-mono text-sky-300">${escHtml(l.action || '-')}</td>
           <td class="font-mono">${escHtml(l.status || '-')}</td>
-          <td class="text-slate-300">${escHtml(l.details || '')}</td>
+          <td class="text-slate-300">${escHtml(l.message || l.details || '')}</td>
         </tr>
       `).join('') || '<tr><td colspan="5" class="py-4 text-slate-500 text-center">No audit events recorded yet</td></tr>';
     }

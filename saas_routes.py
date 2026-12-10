@@ -1326,7 +1326,11 @@ async def api_internal_saas_fanout(request: web.Request) -> web.Response:
     candidates = body.get("candidates")
     if not isinstance(candidates, list):
         return json_err("candidates list is required.", status=400)
-    clean_cands = [c for c in candidates if isinstance(c, dict) and c.get("symbol") and c.get("signal")]
+    clean_cands = [
+        c for c in candidates
+        if isinstance(c, dict) and c.get("symbol") and c.get("signal")
+        and c.get("entry") is not None and c.get("sl") is not None and c.get("tp1") is not None
+    ]
     shock_ctx = body.get("shock_ctx") if isinstance(body.get("shock_ctx"), dict) else None
     from saas_worker import signal_worker
     queued = False
