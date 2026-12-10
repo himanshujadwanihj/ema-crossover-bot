@@ -101,11 +101,11 @@
               </div>
               <div>
                 <div class="flex items-center justify-between gap-2 mb-1">
-                  <label class="block text-xs text-slate-400">Telegram Chat ID <span id="signup-tg-req-badge" class="text-amber-300 font-semibold">(Required for Password Reset OTP &amp; Alerts)</span></label>
+                  <label class="block text-xs text-slate-400">Telegram Chat ID <span id="signup-tg-req-badge" class="text-slate-400">(Optional — link anytime for Telegram Alerts &amp; OTP)</span></label>
                   <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-[11px] font-bold text-sky-400 hover:text-sky-300 underline whitespace-nowrap">Get Chat ID ↗</a>
                 </div>
-                <input id="inp-tg" type="text" inputmode="numeric" placeholder="Numeric ID only, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
-                <p id="signup-tg-note" class="text-[11px] text-slate-400 mt-1">Open <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> in Telegram → tap <b>Start</b> (or send <code>/id</code>) to get your numeric Chat ID &amp; enable instant OTP password resets.</p>
+                <input id="inp-tg" type="text" inputmode="numeric" placeholder="Optional numeric ID, e.g. 1010973596" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono" />
+                <p id="signup-tg-note" class="text-[11px] text-slate-400 mt-1">Optional at signup — you can link it later anytime inside your Portal Setup tab. Open <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> in Telegram → tap <b>Start</b> (or send <code>/id</code>) for instant trade alerts &amp; OTP resets.</p>
               </div>
             </div>
             <div>
@@ -265,7 +265,7 @@
           <div class="px-5 pb-5 space-y-4 text-xs text-slate-300">
             <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-4 space-y-2">
               <div class="font-bold text-sky-300 text-sm">Step 1: Create Your Account</div>
-              <p>Click <b>"Get Started"</b> above, fill in your Name, Telegram Chat ID (tap <b>Start</b> on <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> or send <code>/id</code> — needed for instant trade alerts &amp; password-reset OTPs), Email, and Password.</p>
+              <p>Click <b>"Get Started"</b> above and fill in your Name, Email, and Password. Telegram Chat ID is optional at signup — you can add it now or link it later via <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> (<code>/start</code> or <code>/id</code>) for instant alerts &amp; OTP resets.</p>
             </div>
             <div class="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 space-y-2">
               <div class="font-bold text-emerald-300 text-sm">Step 2: Choose &amp; Pay Your Plan</div>
@@ -957,16 +957,13 @@
 
     function syncAuthChannelHints() {
       const inpTg = document.getElementById('inp-tg');
-      if (inpTg) inpTg.required = (authMode === 'signup' && !emailOtpEnabled);
+      if (inpTg) inpTg.required = false;
       const badge = document.getElementById('signup-tg-req-badge');
       if (badge) {
-        if (emailOtpEnabled) {
-          badge.textContent = '(Optional — for instant alerts & OTP)';
-          badge.className = 'text-slate-400';
-        } else {
-          badge.textContent = '(Required for Password Reset OTP & Alerts)';
-          badge.className = 'text-amber-300 font-semibold';
-        }
+        badge.textContent = emailOtpEnabled
+          ? '(Optional — for instant alerts & OTP)'
+          : '(Optional — link anytime for Telegram Alerts & OTP)';
+        badge.className = 'text-slate-400';
       }
       const fNote = document.getElementById('forgot-channel-note');
       if (fNote) {
@@ -997,12 +994,6 @@
       };
       if (authMode === 'signup') {
         const tgRaw = (document.getElementById('inp-tg').value || '').trim();
-        if (!emailOtpEnabled && !tgRaw) {
-          errEl.textContent = 'Please enter your numeric Telegram Chat ID so we can send password-reset OTPs & alerts via @Alpha_Crypto_SignalBot (tap "Get Chat ID ↗" above).';
-          errEl.classList.remove('hidden');
-          document.getElementById('inp-tg')?.focus();
-          return;
-        }
         if (tgRaw && !/^-?\d{5,15}$/.test(tgRaw)) {
           errEl.textContent = 'Telegram Chat ID must be digits only (e.g. 1010973596 — not @username). Open @Alpha_Crypto_SignalBot and tap Start or /id.';
           errEl.classList.remove('hidden');
