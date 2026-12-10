@@ -243,7 +243,9 @@ def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cros
     clean_tf = str(tf_label).upper()
 
     cooldown_seconds = 3600  # 60 minutes for 1H
-    if "15M" in clean_tf:
+    if "3M" in clean_tf:
+        cooldown_seconds = 180  # 3 minutes for 3M BTC setups
+    elif "15M" in clean_tf:
         cooldown_seconds = 1200  # 20 minutes
     elif "30M" in clean_tf:
         cooldown_seconds = 1800  # 30 minutes
@@ -359,13 +361,15 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         return False
 
     # Commodities & US Stocks blocked on Sat & Sun; BTC & ETH analysis/alerts remain active full week.
-    from config import is_weekend_analysis_blocked, is_weekend_trading_blocked, is_eth_symbol
+    from config import is_btc_symbol, is_weekend_analysis_blocked, is_weekend_trading_blocked, is_eth_symbol
     if is_weekend_analysis_blocked(symbol):
         logger.info(f"🚫 BLOCKED alert for {symbol} ({tf_label} {signal}) — Commodities and US stocks closed on Saturday/Sunday.")
         return False
 
     # STRICT SQUEEZE TIMEFRAME RULE:
     # Generic 15M Squeezes remain blocked; 15M 8H-Breakout Runaway Chase & ETH-only 15M Tight 12H Squeeze are allowed cleanly.
+    is_btc_3m_scalp = bool(kwargs.get("is_btc_3m_scalp")) or (is_btc_symbol(symbol) and str(tf_label).upper() in ["3M", "3MIN"])
+    is_btc_cont_trail = bool(kwargs.get("is_btc_continuation_trail"))
     is_runaway_chase = kwargs.get("is_runaway_chase", False) or ("Runaway" in cross_type)
     is_eth_tight_sq = is_eth_symbol(symbol) and (str(tf_label).upper() in ["15M", "15MIN"]) and (
         kwargs.get("is_eth_tight_squeeze", False) or ("Tight 12H Squeeze" in cross_type)
@@ -385,12 +389,17 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
 
     target_trend = "bullish" if signal == "BUY" else "bearish"
     aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if tf_states and tf_states.get(t, "neutral").lower() == target_trend)
+    is_3m = str(tf_label).upper() in ["3M", "3MIN"]
     is_15m = str(tf_label).upper() in ["15M", "15MIN"]
     is_5m = str(tf_label).upper() in ["5M", "5MIN"]
     is_t5_bottom = bool(kwargs.get("is_t5_bottom_long", False) or ("Bottom Reclaim" in cross_type) or ("T5 " in cross_type))
     is_trap_type = ("Trap" in cross_type) or ("SFP" in cross_type) or kwargs.get("is_trap_reversal", False) or is_t5_bottom
     is_squeeze_type = ("Squeeze" in cross_type) or ("Breakout" in cross_type) or ("Breakdown" in cross_type) or is_trap_type
     is_gold_scalp = (symbol in ALLOWED_15M_COINS or "XAU" in symbol.upper()) and (is_15m or is_5m)
+
+    if is_3m and not is_btc_3m_scalp:
+        logger.info(f"BLOCKED 3M signal for {symbol} — 3M strictly BTC only.")
+        return False
 
     if is_5m and not is_gold_scalp:
         logger.info(f"BLOCKED 5M signal for {symbol} — 5M strictly Gold only.")
@@ -405,17 +414,20 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     #    plus Option B: 2-Star 1H BUY when BOTH 1H + 4H are Bullish.
     #    For Gold Scalps (5M & 15M): Allowed directly without requiring 3/4 stars!
     # 2. Fresh crossovers:
-    #    - If timeframe is 5M/15M Gold Scalp: Allowed directly.
+    #    - If timeframe is 5M/15M Gold Scalp or BTC 3M+15M setup: Allowed directly.
+    #    - If BTC 1H Continuation Profit Trail (active open same-dir trade): Allowed directly.
     #    - For all other timeframes (30M, 1H, 4H, 1D, 1W): Strictly minimum 3-Star (or Option B 2★ 1H+4H Bull Long).
     from market_cache import is_2star_1h_4h_bull_long
     is_valid_2star_long = is_2star_1h_4h_bull_long(signal, tf_states, tf_label, symbol=symbol)
 
     if is_retest:
-        if not is_gold_scalp and aligned_count < 3 and not is_valid_2star_long:
+        if not is_gold_scalp and not is_btc_cont_trail and aligned_count < 3 and not is_valid_2star_long:
             logger.info(f"BLOCKED {signal} retest for {symbol} ({tf_label}) — only {aligned_count}/4 stars (minimum 3 required, ignoring 2 stars).")
             return False
     else:
-        if is_15m or is_5m:
+        if is_btc_3m_scalp or is_btc_cont_trail:
+            pass
+        elif is_15m or is_5m:
             if (symbol not in ALLOWED_15M_COINS and "XAU" not in symbol.upper()) and (not is_squeeze_type) and (not is_runaway_chase):
                 logger.info(f"BLOCKED {tf_label} crossover for {symbol} — not in ALLOWED_15M_COINS.")
                 return False
@@ -516,6 +528,8 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 if kwargs.get("ob_wall_blocking"):
                     logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — Opposing orderbook wall.")
                     return False
+            elif is_btc_3m_scalp or is_btc_cont_trail:
+                pass  # BTC 3m+15m uses its dedicated [42-62 / 38-58] RSI gate; 1H continuation trails existing profit
             elif is_squeeze_type or kwargs.get("is_dedicated_squeeze", False):
                 from market_cache import get_healthy_rsi_bounds
                 sq_min, sq_max = get_healthy_rsi_bounds(signal, tf_label, setup_kind="squeeze")
@@ -654,6 +668,8 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "is_dedicated_squeeze": is_dedicated_sq,
         "is_runaway_chase": is_runaway_chase,
         "is_eth_tight_squeeze": is_eth_tight_sq,
+        "is_btc_3m_scalp": is_btc_3m_scalp,
+        "is_btc_continuation_trail": is_btc_cont_trail,
         "is_t5_bottom_long": is_t5_bottom,
         "daily_rsi": kwargs.get("daily_rsi"),
         "sweep_tag": kwargs.get("sweep_tag"),
@@ -712,7 +728,9 @@ def calculate_candle_close_time(candle_time_str: str, tf_label: str) -> str:
 
     tf_clean = str(tf_label).upper()
     delta = timedelta(minutes=15)
-    if "5M" in tf_clean:
+    if "3M" in tf_clean:
+        delta = timedelta(minutes=3)
+    elif "5M" in tf_clean:
         delta = timedelta(minutes=5)
     elif "15M" in tf_clean:
         delta = timedelta(minutes=15)
@@ -795,6 +813,7 @@ def _build_single_coin_block(data, index=None):
         sl = entry * 1.005
     
     is_retest = "Retest" in cross_type
+    is_3m = str(tf_label).upper() in ["3M", "3MIN"]
     is_15m = str(tf_label).upper() in ["15M", "15MIN"]
     close_time_str = calculate_candle_close_time(data.get("candle_time"), tf_label)
     retest_time_str = _format_time(data.get("candle_time"))
@@ -803,6 +822,7 @@ def _build_single_coin_block(data, index=None):
     is_dedicated_sq = bool(data.get("is_dedicated_squeeze", False))
     is_runaway_sq = bool(data.get("is_runaway_chase", False) or ("Runaway" in cross_type))
     is_eth_tight_sq = bool(data.get("is_eth_tight_squeeze", False) or ("Tight 12H Squeeze" in cross_type))
+    is_btc_3m_sq = bool(data.get("is_btc_3m_scalp", False))
     is_t5_bottom_sq = bool(data.get("is_t5_bottom_long", False) or ("Bottom Reclaim" in cross_type) or ("T5 " in cross_type))
     if is_dedicated_sq or is_runaway_sq or is_eth_tight_sq or is_t5_bottom_sq:
         is_squeeze = True
@@ -812,7 +832,19 @@ def _build_single_coin_block(data, index=None):
         is_retest = "Retest" in cross_type
         is_cross = ("Cross" in cross_type or "Crossover" in cross_type) and not is_retest
         is_squeeze = ("Squeeze" in cross_type or "Breakout" in cross_type or "Breakdown" in cross_type) and not is_retest and not is_cross
-    if is_squeeze:
+    if is_btc_3m_sq:
+        sq_icon = "⚡"
+        if signal == "BUY":
+            squeeze_title = "BTC 15M TREND + 3M BULL CROSS"
+            action_desc = "🟢 BUY (LONG) — 15m Bullish + 3m EMA9/26 + Vol/MACD/RSI"
+            market_dynamic = "⚡ <b>BTC 3M Runner:</b> 15m Bullish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA - 0.35×ATR; locks +1.0R @ 1.5R & full-trails -0.75R."
+        else:
+            squeeze_title = "BTC 15M TREND + 3M BEAR CROSS"
+            action_desc = "🔴 SELL (SHORT) — 15m Bearish + 3m EMA9/26 + Vol/MACD/RSI"
+            market_dynamic = "🩸 <b>BTC 3M Runner:</b> 15m Bearish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA + 0.35×ATR; locks +1.0R @ 1.5R & full-trails -0.75R."
+        block = f"{sq_icon} <b>{num_prefix}{special_tag}{display_symbol} | {squeeze_title}</b>\n"
+        block += f"🎯 <b>Action:</b> <b>{action_desc}</b>\n"
+    elif is_squeeze:
         if is_eth_tight_sq:
             sq_icon = "⚡"
             if signal == "BUY":
@@ -883,7 +915,7 @@ def _build_single_coin_block(data, index=None):
         block += f"⏱ <b>Retest Touch Time:</b> {retest_time_str}\n"
     else:
         block += f"⏱ <b>Candle Closed:</b> {close_time_str}\n"
-    if not (is_15m and aligned_count < 3):
+    if not ((is_15m or is_3m) and aligned_count < 3):
         block += f"<b>Confluence:</b> {aligned_count}/4 {star_rating} ({i_1h} 1H | {i_4h} 4H | {i_1d} 1D | {i_1w} 1W)\n"
 
     # Explicit RSI Momentum Display on all Fresh Crossovers & Live Retests
