@@ -238,20 +238,26 @@ async def process_subscription_expiries() -> List[Dict[str, Any]]:
         return []
 
     executor.reload_accounts()
-    base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
-    portal_url = f"{base_url}/portal" if base_url else "/portal"
+    base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/")
+    renew_url = f"{base_url}/portal?tab=billing" if base_url else "/portal?tab=billing"
 
     for u in expired_users:
         tg_cid = (u.get("telegram_chat_id") or "").strip()
         if not tg_cid:
             continue
+        accs = db.get_user_exchange_accounts(int(u["user_id"]), include_secrets=False)
+        saved_note = (
+            "• <b>API Key Saved Safely:</b> Renew to resume auto-trading immediately (no re-setup needed)\n"
+            if accs else ""
+        )
         msg = (
             f"⏸️ <b>SUBSCRIPTION EXPIRED — AUTO-TRADING STOPPED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"Your <b>{u.get('plan_code')}</b> plan has ended.\n\n"
             f"• <b>New Auto-Trades:</b> Stopped automatically\n"
             f"• <b>Open Positions (if any):</b> SL/TP protection stays active until closed\n"
-            f"• <b>Renew anytime:</b> {portal_url}"
+            f"{saved_note}"
+            f"• <b>Renew in 1 click:</b> {renew_url}"
         )
         try:
             from billing import send_saas_telegram_dm
@@ -286,6 +292,11 @@ def classify_onboarding_reminder_stage(candidate: Dict[str, Any]) -> Tuple[str, 
 
     if not ent.get("has_signals") and not ent.get("has_autotrade"):
         if ent.get("status") == "expired":
+            sub_updated_dt = _parse_iso(sub.get("updated_at"))
+            left_dt = _parse_iso(candidate.get("last_portal_left_at"))
+            # Only remind expired users if they actively logged in after expiry & left checkout midway
+            if sub_updated_dt and left_dt and left_dt > sub_updated_dt:
+                return "pending_payment", left_dt
             return "skip", None
         ref_dt = _parse_iso(latest_chk.get("created_at")) or _parse_iso(candidate.get("created_at"))
         return "pending_payment", ref_dt
@@ -336,11 +347,19 @@ def format_onboarding_reminder_message(
 
     if stage == "pending_payment":
         chk_plan = str(latest_chk.get("plan_code") or "")
-        started_note = (
-            "We noticed you started checkout for your AlphaSniper subscription before completing payment."
-            if chk_plan else
-            "Your AlphaSniper portal account is registered, and your subscription isn't active yet."
-        )
+        is_expired_return = (ent.get("status") == "expired")
+        has_verified_acc = any(a.get("last_test_status") == "ok" for a in accounts)
+        if is_expired_return and has_verified_acc:
+            started_note = (
+                "We noticed you visited the renewal page — your Shark Exchange API key is already connected &amp; verified. "
+                "Complete renewal anytime to resume automated trading immediately with zero re-setup."
+            )
+        elif is_expired_return:
+            started_note = "We noticed you opened the portal to renew your plan before completing payment."
+        elif chk_plan:
+            started_note = "We noticed you started checkout for your AlphaSniper subscription before completing payment."
+        else:
+            started_note = "Your AlphaSniper portal account is registered, and your subscription isn't active yet."
         return (
             f"👋 <b>{prefix}Complete Your AlphaSniper Onboarding</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"

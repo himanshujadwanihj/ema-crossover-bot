@@ -364,12 +364,27 @@ async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
     is_auto = bool(meta.get("autotrade"))
     base_url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     portal_url = f"{base_url}/portal?payment=success" if base_url else "/portal"
-    next_msg = (
-        f"🔗 <b>Next Step (Automatic Setup):</b>\n"
-        f"Open {portal_url} — your Shark Exchange API setup screen unlocks automatically so 10x / 4% auto-trading starts right away!"
-        if is_auto
-        else f"📡 <b>Signals Active:</b>\nOpen @Alpha_Crypto_SignalBot and tap /filter to customize your pairs & alerts ({portal_url})."
-    )
+    if is_auto:
+        accs = db.get_user_exchange_accounts(int(user_id), include_secrets=False)
+        has_ok_acc = any(a.get("last_test_status") == "ok" and a.get("bot_enabled") for a in accs)
+        if has_ok_acc:
+            next_msg = (
+                f"🚀 <b>Auto-Trading Resumed Immediately!</b>\n"
+                f"Your existing Shark Exchange API key is already connected &amp; verified — no re-setup needed.\n"
+                f"📊 Live portfolio &amp; positions: {portal_url}"
+            )
+        elif accs:
+            next_msg = (
+                f"🔌 <b>Next Step (1 Click):</b>\n"
+                f"Your Shark Exchange key is saved — open {portal_url} (Setup tab) to resume or test connection!"
+            )
+        else:
+            next_msg = (
+                f"🔗 <b>Next Step (Automatic Setup):</b>\n"
+                f"Open {portal_url} — your Shark Exchange API setup screen unlocks automatically so 10x / 4% auto-trading starts right away!"
+            )
+    else:
+        next_msg = f"📡 <b>Signals Active:</b>\nOpen @Alpha_Crypto_SignalBot and tap /filter to customize your pairs & alerts ({portal_url})."
     msg = (
         f"✅ <b>PAYMENT VERIFIED — PLAN ACTIVATED!</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"

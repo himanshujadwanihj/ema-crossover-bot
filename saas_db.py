@@ -756,7 +756,13 @@ class SaaSStore:
             base_dt = now_dt
             if existing and existing.get("status") in ("active", "trialing") and status == "active":
                 prev_end = _parse_iso(existing.get("valid_until"))
-                if prev_end and prev_end > now_dt and existing.get("plan_code") == plan_code:
+                prev_code = str(existing.get("plan_code") or "")
+                same_plan = prev_code == plan_code
+                both_autotrade = (
+                    bool(PLAN_ENTITLEMENTS.get(prev_code, {}).get("autotrade"))
+                    and bool(plan_meta.get("autotrade"))
+                )
+                if prev_end and prev_end > now_dt and (same_plan or both_autotrade):
                     base_dt = prev_end
             vu_iso = (base_dt + timedelta(days=days)).isoformat()
 

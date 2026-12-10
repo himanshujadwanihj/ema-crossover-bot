@@ -1205,6 +1205,8 @@
       const step = ov.next_step || 'select_plan';
       const isPaid = Boolean((ent.has_autotrade || ent.has_signals) && ent.status === 'active');
       const isReady = step === 'ready_trading' || step === 'ready_signals';
+      const hasVerifiedAcc = (ov.accounts || []).some(a => a.last_test_status === 'ok');
+      const isExpired = ent.status === 'expired';
       box.classList.toggle('hidden', isReady);
       if (isReady) return;
 
@@ -1219,7 +1221,7 @@
       const todoCls = 'rounded-lg p-2 bg-slate-900 border border-slate-800 text-slate-400';
 
       s1.className = isPaid ? doneCls : activeCls;
-      s1.textContent = isPaid ? '✅ 1. Plan Paid & Active' : '1. Choose & Pay Plan';
+      s1.textContent = isPaid ? '✅ 1. Plan Paid & Active' : (isExpired ? '🔄 1. Renew Plan Below' : '1. Choose & Pay Plan');
 
       if (ent.has_autotrade && ent.status === 'active') {
         s2.className = activeCls;
@@ -1235,12 +1237,21 @@
         s3.textContent = '3. Pro Signals Active';
         headline.textContent = '✅ Signals Plan Active! Link your Telegram Chat ID below to receive alerts';
         badge.textContent = 'STEP 2 OF 3';
+      } else if (isExpired && hasVerifiedAcc) {
+        s2.className = doneCls;
+        s2.textContent = '✅ 2. Shark API Already Verified';
+        s3.className = todoCls;
+        s3.textContent = '3. Auto-Trading Resumes Instantly';
+        headline.textContent = '🔄 Plan Expired — Renew Below to Resume Auto-Trading Immediately (API Already Connected)';
+        badge.textContent = 'RENEW TO RESUME';
       } else {
         s2.className = todoCls;
         s2.textContent = '2. Connect Shark Key / Telegram';
         s3.className = todoCls;
         s3.textContent = '3. Live Trading & Signals';
-        headline.textContent = '🚀 Complete Plan Payment to Unlock Automated Setup';
+        headline.textContent = isExpired
+          ? '🔄 Subscription Expired — Pick a Plan Below to Reactivate Immediately'
+          : '🚀 Complete Plan Payment to Unlock Automated Setup';
         badge.textContent = 'STEP 1 OF 3';
       }
     }
@@ -1552,6 +1563,8 @@
     function buildPlanCardHtml(k, p, opts = {}) {
       const isPublic = Boolean(opts.publicMode);
       const isCurrent = Boolean(opts.isCurrent);
+      const isExpired = Boolean(opts.isExpired);
+      const curDaysLeft = Number(opts.daysLeft || 0);
       const badgeTxt = PLAN_SAVINGS_BADGES[k];
       const est = (!isPublic && appliedCoupon && appliedCoupon.estimates) ? appliedCoupon.estimates[k] : null;
       const hasDiscount = Boolean(est && est.valid && est.discount_inr > 0);
@@ -1563,14 +1576,18 @@
       const priceHtml = hasDiscount
         ? `<div class="text-2xl font-black text-emerald-400 mt-2"><span class="line-through text-base text-slate-500 font-semibold mr-2">₹${origPrice.toLocaleString('en-IN')}</span>${finalPrice === 0 ? 'FREE (₹0)' : ('₹' + finalPrice.toLocaleString('en-IN'))} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>`
         : `<div class="text-2xl font-black text-emerald-400 mt-2">₹${origPrice.toLocaleString('en-IN')} <span class="text-xs font-normal text-slate-400">/ ${p.duration_days}d (INR)</span></div>`;
-      const payLabel = isCurrent
-        ? 'Active Plan'
-        : (finalPrice === 0 ? `Activate Free with ${escHtml(est.code)} 🎁` : `Pay ₹${finalPrice.toLocaleString('en-IN')} (Razorpay UPI / Card)`);
+      const payLabel = finalPrice === 0
+        ? `Activate Free with ${escHtml(est.code)} 🎁`
+        : (isCurrent
+          ? `Extend +${p.duration_days}d (Active: ${curDaysLeft}d left) — ₹${finalPrice.toLocaleString('en-IN')}`
+          : (isExpired
+            ? `Renew Plan — ₹${finalPrice.toLocaleString('en-IN')} (UPI / Card)`
+            : `Pay ₹${finalPrice.toLocaleString('en-IN')} (Razorpay UPI / Card)`));
       const actionHtml = isPublic
         ? `<button type="button" onclick="choosePublicPlan('${k}')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${k === 'autotrade_monthly' ? 'bg-sky-500 hover:bg-sky-400 text-white' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'}">Choose ${escHtml(p.name.split(' (')[0])} →</button>
            <div class="text-[11px] text-center text-slate-400">Razorpay India • UPI / Cards / NetBanking</div>`
-        : `<button ${isCurrent ? 'disabled' : ''} onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${isCurrent ? 'bg-emerald-500/20 text-emerald-300' : (finalPrice === 0 ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950' : 'bg-sky-500 hover:bg-sky-400 text-white')}">${payLabel}</button>
-           <div class="text-[11px] text-center text-slate-400">${finalPrice === 0 ? 'Instant Activation • Zero Payment Required' : 'UPI • Debit/Credit Card • NetBanking (INR)'}</div>`;
+        : `<button onclick="startCheckout('${k}', 'razorpay')" class="w-full py-2.5 rounded-xl text-xs font-extrabold ${isCurrent ? 'bg-emerald-600/30 hover:bg-emerald-600/50 border border-emerald-500/40 text-emerald-200' : (finalPrice === 0 ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950' : 'bg-sky-500 hover:bg-sky-400 text-white')}">${payLabel}</button>
+           <div class="text-[11px] text-center text-slate-400">${finalPrice === 0 ? 'Instant Activation • Zero Payment Required' : (isCurrent ? 'Remaining days are preserved & extended automatically' : 'UPI • Debit/Credit Card • NetBanking (INR)')}</div>`;
       return `
         <div class="glass rounded-2xl p-5 flex flex-col justify-between space-y-4 ${k === 'autotrade_monthly' ? 'border-sky-500/60' : (k === 'autotrade_quarterly' ? 'border-emerald-500/50' : '')}">
           <div>
@@ -1604,7 +1621,8 @@
         const p = plansCatalog[k];
         if (!p) return '';
         const isCurrent = curEnt.plan_code === k && curEnt.status === 'active';
-        return buildPlanCardHtml(k, p, { publicMode: false, isCurrent });
+        const isExpired = curEnt.plan_code === k && curEnt.status === 'expired';
+        return buildPlanCardHtml(k, p, { publicMode: false, isCurrent, isExpired, daysLeft: curEnt.days_left || 0 });
       }).join('');
     }
 
@@ -1749,7 +1767,10 @@
             }
             pendingCheckoutRef = '';
             clearAppliedCoupon();
-            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code> — Opening your access...`);
+            const readyNote = verData.next_step === 'ready_trading'
+              ? 'Your existing Shark Exchange API key is already verified — Auto-Trading resumed automatically!'
+              : 'Opening your access...';
+            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code> — ${readyNote}`);
             window.__initialTabChosen = false;
             await bootPortal();
             navigateAfterPayment(verData.next_step);
