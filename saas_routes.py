@@ -1520,6 +1520,35 @@ async def api_admin_coupons_toggle(request: web.Request) -> web.Response:
     return json_ok({"coupon": cpn}, request=request)
 
 
+async def api_admin_coupons_update(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    cid_raw = request.match_info.get("id", "")
+    if not cid_raw.isdigit():
+        return json_err("Invalid coupon id.", status=400, request=request)
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+    db = get_saas_db()
+    try:
+        cpn = db.update_coupon(
+            int(cid_raw),
+            max_uses=body.get("max_uses"),
+            used_count=body.get("used_count"),
+            per_user_limit=body.get("per_user_limit"),
+            is_active=body.get("is_active") if "is_active" in body else None,
+            note=body.get("note") if "note" in body else None,
+        )
+    except (ValueError, TypeError) as ve:
+        return json_err(str(ve), status=400, request=request)
+    if not cpn:
+        return json_err("Coupon not found.", status=404, request=request)
+    if admin_user and admin_user.get("id"):
+        db.log_audit(admin_user["id"], "coupon", "updated", f"Updated coupon {cpn['code']} (used={cpn['used_count']}/{cpn['max_uses']})")
+    return json_ok({"coupon": cpn}, request=request)
+
+
 async def api_admin_coupons_delete(request: web.Request) -> web.Response:
     _, err_resp = require_admin(request)
     if err_resp is not None:
@@ -2002,6 +2031,8 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/admin/users/{id}/reset-password", api_admin_reset_user_password)
     app.router.add_get("/api/admin/coupons", api_admin_coupons_list)
     app.router.add_post("/api/admin/coupons", api_admin_coupons_create)
+    app.router.add_put("/api/admin/coupons/{id}", api_admin_coupons_update)
+    app.router.add_patch("/api/admin/coupons/{id}", api_admin_coupons_update)
     app.router.add_post("/api/admin/coupons/{id}/toggle", api_admin_coupons_toggle)
     app.router.add_delete("/api/admin/coupons/{id}", api_admin_coupons_delete)
 

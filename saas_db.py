@@ -1527,6 +1527,48 @@ class SaaSStore:
             row = conn.execute("SELECT * FROM coupons WHERE id = ?", (int(coupon_id),)).fetchone()
             return self._hydrate_coupon(dict(row)) if row else None
 
+    def update_coupon(
+        self,
+        coupon_id: int,
+        *,
+        max_uses: Optional[int] = None,
+        used_count: Optional[int] = None,
+        per_user_limit: Optional[int] = None,
+        is_active: Optional[bool] = None,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update coupon limits, usage counter, status, or note cleanly."""
+        sets = []
+        vals: List[Any] = []
+        if max_uses is not None:
+            sets.append("max_uses = ?")
+            vals.append(max(0, int(max_uses)))
+        if used_count is not None:
+            sets.append("used_count = ?")
+            vals.append(max(0, int(used_count)))
+        if per_user_limit is not None:
+            sets.append("per_user_limit = ?")
+            vals.append(max(0, int(per_user_limit)))
+        if is_active is not None:
+            sets.append("is_active = ?")
+            vals.append(1 if is_active else 0)
+        if note is not None:
+            sets.append("note = ?")
+            vals.append(str(note)[:200])
+        if not sets:
+            with self._lock, self._connect() as conn:
+                row = conn.execute("SELECT * FROM coupons WHERE id = ?", (int(coupon_id),)).fetchone()
+                return self._hydrate_coupon(dict(row)) if row else None
+        sets.append("updated_at = ?")
+        vals.append(_utc_now_iso())
+        vals.append(int(coupon_id))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE coupons SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM coupons WHERE id = ?", (int(coupon_id),)).fetchone()
+            return self._hydrate_coupon(dict(row)) if row else None
+
     def delete_coupon(self, coupon_id: int) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM coupons WHERE id = ?", (int(coupon_id),))

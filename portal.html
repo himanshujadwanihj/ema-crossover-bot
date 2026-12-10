@@ -2390,6 +2390,7 @@
             <td><div>${stBadge} <span class="text-[10px] text-slate-400 ml-1">${escHtml(expStr)}</span></div><div class="text-[10px] text-slate-500">${escHtml(c.note || '')}</div></td>
             <td class="space-x-1 whitespace-nowrap">
               <button type="button" onclick="copyCouponInvite('${escHtml(c.code)}')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300">📋 Link</button>
+              <button type="button" onclick="editAdminCouponLimit(${c.id}, '${escHtml(c.code)}', ${c.max_uses || 0})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">✏️ Limit</button>
               <button type="button" onclick="toggleAdminCoupon(${c.id}, ${!c.is_active})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300">${c.is_active ? '⏸ Pause' : '▶ Enable'}</button>
               <button type="button" onclick="deleteAdminCoupon(${c.id}, '${escHtml(c.code)}')" class="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300">🗑</button>
             </td>
@@ -2432,6 +2433,26 @@
       } else {
         prompt(`Copy invite link for ${code}:`, url);
       }
+    }
+
+    async function editAdminCouponLimit(couponId, code, currentMax) {
+      const raw = prompt(`Set max uses limit for ${code} (0 = unlimited):`, String(currentMax || 0));
+      if (raw === null) return;
+      const maxUses = parseInt(raw.trim(), 10);
+      if (Number.isNaN(maxUses) || maxUses < 0) {
+        alert('Enter a valid non-negative integer for max uses.');
+        return;
+      }
+      const res = await apiFetch(`/api/admin/coupons/${couponId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ max_uses: maxUses }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        alert(d.error || 'Failed to update coupon limit.');
+        return;
+      }
+      await loadAdminOverview();
     }
 
     async function toggleAdminCoupon(couponId, activeVal) {

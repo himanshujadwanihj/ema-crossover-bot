@@ -475,7 +475,21 @@ async def create_razorpay_order(
             final_inr = int(ev.get("final_inr", max(0, base_inr - discount_inr)))
             resolved_coupon = str(ev.get("code") or "")
         if final_inr <= 0:
-            ref_id = f"cpn_{int(user_id)}_{int(time.time())}"
+            ref_id = f"cpn_{resolved_coupon or 'free'}_{int(user_id)}_{int(time.time() * 1000)}"
+            if resolved_coupon:
+                claimed = db.claim_coupon_redemption(resolved_coupon, int(user_id), plan_clean, reference_id=ref_id)
+                if not claimed:
+                    return 400, {"ok": False, "error": "Coupon could not be redeemed (usage limit reached or already used)."}
+                db.record_payment_event_if_new(
+                    provider="coupon",
+                    event_id=ref_id,
+                    status="coupon.redeemed_100pct",
+                    user_id=int(user_id),
+                    plan_code=plan_clean,
+                    amount_minor=0,
+                    currency=curr,
+                    raw_payload=json.dumps({"coupon_code": resolved_coupon, "original_inr": base_inr, "discount_inr": discount_inr}),
+                )
             activate_subscription_for_payment(
                 user_id=int(user_id),
                 plan_code=plan_clean,
@@ -485,7 +499,7 @@ async def create_razorpay_order(
                 amount_minor=0,
                 currency=curr,
                 coupon_code=resolved_coupon,
-                source="coupon_100",
+                source=f"coupon:{resolved_coupon or 'free'}",
             )
             await notify_plan_activated_telegram(int(user_id), plan_clean)
             return 200, {

@@ -4607,7 +4607,7 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(json.loads(r_dup.text)["status"], "already_activated")
                         self.assertEqual(mock_tg.await_count, 1)
 
-                        # 100% coupon in /api/create-order activates immediately without calling Orders SDK
+                        # 100% coupon in /api/create-order activates immediately without calling Orders SDK and increments used_count
                         with patch("billing._sdk_create_order_sync") as mock_sdk_never:
                             req_free = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
                             req_free.json = AsyncMock(return_value={"plan_code": "signals_monthly", "coupon_code": "FREE100"})
@@ -4617,6 +4617,26 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(d_free["activated_immediately"])
                             self.assertEqual(d_free["amount"], 0)
                             mock_sdk_never.assert_not_called()
+                            free_cpn = next(c for c in store.list_coupons() if c["code"] == "FREE100")
+                            self.assertEqual(free_cpn["used_count"], 1)
+
+                            # Repeat redemption by same user hits per_user_limit=1 and is blocked
+                            req_free_dup = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                            req_free_dup.json = AsyncMock(return_value={"plan_code": "signals_monthly", "coupon_code": "FREE100"})
+                            r_free_dup = await saas_routes.api_create_order(req_free_dup)
+                            self.assertEqual(r_free_dup.status, 400)
+
+                            # Admin coupon limit update works cleanly
+                            adm = store.ensure_admin_user("adm_cpn@test.local", "AdminPass123!")
+                            tok_adm = create_access_token(adm["id"], role="admin")
+                            req_upd = make_mocked_request("PUT", f"/api/admin/coupons/{free_cpn['id']}", headers={"Authorization": f"Bearer {tok_adm}"})
+                            req_upd.match_info["id"] = str(free_cpn["id"])
+                            req_upd.json = AsyncMock(return_value={"max_uses": 8, "used_count": 2})
+                            r_upd = await saas_routes.api_admin_coupons_update(req_upd)
+                            self.assertEqual(r_upd.status, 200)
+                            upd_cpn = json.loads(r_upd.text)["coupon"]
+                            self.assertEqual(upd_cpn["max_uses"], 8)
+                            self.assertEqual(upd_cpn["used_count"], 2)
 
                     # order.paid webhook event is recognized cleanly
                     user2 = store.create_user("rzp_wh@test.local", "BuyerPass123!", full_name="WH Buyer")
