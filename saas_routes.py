@@ -535,6 +535,15 @@ def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]
     auto_trading_ok = os.getenv("AUTO_TRADING_ENABLED", "true").lower() in ("true", "1", "yes")
     upi_id = str(caps.get("upi_id") or os.getenv("MERCHANT_UPI_ID", "")).strip()
     custom_upi_ok = bool(upi_id and upi_id.lower() != "alphasniper@upi")
+    free_cpns = [
+        str(c.get("code") or "")
+        for c in get_saas_db().list_coupons(include_inactive=False)
+        if c.get("is_active")
+        and not c.get("is_expired")
+        and not c.get("is_exhausted")
+        and str(c.get("discount_type") or "") == "percent"
+        and float(c.get("discount_value") or 0) >= 100.0
+    ]
     checks = [
         {"key": "persistent_db", "label": "Persistent SQLite Volume (/data)", "ok": persistent_db, "detail": db_path},
         {"key": "vault_encryption", "label": "API Key Vault Encryption", "ok": vault_ok, "detail": "Fernet AES-256 active" if vault_ok else "Using dev fallback key"},
@@ -545,6 +554,7 @@ def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]
         {"key": "razorpay_auto", "label": "Razorpay Instant Checkout & Webhook", "ok": bool(razorpay_keys_ok and razorpay_webhook_ok), "detail": "Live UPI/Cards/Webhook active" if (razorpay_keys_ok and razorpay_webhook_ok) else ("Keys set; add RAZORPAY_WEBHOOK_SECRET" if razorpay_keys_ok else "Manual UPI / Coupon active (add RAZORPAY_KEY_ID + SECRET + WEBHOOK_SECRET for instant auto-pay)")},
         {"key": "manual_upi", "label": "Checkout Mode", "ok": True, "detail": "Automated Razorpay Checkout active (no manual UPI send needed)"} if razorpay_keys_ok else {"key": "manual_upi", "label": "Direct UPI Fallback ID", "ok": custom_upi_ok, "detail": upi_id or "Not configured (add MERCHANT_UPI_ID)"},
         {"key": "email_otp", "label": "Email Password-Reset OTP", "ok": email_otp_ok, "detail": "SMTP / Resend active" if email_otp_ok else "Add RESEND_API_KEY or SMTP_* (Telegram OTP fallback active)"},
+        {"key": "promo_safety", "label": "100% Free Promo Check", "ok": not bool(free_cpns), "detail": f"Active 100% OFF code(s): {', '.join(free_cpns)} — pause in Coupon Manager before launch" if free_cpns else "No public 100% free promo active"},
     ]
     return {"checks": checks, "core_trading_ready": bool(persistent_db and vault_ok and static_ip and proxy_ok and auto_trading_ok and admin_secret_ok and live_worker_url_ok and worker_metrics.get("running"))}
 
@@ -1823,7 +1833,7 @@ def _render_legal_page(path: str) -> web.Response:
     canon = "/refund-policy" if path == "/refund" else path
     title, raw_body = _LEGAL_SECTIONS.get(canon, _LEGAL_SECTIONS["/terms"])
     biz = html.escape((os.getenv("BUSINESS_NAME") or "AlphaSniper Software").strip())
-    email = html.escape((os.getenv("SUPPORT_EMAIL") or os.getenv("ADMIN_EMAIL") or "support@alphasniper.app").strip())
+    email = html.escape((os.getenv("SUPPORT_EMAIL") or "support@alphasniper.app").strip())
     phone_raw = (os.getenv("SUPPORT_PHONE") or "+91 8006223423").strip()
     phone_digits = re.sub(r"\D+", "", phone_raw)
     if len(phone_digits) == 10:

@@ -863,6 +863,15 @@
     const urlCouponParam = (new URLSearchParams(window.location.search).get('coupon') || '').trim().toUpperCase();
     const urlNextParam = (new URLSearchParams(window.location.search).get('next') || '').trim();
 
+    function escJsAttr(v) {
+      return escHtml(
+        String(v == null ? '' : v)
+          .replace(/\\/g, '\\\\')
+          .replace(/'/g, "\\'")
+          .replace(/\r?\n/g, ' ')
+      );
+    }
+
     function escHtml(v) {
       return String(v == null ? '' : v)
         .replace(/&/g, '&amp;')
@@ -2125,7 +2134,7 @@
             <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(wa.bank_withdrawn_inr)}</td>
             <td class="font-mono font-bold ${profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtAdminInr(profit, true)} (${Number(wa.roi_pct || 0).toFixed(2)}%)</td>
             <td class="space-x-1 whitespace-nowrap">
-              <button type="button" onclick="openAdminLedgerEditor('worker', '${escHtml(wa.worker_id)}', '${escHtml(wa.name)}', ${Number(wa.initial_capital_inr || 50000)}, ${Number(wa.bank_withdrawn_inr || 0)})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
+              <button type="button" onclick="openAdminLedgerEditor('worker', '${escJsAttr(wa.worker_id)}', '${escJsAttr(wa.name)}', ${Number(wa.initial_capital_inr || 50000)}, ${Number(wa.bank_withdrawn_inr || 0)})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
               <a href="/audit?account=${encodeURIComponent(wa.worker_id)}" class="inline-block px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-bold">📊 Audit</a>
               ${String(wa.worker_id) === '2' ? '<a href="/anuj" class="inline-block px-2 py-1 rounded bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 font-bold">👤 /anuj</a>' : ''}
             </td>
@@ -2154,7 +2163,7 @@
               <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(bank)}</td>
               <td class="font-mono font-bold ${(estNet || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${estNet === null ? 'Sync pending' : fmtAdminInr(estNet, true)}</td>
               <td class="space-x-1 whitespace-nowrap">
-                <button type="button" onclick="openAdminLedgerEditor('saas', '${a.id}', '${escHtml((u.full_name || u.email || 'SaaS User') + ' • ' + (a.label || 'Shark'))}', ${init}, ${bank})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
+                <button type="button" onclick="openAdminLedgerEditor('saas', '${a.id}', '${escJsAttr((u.full_name || u.email || 'SaaS User') + ' • ' + (a.label || 'Shark'))}', ${init}, ${bank})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
               </td>
             </tr>
           `);
