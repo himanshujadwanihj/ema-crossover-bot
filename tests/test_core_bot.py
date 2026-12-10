@@ -4429,5 +4429,196 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             tb.BATCH_CROSSOVERS[:] = old_cross
 
 
+class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
+    async def test_create_order_verify_payment_and_error_handling(self):
+        import hashlib
+        import hmac
+        import json
+        import tempfile
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiohttp.test_utils import make_mocked_request
+        import billing
+        import saas_db as sdb
+        import saas_routes
+        from saas_security import create_access_token
+
+        fake_key_id = "rzp_test_dummy_key_123"
+        fake_secret = "dummy_secret_value_xyz"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = sdb.SaaSStore(db_path=os.path.join(tmp, "rzp_checkout.db"))
+            orig_singleton = sdb._saas_db_singleton
+            sdb._saas_db_singleton = store
+            try:
+                user = store.create_user("rzp_buyer@test.local", "BuyerPass123!", full_name="Rzp Buyer", telegram_chat_id="55443322")
+                tok = create_access_token(user["id"], role="customer")
+                store.create_coupon("HALF50", discount_type="percent", discount_value=50, applicable_plans="autotrade_monthly", max_uses=10)
+                store.create_coupon("FREE100", discount_type="percent", discount_value=100, applicable_plans="signals_monthly", max_uses=5)
+
+                # Unauthenticated -> 401
+                r_unauth = await saas_routes.api_create_order(make_mocked_request("POST", "/api/create-order"))
+                self.assertEqual(r_unauth.status, 401)
+
+                with patch.dict(os.environ, {"RAZORPAY_KEY_ID": fake_key_id, "RAZORPAY_KEY_SECRET": fake_secret}):
+                    caps = billing.get_billing_capabilities()
+                    self.assertTrue(caps["razorpay"])
+                    self.assertEqual(caps["key_id"], fake_key_id)
+                    self.assertNotIn(fake_secret, json.dumps(caps))
+
+                    # Minimum amount < 100 paise -> 400
+                    req_min = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                    req_min.json = AsyncMock(return_value={"amount": 50, "currency": "INR", "receipt": "rcpt_small"})
+                    r_min = await saas_routes.api_create_order(req_min)
+                    self.assertEqual(r_min.status, 400)
+
+                    # Razorpay auth failure -> 401
+                    class _FakeAuthErr(Exception):
+                        status_code = 401
+                    with patch("billing._sdk_create_order_sync", side_effect=_FakeAuthErr("Authentication failed")):
+                        req_401 = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                        req_401.json = AsyncMock(return_value={"amount": 180000, "currency": "INR", "receipt": "rcpt_auth"})
+                        r_401 = await saas_routes.api_create_order(req_401)
+                        self.assertEqual(r_401.status, 401)
+
+                    # Razorpay API failure -> 500
+                    with patch("billing._sdk_create_order_sync", side_effect=RuntimeError("Razorpay API gateway timeout")):
+                        req_500 = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                        req_500.json = AsyncMock(return_value={"amount": 180000, "currency": "INR", "receipt": "rcpt_500"})
+                        r_500 = await saas_routes.api_create_order(req_500)
+                        self.assertEqual(r_500.status, 500)
+
+                    # Valid order creation for autotrade_monthly + 50% coupon -> 90000 paise
+                    captured = {}
+                    def _mock_order_create(kid, sec, payload):
+                        captured["kid"] = kid
+                        captured["sec"] = sec
+                        captured["payload"] = payload
+                        return {
+                            "id": "order_TestStandard123",
+                            "amount": payload["amount"],
+                            "currency": payload["currency"],
+                            "receipt": payload["receipt"],
+                            "status": "created",
+                        }
+
+                    with patch("billing._sdk_create_order_sync", side_effect=_mock_order_create):
+                        req_ok = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                        req_ok.json = AsyncMock(return_value={"plan_code": "autotrade_monthly", "coupon_code": "HALF50"})
+                        r_ok = await saas_routes.api_create_order(req_ok)
+                    self.assertEqual(r_ok.status, 200)
+                    d_ok = json.loads(r_ok.text)
+                    self.assertEqual(d_ok["order_id"], "order_TestStandard123")
+                    self.assertEqual(d_ok["amount"], 90000)
+                    self.assertEqual(d_ok["currency"], "INR")
+                    self.assertEqual(d_ok["key_id"], fake_key_id)
+                    self.assertNotIn(fake_secret, r_ok.text)
+                    self.assertEqual(captured["payload"]["amount"], 90000)
+                    self.assertIsNotNone(store.get_checkout_session("order_TestStandard123"))
+
+                    # Verify payment missing fields -> 400
+                    req_missing = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                    req_missing.json = AsyncMock(return_value={"razorpay_order_id": "order_TestStandard123"})
+                    r_missing = await saas_routes.api_verify_payment(req_missing)
+                    self.assertEqual(r_missing.status, 400)
+
+                    # Verify payment bad signature -> 400 and NOT marked paid
+                    req_bad = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                    req_bad.json = AsyncMock(return_value={
+                        "razorpay_order_id": "order_TestStandard123",
+                        "razorpay_payment_id": "pay_Test999",
+                        "razorpay_signature": "bad_sig_hex",
+                    })
+                    r_bad = await saas_routes.api_verify_payment(req_bad)
+                    self.assertEqual(r_bad.status, 400)
+                    self.assertFalse(store.get_entitlements(user["id"])["has_autotrade"])
+                    self.assertEqual(store.get_checkout_session("order_TestStandard123")["status"], "pending")
+
+                    # Valid HMAC-SHA256(order_id|payment_id, KEY_SECRET) -> activates plan cleanly
+                    valid_sig = hmac.new(
+                        fake_secret.encode("utf-8"),
+                        b"order_TestStandard123|pay_Test999",
+                        hashlib.sha256,
+                    ).hexdigest()
+                    with patch("billing.notify_plan_activated_telegram", AsyncMock()) as mock_tg, \
+                         patch("executor.executor.reload_accounts") as mock_reload:
+                        req_ver = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                        req_ver.json = AsyncMock(return_value={
+                            "razorpay_order_id": "order_TestStandard123",
+                            "razorpay_payment_id": "pay_Test999",
+                            "razorpay_signature": valid_sig,
+                        })
+                        r_ver = await saas_routes.api_verify_payment(req_ver)
+                        self.assertEqual(r_ver.status, 200)
+                        d_ver = json.loads(r_ver.text)
+                        self.assertTrue(d_ver["verified"])
+                        self.assertEqual(d_ver["status"], "activated")
+                        self.assertTrue(d_ver["entitlements"]["has_autotrade"])
+                        self.assertEqual(store.get_checkout_session("order_TestStandard123")["status"], "paid")
+                        mock_tg.assert_awaited_once()
+                        mock_reload.assert_called_once()
+
+                        # Replaying identical verify payload stays idempotent (no duplicate activation or TG alert)
+                        req_dup = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok}"})
+                        req_dup.json = AsyncMock(return_value={
+                            "razorpay_order_id": "order_TestStandard123",
+                            "razorpay_payment_id": "pay_Test999",
+                            "razorpay_signature": valid_sig,
+                        })
+                        r_dup = await saas_routes.api_verify_payment(req_dup)
+                        self.assertEqual(r_dup.status, 200)
+                        self.assertEqual(json.loads(r_dup.text)["status"], "already_activated")
+                        self.assertEqual(mock_tg.await_count, 1)
+
+                        # 100% coupon in /api/create-order activates immediately without calling Orders SDK
+                        with patch("billing._sdk_create_order_sync") as mock_sdk_never:
+                            req_free = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok}"})
+                            req_free.json = AsyncMock(return_value={"plan_code": "signals_monthly", "coupon_code": "FREE100"})
+                            r_free = await saas_routes.api_create_order(req_free)
+                            self.assertEqual(r_free.status, 200)
+                            d_free = json.loads(r_free.text)
+                            self.assertTrue(d_free["activated_immediately"])
+                            self.assertEqual(d_free["amount"], 0)
+                            mock_sdk_never.assert_not_called()
+
+                    # order.paid webhook event is recognized cleanly
+                    user2 = store.create_user("rzp_wh@test.local", "BuyerPass123!", full_name="WH Buyer")
+                    wh_secret = "wh_sec_test_123"
+                    wh_payload = json.dumps({
+                        "event": "order.paid",
+                        "id": "evt_ord_paid_1",
+                        "payload": {
+                            "order": {
+                                "entity": {
+                                    "id": "order_WH_001",
+                                    "amount": 180000,
+                                    "currency": "INR",
+                                    "notes": {"user_id": str(user2["id"]), "plan_code": "autotrade_monthly"},
+                                }
+                            }
+                        },
+                    }).encode("utf-8")
+                    wh_sig = hmac.new(wh_secret.encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
+                    with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": wh_secret}):
+                        wh_status, wh_res = billing.process_webhook_event("razorpay", {"X-Razorpay-Signature": wh_sig}, wh_payload)
+                        self.assertEqual(wh_status, 200)
+                        self.assertEqual(wh_res["status"], "activated")
+                        self.assertTrue(store.get_entitlements(user2["id"])["has_autotrade"])
+
+                # Verify portal.html has Checkout JS + handlers and never leaks KEY_SECRET
+                portal_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "portal.html")
+                portal_html = open(portal_path, "r", encoding="utf-8").read()
+                self.assertIn("https://checkout.razorpay.com/v1/checkout.js", portal_html)
+                self.assertIn("/api/create-order", portal_html)
+                self.assertIn("/api/verify-payment", portal_html)
+                self.assertIn("payment.failed", portal_html)
+                self.assertIn("ondismiss", portal_html)
+                self.assertNotIn("RAZORPAY_KEY_SECRET", portal_html)
+                env_secret = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
+                if env_secret:
+                    self.assertNotIn(env_secret, portal_html)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

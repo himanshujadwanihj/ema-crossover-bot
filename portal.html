@@ -10,6 +10,7 @@
     .glass { background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(12px); border: 1px solid rgba(51, 65, 85, 0.65); }
     .tab-btn.active { background: #0ea5e9; color: #fff; }
   </style>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 </head>
 <body class="min-h-screen pb-16">
   <!-- HEADER -->
@@ -1618,8 +1619,115 @@
       renderPlans(window.currentEntitlements);
     }
 
+    function showBillingMsg(html, isErr = false) {
+      const msgEl = document.getElementById('billing-msg');
+      if (!msgEl) return;
+      msgEl.className = isErr
+        ? 'glass rounded-xl p-4 text-xs text-rose-300 border border-rose-500/40'
+        : 'glass rounded-xl p-4 text-xs text-sky-300 border border-sky-500/30';
+      msgEl.classList.remove('hidden');
+      msgEl.innerHTML = html;
+    }
+
+    async function startRazorpayStandardCheckout(planCode, couponCode) {
+      showBillingMsg('⏳ Creating secure Razorpay order...');
+      let orderRes;
+      let od = {};
+      try {
+        orderRes = await apiFetch('/api/create-order', {
+          method: 'POST',
+          body: JSON.stringify({ plan_code: planCode, coupon_code: couponCode }),
+        });
+        od = await orderRes.json().catch(() => ({}));
+      } catch (e) {
+        showBillingMsg(`❌ Network error creating Razorpay order: ${escHtml(e.message || String(e))}`, true);
+        return 'handled';
+      }
+
+      if (!orderRes.ok) {
+        if (od && od.code === 'razorpay_auth_missing') {
+          return 'fallback_legacy';
+        }
+        showBillingMsg(`❌ ${(od && escHtml(od.error)) || 'Could not initiate Razorpay order.'}`, true);
+        return 'handled';
+      }
+
+      if (od.activated_immediately) {
+        clearAppliedCoupon();
+        const planTitle = (plansCatalog[planCode] && plansCatalog[planCode].name) || planCode;
+        showBillingMsg(`🎉 <b>${escHtml(planTitle)} Activated Free!</b> Coupon <b>${escHtml(od.coupon_code || couponCode)}</b> applied.`);
+        await bootPortal();
+        if (od.next_step === 'setup') showTab('setup');
+        return 'handled';
+      }
+
+      if (typeof window.Razorpay !== 'function') {
+        showBillingMsg('❌ Razorpay Checkout SDK failed to load. Please disable adblockers or refresh and try again.', true);
+        return 'handled';
+      }
+
+      const planMeta = plansCatalog[planCode] || {};
+      const options = {
+        key: od.key_id || (billingCaps && billingCaps.key_id) || '',
+        amount: od.amount,
+        currency: od.currency || 'INR',
+        name: 'AlphaSniper',
+        description: planMeta.name || planCode,
+        order_id: od.order_id || od.id,
+        prefill: {
+          name: (currentUser && (currentUser.full_name || currentUser.name)) || '',
+          email: (currentUser && currentUser.email) || '',
+        },
+        theme: { color: '#0ea5e9' },
+        handler: async function (rzpResp) {
+          showBillingMsg('🔐 Verifying Razorpay payment signature...');
+          try {
+            const verRes = await apiFetch('/api/verify-payment', {
+              method: 'POST',
+              body: JSON.stringify({
+                razorpay_payment_id: rzpResp.razorpay_payment_id,
+                razorpay_order_id: rzpResp.razorpay_order_id,
+                razorpay_signature: rzpResp.razorpay_signature,
+                plan_code: planCode,
+                coupon_code: couponCode,
+              }),
+            });
+            const verData = await verRes.json().catch(() => ({}));
+            if (!verRes.ok || !verData || !verData.verified) {
+              showBillingMsg(`❌ Payment verification failed: ${(verData && escHtml(verData.error)) || 'Signature mismatch.'}`, true);
+              return;
+            }
+            clearAppliedCoupon();
+            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code>`);
+            await bootPortal();
+            if (verData.next_step === 'setup') showTab('setup');
+          } catch (eVer) {
+            showBillingMsg(`❌ Error verifying payment: ${escHtml(eVer.message || String(eVer))}`, true);
+          }
+        },
+        modal: {
+          ondismiss: function () {
+            showBillingMsg('⚠️ Payment cancelled by user. You can retry checkout whenever ready.', true);
+          },
+        },
+      };
+
+      const rzp = new window.Razorpay(options);
+      rzp.on('payment.failed', function (resp) {
+        const errObj = (resp && resp.error) || {};
+        const desc = errObj.description || errObj.reason || 'Payment failed at Razorpay gateway.';
+        showBillingMsg(`❌ Payment Failed: ${escHtml(desc)}`, true);
+      });
+      rzp.open();
+      return 'handled';
+    }
+
     async function startCheckout(planCode, provider) {
       const couponCode = appliedCoupon ? appliedCoupon.code : '';
+      if ((!provider || provider === 'razorpay') && billingCaps && billingCaps.razorpay) {
+        const stdRes = await startRazorpayStandardCheckout(planCode, couponCode);
+        if (stdRes !== 'fallback_legacy') return;
+      }
       const res = await apiFetch('/api/billing/checkout', {
         method: 'POST',
         body: JSON.stringify({ plan_code: planCode, provider, coupon_code: couponCode }),

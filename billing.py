@@ -23,10 +23,24 @@ from saas_db import PLAN_ENTITLEMENTS, get_saas_db
 logger = logging.getLogger("billing")
 
 
+import asyncio
+import hashlib
+import hmac
+import uuid
+
+try:
+    import razorpay  # type: ignore
+except ImportError:
+    razorpay = None
+
+
 def get_billing_capabilities() -> Dict[str, Any]:
-    rzp_ready = bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET"))
+    rzp_key_id = (os.getenv("RAZORPAY_KEY_ID") or "").strip()
+    rzp_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
+    rzp_ready = bool(rzp_key_id and rzp_sec)
     return {
         "razorpay": rzp_ready,
+        "key_id": rzp_key_id if rzp_ready else "",
         "manual_upi": True,
         "upi_id": os.getenv("MERCHANT_UPI_ID", ""),
         "currency": "INR",
@@ -354,6 +368,267 @@ async def notify_plan_activated_telegram(user_id: int, plan_code: str) -> None:
         logger.debug(f"Could not send activation notice to {tg_cid}: {e_tg}")
 
 
+def verify_razorpay_checkout_signature(
+    order_id: str,
+    payment_id: str,
+    signature: str,
+    secret: Optional[str] = None,
+) -> bool:
+    """Verify Razorpay Standard Checkout HMAC-SHA256(order_id|payment_id, KEY_SECRET)."""
+    sec = (secret if secret is not None else (os.getenv("RAZORPAY_KEY_SECRET") or "")).strip()
+    oid = str(order_id or "").strip()
+    pid = str(payment_id or "").strip()
+    sig = str(signature or "").strip()
+    if not (sec and oid and pid and sig):
+        return False
+    expected = hmac.new(sec.encode("utf-8"), f"{oid}|{pid}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+
+def _is_razorpay_auth_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 401:
+        return True
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("authentication failed", "unauthorized", "invalid api key", "invalid key"))
+
+
+def _sdk_create_order_sync(key_id: str, key_sec: str, order_req: Dict[str, Any]) -> Dict[str, Any]:
+    if razorpay is None:
+        raise RuntimeError("razorpay SDK is not installed on the server.")
+    client = razorpay.Client(auth=(key_id, key_sec))
+    return client.order.create(data=order_req)
+
+
+async def create_razorpay_order(
+    user_id: int,
+    plan_code: str = "",
+    coupon_code: str = "",
+    amount_paise: Optional[int] = None,
+    currency: str = "INR",
+    receipt: str = "",
+    customer_email: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """
+    Create a Razorpay Order (POST /v1/orders) via official Razorpay SDK for Standard Web Checkout.
+    Supports authenticated plan/coupon pricing and explicit amount (>= 100 paise) validation.
+    """
+    db = get_saas_db()
+    plan_clean = str(plan_code or "").strip()
+    curr = str(currency or "INR").strip().upper() or "INR"
+    base_inr = 0
+    discount_inr = 0
+    final_inr = 0
+    resolved_coupon = ""
+    amt_paise = 0
+
+    if plan_clean:
+        plan = PLAN_ENTITLEMENTS.get(plan_clean)
+        if not plan or int(plan.get("price_inr", 0) or 0) <= 0:
+            return 400, {"ok": False, "error": f"Paid plan '{plan_clean}' not found."}
+        base_inr = int(plan["price_inr"])
+        final_inr = base_inr
+        if (coupon_code or "").strip():
+            ev = db.validate_coupon_for_user(coupon_code, int(user_id), plan_clean)
+            if not ev.get("valid"):
+                return 400, {"ok": False, "error": ev.get("error") or "Invalid or expired coupon code."}
+            discount_inr = int(ev.get("discount_inr", 0))
+            final_inr = int(ev.get("final_inr", max(0, base_inr - discount_inr)))
+            resolved_coupon = str(ev.get("code") or "")
+        if final_inr <= 0:
+            ref_id = f"cpn_{int(user_id)}_{int(time.time())}"
+            activate_subscription_for_payment(
+                user_id=int(user_id),
+                plan_code=plan_clean,
+                provider="coupon",
+                reference_id=ref_id,
+                event_id=ref_id,
+                amount_minor=0,
+                currency=curr,
+                coupon_code=resolved_coupon,
+                source="coupon_100",
+            )
+            await notify_plan_activated_telegram(int(user_id), plan_clean)
+            return 200, {
+                "ok": True,
+                "mode": "coupon_free",
+                "activated_immediately": True,
+                "plan_code": plan_clean,
+                "coupon_code": resolved_coupon,
+                "base_inr": base_inr,
+                "discount_inr": discount_inr,
+                "final_inr": 0,
+                "amount": 0,
+                "currency": curr,
+                "entitlements": db.get_entitlements(int(user_id)),
+            }
+        amt_paise = final_inr * 100
+        if amount_paise is not None and not isinstance(amount_paise, bool):
+            try:
+                if int(amount_paise) < 100:
+                    return 400, {"ok": False, "error": "Minimum order amount is 100 paise (INR 1.00)."}
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "Invalid order amount."}
+    else:
+        if amount_paise is None or isinstance(amount_paise, bool):
+            return 400, {"ok": False, "error": "Order amount (in paise) or plan_code is required."}
+        try:
+            amt_paise = int(amount_paise)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "Order amount must be an integer in paise."}
+        if amt_paise < 100:
+            return 400, {"ok": False, "error": "Minimum order amount is 100 paise (INR 1.00)."}
+        base_inr = amt_paise // 100
+        final_inr = base_inr
+
+    key_id = (os.getenv("RAZORPAY_KEY_ID") or "").strip()
+    key_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
+    if not key_id or not key_sec:
+        return 401, {"ok": False, "error": "Razorpay API credentials are not configured.", "code": "razorpay_auth_missing"}
+
+    rcpt = str(receipt or f"as_{int(user_id)}_{int(time.time())}_{uuid.uuid4().hex[:6]}").strip()[:40]
+    order_req: Dict[str, Any] = {
+        "amount": int(amt_paise),
+        "currency": curr,
+        "receipt": rcpt,
+        "payment_capture": 1,
+        "notes": {
+            "user_id": str(user_id),
+            "plan_code": plan_clean or "custom",
+            "coupon_code": resolved_coupon,
+            "email": str(customer_email or "")[:120],
+        },
+    }
+
+    try:
+        order_res = await asyncio.to_thread(_sdk_create_order_sync, key_id, key_sec, order_req)
+    except Exception as exc:
+        logger.warning(f"Razorpay order creation failed for user {user_id}: {exc}")
+        if _is_razorpay_auth_error(exc):
+            return 401, {"ok": False, "error": "Razorpay authentication failed.", "code": "razorpay_auth_error"}
+        return 500, {"ok": False, "error": f"Razorpay API error: {exc}", "code": "razorpay_api_error"}
+
+    if not isinstance(order_res, dict) or not order_res.get("id"):
+        return 500, {"ok": False, "error": "Razorpay Orders API returned an invalid response.", "code": "razorpay_api_error"}
+
+    order_id = str(order_res["id"]).strip()
+    persisted_plan = plan_clean or "autotrade_monthly"
+    db.create_checkout_session(
+        user_id=int(user_id),
+        plan_code=persisted_plan,
+        provider="razorpay",
+        reference_id=order_id,
+        checkout_url="",
+        amount_minor=int(order_res.get("amount", amt_paise)),
+        currency=str(order_res.get("currency", curr)),
+        coupon_code=resolved_coupon,
+        discount_inr=discount_inr,
+    )
+    db.log_audit(
+        int(user_id),
+        "billing",
+        "order_created",
+        f"Created Razorpay order {order_id} for {plan_clean or 'custom'} ({int(amt_paise)} {curr}).",
+    )
+    return 200, {
+        "ok": True,
+        "mode": "standard_checkout",
+        "order_id": order_id,
+        "id": order_id,
+        "amount": int(order_res.get("amount", amt_paise)),
+        "currency": str(order_res.get("currency", curr)),
+        "receipt": str(order_res.get("receipt", rcpt)),
+        "key_id": key_id,
+        "plan_code": plan_clean,
+        "base_inr": base_inr,
+        "discount_inr": discount_inr,
+        "final_inr": final_inr,
+        "coupon_code": resolved_coupon,
+        "status": str(order_res.get("status", "created")),
+    }
+
+
+async def verify_razorpay_payment_and_activate(
+    user_id: int,
+    razorpay_order_id: str,
+    razorpay_payment_id: str,
+    razorpay_signature: str,
+    plan_code: str = "",
+    coupon_code: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """Verify Razorpay Standard Checkout HMAC signature and activate user subscription idempotently."""
+    oid = str(razorpay_order_id or "").strip()
+    pid = str(razorpay_payment_id or "").strip()
+    sig = str(razorpay_signature or "").strip()
+    if not oid or not pid or not sig:
+        return 400, {
+            "ok": False,
+            "verified": False,
+            "error": "Missing required verification fields (razorpay_order_id, razorpay_payment_id, razorpay_signature).",
+        }
+
+    key_sec = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
+    if not key_sec:
+        return 500, {"ok": False, "verified": False, "error": "Razorpay API secret is not configured on server."}
+
+    db = get_saas_db()
+    if not verify_razorpay_checkout_signature(oid, pid, sig, secret=key_sec):
+        db.log_audit(
+            int(user_id),
+            "billing",
+            "signature_failed",
+            f"Razorpay payment signature verification failed for order {oid}, payment {pid}.",
+        )
+        return 400, {"ok": False, "verified": False, "error": "Invalid Razorpay payment signature."}
+
+    sess = db.get_checkout_session(oid)
+    if sess is not None and int(sess["user_id"]) != int(user_id):
+        return 403, {"ok": False, "verified": False, "error": "Order does not belong to the authenticated account."}
+
+    resolved_plan = str(plan_code or (sess.get("plan_code") if sess else "") or "autotrade_monthly").strip()
+    if resolved_plan not in PLAN_ENTITLEMENTS:
+        return 400, {"ok": False, "verified": False, "error": f"Unknown plan code '{resolved_plan}'."}
+
+    resolved_coupon = str(coupon_code or (sess.get("coupon_code") if sess else "") or "").strip()
+    default_minor = int(PLAN_ENTITLEMENTS[resolved_plan].get("price_inr", 0) or 0) * 100
+    amount_minor = int((sess.get("amount_minor") if sess else 0) or default_minor)
+    currency = str((sess.get("currency") if sess else "") or "INR")
+
+    db.record_payment_event_if_new(
+        provider="razorpay",
+        event_id=f"rzp_verify_{pid}",
+        status="verified",
+        user_id=int(user_id),
+        plan_code=resolved_plan,
+        amount_minor=amount_minor,
+        currency=currency,
+        raw_payload=json.dumps({"razorpay_order_id": oid, "razorpay_payment_id": pid}),
+    )
+    act = activate_subscription_for_payment(
+        user_id=int(user_id),
+        plan_code=resolved_plan,
+        provider="razorpay",
+        reference_id=oid,
+        event_id=pid,
+        amount_minor=amount_minor,
+        currency=currency,
+        coupon_code=resolved_coupon,
+        source="standard_checkout",
+    )
+    if act.get("status") == "activated":
+        await notify_plan_activated_telegram(int(user_id), resolved_plan)
+
+    return 200, {
+        "ok": True,
+        "verified": True,
+        "status": act.get("status", "activated"),
+        "order_id": oid,
+        "payment_id": pid,
+        "plan_code": resolved_plan,
+        "entitlements": db.get_entitlements(int(user_id)),
+    }
+
+
 async def verify_checkout_session_status(
     session: aiohttp.ClientSession,
     checkout_row: Dict[str, Any],
@@ -440,18 +715,19 @@ def process_webhook_event(
     event_name = str(payload.get("event") or payload.get("type") or "").lower()
     event_id = str(payload.get("id") or lower_headers.get("x-razorpay-event-id") or "")
     pl_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
+    ord_entity = payload.get("payload", {}).get("order", {}).get("entity", {})
     pay_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
     sub_entity = payload.get("payload", {}).get("subscription", {}).get("entity", {})
-    notes = pl_entity.get("notes") or pay_entity.get("notes") or sub_entity.get("notes") or {}
+    notes = pl_entity.get("notes") or ord_entity.get("notes") or pay_entity.get("notes") or sub_entity.get("notes") or {}
     if not event_id:
-        event_id = f"rzp_{event_name}_{pay_entity.get('id') or pl_entity.get('id') or sub_entity.get('id') or int(time.time())}"
+        event_id = f"rzp_{event_name}_{pay_entity.get('id') or ord_entity.get('id') or pl_entity.get('id') or sub_entity.get('id') or int(time.time())}"
     user_id = int(notes["user_id"]) if str(notes.get("user_id", "")).isdigit() else None
     plan_code = str(notes.get("plan_code") or "")
     amount_minor = int(pay_entity.get("amount") or pl_entity.get("amount_paid") or 0)
     currency = str(pay_entity.get("currency") or "INR").upper()
-    provider_sub_id = str(sub_entity.get("id") or pl_entity.get("id") or "")
+    provider_sub_id = str(sub_entity.get("id") or ord_entity.get("id") or pl_entity.get("id") or pay_entity.get("order_id") or "")
     provider_cust_id = str(pay_entity.get("email") or "")
-    is_activation = event_name in ("payment_link.paid", "payment.captured", "subscription.activated", "subscription.charged")
+    is_activation = event_name in ("payment_link.paid", "payment.captured", "order.paid", "subscription.activated", "subscription.charged")
     is_cancellation = event_name in ("subscription.cancelled", "subscription.halted", "payment.failed")
 
     db = get_saas_db()

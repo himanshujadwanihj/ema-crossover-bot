@@ -10,3 +10,4 @@ nest-asyncio>=1.6.0
 yfinance>=0.2.40
 cryptography>=42.0.0
 bcrypt>=4.1.0
+razorpay>=1.4.2

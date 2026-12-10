@@ -28,6 +28,8 @@ from exchange_adapter import SUPPORTED_EXCHANGES, create_exchange_adapter, get_c
 from billing import (
     get_billing_capabilities,
     create_checkout_link,
+    create_razorpay_order,
+    verify_razorpay_payment_and_activate,
     activate_subscription_for_payment,
     process_webhook_event,
     verify_checkout_session_status,
@@ -851,6 +853,65 @@ async def api_my_account_ledger_update(request: web.Request) -> web.Response:
     if err is not None:
         return err
     return await _handle_saas_ledger_calibration(acc_id, body, user["id"])
+
+
+async def api_create_order(request: web.Request) -> web.Response:
+    """Create a Razorpay Standard Web Checkout order (POST /api/create-order)."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+
+    raw_amount = body.get("amount", body.get("amount_paise"))
+    st, res = await create_razorpay_order(
+        user_id=user["id"],
+        plan_code=str(body.get("plan_code") or "").strip(),
+        coupon_code=str(body.get("coupon_code") or "").strip(),
+        amount_paise=raw_amount,
+        currency=str(body.get("currency") or "INR").strip(),
+        receipt=str(body.get("receipt") or "").strip(),
+        customer_email=str(user.get("email") or "").strip(),
+    )
+    if st >= 400:
+        extra = {k: v for k, v in res.items() if k != "error"}
+        return json_err(res.get("error", "Order creation failed."), status=st, extra=extra, request=request)
+
+    if res.get("activated_immediately"):
+        from executor import executor
+        executor.reload_accounts()
+        accounts = get_saas_db().get_user_exchange_accounts(user["id"], include_secrets=False)
+        res["next_step"] = _compute_next_onboarding_step(user, res["entitlements"], accounts)
+    return json_ok(res, status=st, request=request)
+
+
+async def api_verify_payment(request: web.Request) -> web.Response:
+    """Verify Razorpay Standard Checkout HMAC-SHA256 signature and activate plan (POST /api/verify-payment)."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    body, err = await _read_json_body(request)
+    if err is not None:
+        return err
+
+    st, res = await verify_razorpay_payment_and_activate(
+        user_id=user["id"],
+        razorpay_order_id=str(body.get("razorpay_order_id") or "").strip(),
+        razorpay_payment_id=str(body.get("razorpay_payment_id") or "").strip(),
+        razorpay_signature=str(body.get("razorpay_signature") or "").strip(),
+        plan_code=str(body.get("plan_code") or "").strip(),
+        coupon_code=str(body.get("coupon_code") or "").strip(),
+    )
+    if st >= 400:
+        extra = {k: v for k, v in res.items() if k != "error"}
+        return json_err(res.get("error", "Payment verification failed."), status=st, extra=extra, request=request)
+
+    from executor import executor
+    executor.reload_accounts()
+    accounts = get_saas_db().get_user_exchange_accounts(user["id"], include_secrets=False)
+    res["next_step"] = _compute_next_onboarding_step(user, res["entitlements"], accounts)
+    return json_ok(res, status=st, request=request)
 
 
 # ── Billing & Webhooks ─────────────────────────────────────────────────────────
@@ -1842,6 +1903,8 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/my/accounts/{id}/ledger", api_my_account_ledger_update)
 
     # Billing & Webhooks
+    app.router.add_post("/api/create-order", api_create_order)
+    app.router.add_post("/api/verify-payment", api_verify_payment)
     app.router.add_post("/api/billing/validate-coupon", api_billing_validate_coupon)
     app.router.add_post("/api/billing/checkout", api_billing_checkout)
     app.router.add_get("/api/billing/status", api_billing_status)
