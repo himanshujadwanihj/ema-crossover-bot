@@ -532,19 +532,21 @@ def _get_saas_system_readiness(worker_metrics: Dict[str, Any]) -> Dict[str, Any]
     razorpay_keys_ok = bool(caps.get("razorpay"))
     razorpay_webhook_ok = bool((os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip())
     email_otp_ok = _is_email_delivery_configured()
-    upi_id = str(caps.get("upi_id") or "").strip()
+    auto_trading_ok = os.getenv("AUTO_TRADING_ENABLED", "true").lower() in ("true", "1", "yes")
+    upi_id = str(caps.get("upi_id") or os.getenv("MERCHANT_UPI_ID", "")).strip()
     custom_upi_ok = bool(upi_id and upi_id.lower() != "alphasniper@upi")
     checks = [
         {"key": "persistent_db", "label": "Persistent SQLite Volume (/data)", "ok": persistent_db, "detail": db_path},
         {"key": "vault_encryption", "label": "API Key Vault Encryption", "ok": vault_ok, "detail": "Fernet AES-256 active" if vault_ok else "Using dev fallback key"},
         {"key": "static_ip_proxy", "label": "Dedicated Static Proxy IP", "ok": bool(static_ip and proxy_ok), "detail": f"{static_ip} (Proxy active)" if (static_ip and proxy_ok) else (static_ip or "Missing SHARK_PROXY_URL / STATIC_EGRESS_IP")},
+        {"key": "customer_autotrade", "label": "Customer SaaS Auto-Trading", "ok": auto_trading_ok, "detail": "AUTO_TRADING_ENABLED=true" if auto_trading_ok else "Set AUTO_TRADING_ENABLED=true"},
         {"key": "worker_bridge", "label": "Worker -> SaaS Execution Bridge", "ok": bool(admin_secret_ok and live_worker_url_ok and worker_metrics.get("running")), "detail": f"Queue={worker_metrics.get('queue_depth', 0)}, Batches={worker_metrics.get('processed_batches', 0)}, ShieldCycles={worker_metrics.get('shield_cycles', 0)}" if (admin_secret_ok and live_worker_url_ok) else "Set LIVE_WORKER_URL & ADMIN_API_SECRET"},
         {"key": "telegram_outbound", "label": "Customer Telegram OTP & Alerts (DM)", "ok": bool(filter_tg_ok or tg_ok), "detail": f"@Alpha_Crypto_SignalBot={'Ready' if filter_tg_ok else 'Missing'} | Main Bot={'Ready' if tg_ok else 'Optional'}"},
         {"key": "razorpay_auto", "label": "Razorpay Instant Checkout & Webhook", "ok": bool(razorpay_keys_ok and razorpay_webhook_ok), "detail": "Live UPI/Cards/Webhook active" if (razorpay_keys_ok and razorpay_webhook_ok) else ("Keys set; add RAZORPAY_WEBHOOK_SECRET" if razorpay_keys_ok else "Manual UPI / Coupon active (add RAZORPAY_KEY_ID + SECRET + WEBHOOK_SECRET for instant auto-pay)")},
-        {"key": "manual_upi", "label": "Direct UPI Fallback ID", "ok": custom_upi_ok, "detail": upi_id or "Not configured (add MERCHANT_UPI_ID)"},
+        {"key": "manual_upi", "label": "Checkout Mode", "ok": True, "detail": "Automated Razorpay Checkout active (no manual UPI send needed)"} if razorpay_keys_ok else {"key": "manual_upi", "label": "Direct UPI Fallback ID", "ok": custom_upi_ok, "detail": upi_id or "Not configured (add MERCHANT_UPI_ID)"},
         {"key": "email_otp", "label": "Email Password-Reset OTP", "ok": email_otp_ok, "detail": "SMTP / Resend active" if email_otp_ok else "Add RESEND_API_KEY or SMTP_* (Telegram OTP fallback active)"},
     ]
-    return {"checks": checks, "core_trading_ready": bool(persistent_db and vault_ok and static_ip and proxy_ok and admin_secret_ok and live_worker_url_ok and worker_metrics.get("running"))}
+    return {"checks": checks, "core_trading_ready": bool(persistent_db and vault_ok and static_ip and proxy_ok and auto_trading_ok and admin_secret_ok and live_worker_url_ok and worker_metrics.get("running"))}
 
 
 # ── Authenticated Customer APIs ────────────────────────────────────────────────

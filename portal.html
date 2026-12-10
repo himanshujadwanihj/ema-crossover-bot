@@ -265,7 +265,7 @@
           <div class="px-5 pb-5 space-y-4 text-xs text-slate-300">
             <div class="rounded-xl bg-sky-500/10 border border-sky-500/30 p-4 space-y-2">
               <div class="font-bold text-sky-300 text-sm">Step 1: Create Your Account</div>
-              <p>Click <b>"Get Started"</b> above, fill in your Name, Email, and Password. Optionally add your Telegram Chat ID (get it by messaging <code>@Alpha_Crypto_SignalBot</code> → <code>/start</code> or <code>/id</code>).</p>
+              <p>Click <b>"Get Started"</b> above, fill in your Name, Telegram Chat ID (tap <b>Start</b> on <a href="https://t.me/Alpha_Crypto_SignalBot?start=id" target="_blank" rel="noopener noreferrer" class="text-sky-300 font-bold underline">@Alpha_Crypto_SignalBot</a> or send <code>/id</code> — needed for instant trade alerts &amp; password-reset OTPs), Email, and Password.</p>
             </div>
             <div class="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 space-y-2">
               <div class="font-bold text-emerald-300 text-sm">Step 2: Choose &amp; Pay Your Plan</div>
@@ -1629,6 +1629,14 @@
       msgEl.innerHTML = html;
     }
 
+    function navigateAfterPayment(nextStep) {
+      if (nextStep === 'connect_exchange' || nextStep === 'test_connection' || nextStep === 'link_telegram' || nextStep === 'setup') {
+        showTab('setup');
+      } else {
+        showTab('portfolio');
+      }
+    }
+
     async function startRazorpayStandardCheckout(planCode, couponCode) {
       showBillingMsg('⏳ Creating secure Razorpay order...');
       let orderRes;
@@ -1655,9 +1663,10 @@
       if (od.activated_immediately) {
         clearAppliedCoupon();
         const planTitle = (plansCatalog[planCode] && plansCatalog[planCode].name) || planCode;
-        showBillingMsg(`🎉 <b>${escHtml(planTitle)} Activated Free!</b> Coupon <b>${escHtml(od.coupon_code || couponCode)}</b> applied.`);
+        showBillingMsg(`🎉 <b>${escHtml(planTitle)} Activated Free!</b> Coupon <b>${escHtml(od.coupon_code || couponCode)}</b> applied. Unlocking your setup...`);
+        window.__initialTabChosen = false;
         await bootPortal();
-        if (od.next_step === 'setup') showTab('setup');
+        navigateAfterPayment(od.next_step);
         return 'handled';
       }
 
@@ -1698,9 +1707,10 @@
               return;
             }
             clearAppliedCoupon();
-            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code>`);
+            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code> — Opening your access...`);
+            window.__initialTabChosen = false;
             await bootPortal();
-            if (verData.next_step === 'setup') showTab('setup');
+            navigateAfterPayment(verData.next_step);
           } catch (eVer) {
             showBillingMsg(`❌ Error verifying payment: ${escHtml(eVer.message || String(eVer))}`, true);
           }
@@ -1767,7 +1777,7 @@
         msgEl.innerHTML = '⏳ <b>Checkout opened' + discTxt + '.</b> Checking payment status automatically in the background — once paid, your plan &amp; Shark setup screen unlock automatically.' + openBtn;
         document.getElementById('payment-verifying-banner').classList.remove('hidden');
         startBackgroundPaymentWatcher(pendingCheckoutRef);
-      } else if (data.mode === 'manual_fallback' && billingCaps.upi_id) {
+      } else if (data.mode === 'manual_fallback' && !billingCaps.razorpay && billingCaps.upi_id) {
         const plan = data.plan || plansCatalog[planCode] || {};
         const discLine = data.discount_inr ? ` (Coupon ${escHtml(data.coupon_code)} saved ₹${Number(data.discount_inr).toLocaleString('en-IN')})` : '';
         pendingCheckoutRef = data.reference_id || '';

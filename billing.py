@@ -41,8 +41,8 @@ def get_billing_capabilities() -> Dict[str, Any]:
     return {
         "razorpay": rzp_ready,
         "key_id": rzp_key_id if rzp_ready else "",
-        "manual_upi": True,
-        "upi_id": os.getenv("MERCHANT_UPI_ID", ""),
+        "manual_upi": not rzp_ready,
+        "upi_id": "" if rzp_ready else os.getenv("MERCHANT_UPI_ID", ""),
         "currency": "INR",
         "methods": ["UPI", "Cards", "NetBanking"],
     }

@@ -4463,6 +4463,8 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                     caps = billing.get_billing_capabilities()
                     self.assertTrue(caps["razorpay"])
                     self.assertEqual(caps["key_id"], fake_key_id)
+                    self.assertFalse(caps["manual_upi"])
+                    self.assertEqual(caps["upi_id"], "")
                     self.assertNotIn(fake_secret, json.dumps(caps))
 
                     # Minimum amount < 100 paise -> 400
@@ -4553,6 +4555,7 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(d_ver["verified"])
                         self.assertEqual(d_ver["status"], "activated")
                         self.assertTrue(d_ver["entitlements"]["has_autotrade"])
+                        self.assertEqual(d_ver["next_step"], "connect_exchange")
                         self.assertEqual(store.get_checkout_session("order_TestStandard123")["status"], "paid")
                         mock_tg.assert_awaited_once()
                         mock_reload.assert_called_once()
@@ -4612,6 +4615,7 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/api/verify-payment", portal_html)
                 self.assertIn("payment.failed", portal_html)
                 self.assertIn("ondismiss", portal_html)
+                self.assertIn("navigateAfterPayment", portal_html)
                 self.assertNotIn("RAZORPAY_KEY_SECRET", portal_html)
                 env_secret = (os.getenv("RAZORPAY_KEY_SECRET") or "").strip()
                 if env_secret:
