@@ -916,7 +916,7 @@ def detect_t5_daily_bottom_long(
         "signal": "BUY",
         "entry": cur_cl,
         "raw_sl": raw_sl,
-        "target_r": 2.0,
+        "target_r": 5.0,
         "rsi_1h": float(rsi_1h[i]) if rsi_1h[i] == rsi_1h[i] else 40.0,
         "daily_rsi": float(cur_d1_rsi) if cur_d1_rsi is not None else float(min_1d_48h),
         "min_1d_rsi_48h": float(min_1d_48h),

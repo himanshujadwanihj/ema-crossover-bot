@@ -583,17 +583,22 @@ import asyncio
 _global_execution_lock = None
 
 def _resolve_target_r(state_entry: dict) -> float:
-    """Resolve target R-multiple (5.0R cap for Full-Trail, 2.2R Squeeze/Runaway/RangeBreak, 1.5R default)."""
+    """Resolve target R-multiple (explicit state override, 5.0R Full-Trail default, 2.2R Squeeze/Runaway)."""
     if not state_entry:
         return 1.5
+    if state_entry.get("target_r") is not None:
+        try:
+            exp_r = float(state_entry["target_r"])
+            if exp_r > 0:
+                return exp_r
+        except (TypeError, ValueError):
+            pass
     uk = str(state_entry.get("unique_key", ""))
     if state_entry.get("full_trail_mode") or "3M_BTC_SCALP" in uk:
-        default_r = 5.0
-    elif "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
-        default_r = 2.2
-    else:
-        default_r = 1.5
-    return float(state_entry.get("target_r") or default_r)
+        return 5.0
+    if "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
+        return 2.2
+    return 1.5
 
 def _get_execution_lock():
     global _global_execution_lock
@@ -1523,14 +1528,18 @@ class SharkExchangeExecutor:
             # - For BUY: new TP >= current_tp * 1.002 (extends target upwards into trend)
             # - For SELL: new TP <= current_tp * 0.998 (extends target downwards into trend)
             # - If TP is missing (current_tp == 0), restore it immediately.
+            from state import get_latest_symbol_state as _get_trail_st
+            _st_trail = _get_trail_st(clean_sym) or {}
+            is_full_trail_pos = bool(_st_trail.get("full_trail_mode") or float(_st_trail.get("target_r") or 0.0) >= 4.0)
             is_better_tp = False
-            if not preserve_tp:
-                if current_tp == 0:
-                    is_better_tp = True
-                elif sig_dir == "BUY" and clean_new_tp >= current_tp * 1.002:
-                    is_better_tp = True
-                elif sig_dir == "SELL" and clean_new_tp <= current_tp * 0.998:
-                    is_better_tp = True
+            if current_tp == 0:
+                is_better_tp = True
+            elif is_full_trail_pos or preserve_tp:
+                is_better_tp = False
+            elif sig_dir == "BUY" and clean_new_tp >= current_tp * 1.002:
+                is_better_tp = True
+            elif sig_dir == "SELL" and clean_new_tp <= current_tp * 0.998:
+                is_better_tp = True
 
             if is_better_tp:
                 logger.info(f"🔄 CONTINUATION TRAIL TP: {clean_sym} [{sig_dir}] TP {current_tp} → {clean_new_tp}")
@@ -3474,15 +3483,42 @@ class SharkExchangeExecutor:
                     except Exception as e_cesl:
                         logger.debug(f"Continuation entry SL ratchet error for {sym}: {e_cesl}")
 
-                # 1.5R Full-Trail Engine (BTC 3M Runner: at +1.5R lock +1.0R & step-trail -0.75R on 100% size)
+                # 1:1+ Full-Trail Engine (crosses 1R + breathing space -> locks min 1:1 (+1.02R) & trails up to 5.0R cap)
                 uk_ft = str((state_entry or {}).get("unique_key") or "")
-                is_full_trail_pos = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_ft)
+                implied_tp_r_ft = (
+                    (abs(float(tp1) - entry_price) / be_risk_step)
+                    if (tp1 and entry_price > 0 and be_risk_step > 0)
+                    else 0.0
+                )
+                is_full_trail_pos = bool(
+                    (state_entry or {}).get("full_trail_mode")
+                    or "3M_BTC_SCALP" in uk_ft
+                    or float((state_entry or {}).get("target_r") or 0.0) >= 2.0
+                    or implied_tp_r_ft >= 4.0
+                )
                 if is_full_trail_pos and pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0:
                     try:
-                        from indicators import compute_full_trail_step_sl
-                        trig_r_ft = float((state_entry or {}).get("trail_trigger_r") or 1.5)
-                        lock_r_ft = float((state_entry or {}).get("trail_lock_r") or 1.0)
-                        gap_r_ft = float((state_entry or {}).get("trail_gap_r") or 0.75)
+                        from indicators import (
+                            FULL_TRAIL_DEFAULT_LOCK_R,
+                            FULL_TRAIL_DEFAULT_TRIGGER_R,
+                            compute_full_trail_step_sl,
+                            is_choppy_adx_regime,
+                            resolve_full_trail_gap_r,
+                        )
+                        from market_cache import get_symbol_1h_adx_snapshot
+                        adx1_ft_cur, adx1_ft_prev = get_symbol_1h_adx_snapshot(sym)
+                        chop_ft = is_choppy_adx_regime(
+                            adx1=adx1_ft_cur,
+                            adx1_prev=adx1_ft_prev,
+                            entry_adx=(state_entry or {}).get("entry_adx"),
+                        )
+                        trig_r_ft = float((state_entry or {}).get("trail_trigger_r") or FULL_TRAIL_DEFAULT_TRIGGER_R)
+                        lock_r_ft = float((state_entry or {}).get("trail_lock_r") or FULL_TRAIL_DEFAULT_LOCK_R)
+                        gap_r_ft = resolve_full_trail_gap_r(
+                            is_choppy=chop_ft,
+                            is_btc_3m=("3M_BTC_SCALP" in uk_ft),
+                            explicit_gap_r=float((state_entry or {}).get("trail_gap_r") or 0.0),
+                        )
                         st_sig_ft = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
                         st_dir_ft = (not st_sig_ft) or ((st_sig_ft in ("BUY", "LONG")) == (direction == "BUY"))
                         was_armed_ft = bool(st_dir_ft and state_entry and state_entry.get("full_trail_armed"))
@@ -3552,17 +3588,17 @@ class SharkExchangeExecutor:
                                 ]
                                 locked_r_now = ((clean_ft_sl - entry_price) if direction == "BUY" else (entry_price - clean_ft_sl)) / be_risk_step
                                 ft_title = (
-                                    f"🎯 <b>1.5R FULL TRAIL ARMED (+{locked_r_now:.2f}R LOCKED)</b>"
+                                    f"🎯 <b>1:1+ TRAIL ARMED (+{locked_r_now:.2f}R BOOKED)</b>"
                                     if not was_armed_ft
-                                    else f"📈 <b>1.5R RUNNER SL TRAILED (+{locked_r_now:.2f}R LOCKED)</b>"
+                                    else f"📈 <b>1:1+ RUNNER SL TRAILED (+{locked_r_now:.2f}R LOCKED)</b>"
                                 )
-                                logger.info(f"📈 {sym} [{direction}] Full Trail SL -> {clean_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R)")
+                                logger.info(f"📈 {sym} [{direction}] 1:1+ Trail SL -> {clean_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R, Gap=-{gap_r_ft:g}R)")
                                 if (not was_armed_ft) or (new_peak_ft >= prev_peak_ft + 0.25):
                                     await self.send_alert(
                                         f"{ft_title}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                         f"<b>Asset:</b> {sym} [{direction}]\n"
                                         f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Peak:</b> +{new_peak_ft:.2f}R\n"
-                                        f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Step Runner)"
+                                        f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
                                     )
                     except Exception as e_ft:
                         logger.warning(f"Full-trail step SL error for {sym}: {e_ft}")

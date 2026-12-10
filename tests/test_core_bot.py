@@ -2025,7 +2025,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 sig_t5 = mc.detect_t5_daily_bottom_long("SOL/USDT", tf_t5)
                 self.assertIsNotNone(sig_t5, "Expected T5 BUY on 1D<30 + PDL/12H sweep + 1H BullDiv + EMA9 reclaim + BuyVol")
                 self.assertEqual(sig_t5["signal"], "BUY")
-                self.assertAlmostEqual(sig_t5["target_r"], 2.0)
+                self.assertAlmostEqual(sig_t5["target_r"], 5.0)
                 self.assertLess(sig_t5["min_1d_rsi_48h"], 30.0)
                 self.assertGreater(sig_t5["delta_pct"], 0.0)
 
@@ -2063,7 +2063,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 t5_cands = [x for x in (t5_res or []) if x.get("is_t5_bottom_long")]
                 self.assertTrue(t5_cands, f"Expected T5 bottom BUY candidate in process_symbol_async, got {t5_res}")
                 self.assertEqual(t5_cands[0]["signal"], "BUY")
-                self.assertAlmostEqual(t5_cands[0]["target_r"], 2.0)
+                self.assertAlmostEqual(t5_cands[0]["target_r"], 5.0)
 
             tb.BATCH_CROSSOVERS.clear()
             tb.BATCH_BREAKOUTS.clear()
@@ -3926,25 +3926,39 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             (0.85, 0.0012),
         )
 
-        # Before +1.5R: not armed
+        from indicators import resolve_full_trail_gap_r
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.50)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.45)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.55)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=True), 0.45)
+
+        # Before +1.25R breathing threshold: not armed even after crossing +1.0R (+1.20R stays open)
         sl_none, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101200.0, 99000.0, 0.0)
         self.assertIsNone(sl_none)
         self.assertFalse(armed)
         self.assertAlmostEqual(pk, 1.2, places=3)
 
-        # At +1.55R: arms & locks +1.0R = 101,000
-        sl_arm, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101550.0, 100120.0, pk)
+        # At +1.28R (past +1.25R breathing cushion): arms & locks min 1:1 (+1.02R = 101,020)
+        sl_arm, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101280.0, 100120.0, pk)
         self.assertTrue(armed)
-        self.assertAlmostEqual(sl_arm, 101000.0, places=1)
+        self.assertAlmostEqual(sl_arm, 101020.0, places=1)
 
-        # At +2.50R: trails to 2.50 - 0.75 = +1.75R = 101,750
+        # At +2.50R: trails to 2.50 - 0.50 = +2.00R = 102,000
         sl_step, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102500.0, sl_arm, pk, already_armed=True)
-        self.assertAlmostEqual(sl_step, 101750.0, places=1)
+        self.assertAlmostEqual(sl_step, 102000.0, places=1)
 
         # Pullback to +2.10R retains peak 2.50 and never moves SL backward
         sl_pb, pk_pb, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102100.0, sl_step, pk, already_armed=True)
         self.assertIsNone(sl_pb)
         self.assertAlmostEqual(pk_pb, 2.5, places=3)
+
+        # Tight SL (0.65% on BTC): waits slightly past +1.32R so full +1.02R fits safely >= 0.20% away from mark
+        sl_tight_wait, pk_t, armed_t = compute_full_trail_step_sl("BUY", 100000.0, 650.0, 100820.0, 100120.0, 0.0)
+        self.assertIsNone(sl_tight_wait)
+        self.assertFalse(armed_t)
+        sl_tight_lock, pk_t, armed_t = compute_full_trail_step_sl("BUY", 100000.0, 650.0, 100870.0, 100120.0, pk_t)
+        self.assertTrue(armed_t)
+        self.assertAlmostEqual(sl_tight_lock, 100663.0, places=1)
 
     def test_evaluate_btc_3m_15m_setup_gates_and_bounds(self):
         from indicators import evaluate_btc_3m_15m_setup, _compute_indicators
@@ -4263,6 +4277,64 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-1004332146822", sent_chats)
         finally:
             tb.BATCH_CROSSOVERS[:] = old_cross
+
+    async def test_universal_1r_plus_breathing_trail_locks_min_1r_across_regimes(self):
+        """Verifies all standard trades arm +1.02R (min 1:1) at +1.25R and adapt breathing gap by 1H ADX regime."""
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.close_position_market = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+
+        mem_st = {
+            "SOL/USDT|1H_EMA_CROSS_BUY|t_uni": {
+                "shark_order_placed": True,
+                "outcome": "PENDING",
+                "direction": "BUY",
+                "initial_sl": 98.5,
+                "cur_sl": 98.5,
+                "tp1": 107.5,
+                "tp2": 107.5,
+                "tp3": 107.5,
+                "target_r": 5.0,
+                "full_trail_mode": True,
+                "trail_trigger_r": 1.25,
+                "trail_lock_r": 1.02,
+                "trail_gap_r": 0.0,
+                "entry_adx": 28.0,
+                "limit_filled": True,
+            }
+        }
+        # Mark = 101.90 (+1.267R on entry=100, risk=1.5) -> locks +1.02R = 101.53
+        pos_open = [{"positionId": "pos_u1", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "101.90"}]
+        ords_open = [
+            {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "100.12"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "107.5", "side": "SELL", "quantity": "2.0"},
+        ]
+        ex.get_open_positions = AsyncMock(return_value=pos_open)
+        ex.get_open_orders = AsyncMock(return_value=ords_open)
+
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=101.90)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.modify_stop_loss.assert_awaited()
+            self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 101.53, delta=0.02)
+            self.assertTrue(mem_st["SOL/USDT|1H_EMA_CROSS_BUY|t_uni"]["full_trail_armed"])
+
+        # Regime shifts choppy (ADX=23.5 < 25) and mark reaches +2.20R (103.30) -> trails at 2.20 - 0.45 = +1.75R (102.625)
+        ex.modify_stop_loss.reset_mock()
+        ex._tp_sl_heal_lock.pop("SOLUSDT_full_trail", None)
+        ords_open[0]["stopLossPrice"] = "101.53"
+        pos_open[0]["markPrice"] = "103.30"
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=103.30)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(23.5, 24.5)):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            ex.modify_stop_loss.assert_awaited()
+            self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 102.625, delta=0.02)
 
 
 if __name__ == "__main__":

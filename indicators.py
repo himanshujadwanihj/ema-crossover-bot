@@ -148,6 +148,57 @@ def is_choppy_adx_regime(
     return False
 
 
+FULL_TRAIL_DEFAULT_TARGET_R = 5.0
+FULL_TRAIL_DEFAULT_TRIGGER_R = 1.25
+FULL_TRAIL_DEFAULT_LOCK_R = 1.02
+FULL_TRAIL_TREND_GAP_R = 0.50
+FULL_TRAIL_CHOP_GAP_R = 0.45
+FULL_TRAIL_BTC3M_TREND_GAP_R = 0.55
+
+
+def resolve_full_trail_gap_r(
+    *,
+    is_choppy: bool = False,
+    is_btc_3m: bool = False,
+    explicit_gap_r: float = 0.0,
+) -> float:
+    """Resolve breathing cushion (in R) behind peak price during 1:1+ runner trailing."""
+    exp = float(explicit_gap_r or 0.0)
+    if exp > 0:
+        return min(exp, FULL_TRAIL_CHOP_GAP_R) if is_choppy else exp
+    if is_choppy:
+        return FULL_TRAIL_CHOP_GAP_R
+    return FULL_TRAIL_BTC3M_TREND_GAP_R if is_btc_3m else FULL_TRAIL_TREND_GAP_R
+
+
+def build_full_trail_runner_fields(entry: float, sl: float, signal: str, symbol: str) -> dict:
+    """Computes unified 5.0R runner TP and 1:1+ trailing metadata from Entry/SL."""
+    from executor import round_price
+    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+    risk = abs(float(entry) - float(sl)) if (entry and sl and entry != sl) else (float(entry or 0.0) * get_min_sl_percent(symbol))
+    tp_cap = round_price(
+        symbol,
+        (float(entry) + FULL_TRAIL_DEFAULT_TARGET_R * risk)
+        if sig_u == "BUY"
+        else (float(entry) - FULL_TRAIL_DEFAULT_TARGET_R * risk),
+    )
+    return {
+        "tp1": tp_cap,
+        "tp2": tp_cap,
+        "tp": tp_cap,
+        "target_r": FULL_TRAIL_DEFAULT_TARGET_R,
+        "rr": FULL_TRAIL_DEFAULT_TARGET_R,
+        "rr1": FULL_TRAIL_DEFAULT_TRIGGER_R,
+        "rr2": FULL_TRAIL_DEFAULT_TARGET_R,
+        "lbl1": f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1)",
+        "lbl2": f"{FULL_TRAIL_DEFAULT_TARGET_R:g}R Runner Cap",
+        "full_trail_mode": True,
+        "trail_trigger_r": FULL_TRAIL_DEFAULT_TRIGGER_R,
+        "trail_lock_r": FULL_TRAIL_DEFAULT_LOCK_R,
+        "trail_gap_r": 0.0,
+    }
+
+
 def resolve_regime_auto_be_params(
     target_r: float = 1.5,
     *,
@@ -362,13 +413,12 @@ def compute_atr_liquidity_sl(
     return sl
 
 
-def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = 1.5) -> tuple:
+def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = FULL_TRAIL_DEFAULT_TARGET_R) -> tuple:
     """
-    Finds dynamic Take-Profit Targets (TP1: target_r, TP2: 3.2R) and SL using ATR,
+    Finds dynamic Take-Profit Cap (5.0R Full-Trail Runner) and SL using ATR,
     26 EMA structural invalidation, and external swing Liquidity Pools.
-    USER DIRECTIVE:
-    - EMA Retests & Crossovers: exact 1.5R Target
-    - 1H Breakouts & Breakdowns: exact 2.2R Target
+    Once +1.25R is crossed (1R + breathing space), SL locks minimum 1:1 (+1.02R)
+    and trails up to target_r.
     Returns (sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2))
     """
     from executor import round_price
@@ -385,8 +435,8 @@ def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, def
         clean_tp1 = round_price(symbol, entry - (target_r * risk))
     clean_tp2 = clean_tp1
 
-    lbl1 = f"{target_r} R:R Target (100% Book)"
-    lbl2 = lbl1
+    lbl1 = f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1) | {target_r:g}R Runner Cap"
+    lbl2 = f"{target_r:g}R Full-Trail Cap"
     rr1 = round(abs(clean_tp1 - entry) / risk, 2)
     rr2 = rr1
     return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
@@ -1235,14 +1285,14 @@ def evaluate_btc_3m_15m_setup(
         "tp1": tp_cap,
         "tp2": tp_cap,
         "tp_trigger_15r": tp_15r,
-        "target_r": 5.0,
+        "target_r": FULL_TRAIL_DEFAULT_TARGET_R,
         "auto_be_r": 0.75 if is_choppy else 0.85,
         "is_choppy_entry": is_choppy,
         "entry_adx_1h": adx1h_cur,
         "full_trail_mode": True,
-        "trail_trigger_r": 1.5,
-        "trail_lock_r": 1.0,
-        "trail_gap_r": 0.75,
+        "trail_trigger_r": FULL_TRAIL_DEFAULT_TRIGGER_R,
+        "trail_lock_r": FULL_TRAIL_DEFAULT_LOCK_R,
+        "trail_gap_r": 0.0,
         "rsi": rsi3,
         "adx": adx3,
         "volume": vol3,
@@ -1262,18 +1312,19 @@ def compute_full_trail_step_sl(
     current_sl: float,
     peak_r: float,
     *,
-    trigger_r: float = 1.5,
-    lock_r: float = 1.0,
-    gap_r: float = 0.75,
+    trigger_r: float = FULL_TRAIL_DEFAULT_TRIGGER_R,
+    lock_r: float = FULL_TRAIL_DEFAULT_LOCK_R,
+    gap_r: float = FULL_TRAIL_TREND_GAP_R,
     min_mark_gap_pct: float = 0.0015,
     already_armed: bool = False,
 ) -> tuple[float | None, float, bool]:
     """
-    Computes next monotonic SL for a 1.5R Full-Trail position:
+    Computes next monotonic SL for 1:1+ Full-Trail positions:
       - Tracks highest favorable excursion `new_peak_r`.
-      - Once `new_peak_r >= trigger_r` (or already armed), locks at least `lock_r` (+1.0R)
-        and trails at `max(lock_r, new_peak_r - gap_r)`.
-      - Clamps safely away from `mark_price` by `min_mark_gap_pct` so Shark accepts the order.
+      - Once price clears 1R + breathing space (`max(trigger_r, lock_r + 0.20%/sl_pct)`),
+        immediately locks at least `lock_r` (+1.02R, guaranteeing >= 1:1 net after fees).
+      - Trails upward at `max(lock_r, new_peak_r - gap_r)` with breathing space and clamps
+        at least `min_mark_gap_pct` behind `mark_price` so Shark never rejects (error 3011).
     Returns (new_sl_or_None, new_peak_r, is_armed).
     """
     if entry_price <= 0 or risk_step <= 0 or mark_price <= 0:
@@ -1282,18 +1333,30 @@ def compute_full_trail_step_sl(
     is_buy = str(direction).upper() in ("BUY", "LONG")
     prog_r = ((mark_price - entry_price) / risk_step) if is_buy else ((entry_price - mark_price) / risk_step)
     new_peak = max(float(peak_r or 0.0), prog_r)
-    armed = bool(already_armed) or (new_peak >= float(trigger_r))
+    sl_pct = risk_step / entry_price
+    min_arm_r = float(lock_r) + ((float(min_mark_gap_pct) + 0.0005) / max(sl_pct, 1e-6))
+    eff_trigger_r = max(float(trigger_r), min_arm_r)
+    armed = bool(already_armed) or (new_peak >= eff_trigger_r)
     if not armed:
         return None, new_peak, False
 
     desired_r = max(float(lock_r), new_peak - float(gap_r))
+    # Use a tight 0.02% gate for the initial jump that locks 1:1, then a wider anti-churn step afterward.
+    lock_floor_px = (entry_price + float(lock_r) * risk_step) if is_buy else (entry_price - float(lock_r) * risk_step)
+    needs_initial_lock = (
+        current_sl <= 0
+        or (is_buy and current_sl < lock_floor_px * 0.9998)
+        or ((not is_buy) and current_sl > lock_floor_px * 1.0002)
+    )
+    step_pct = 0.0002 if needs_initial_lock else min(0.0012, max(0.0005, 0.15 * sl_pct))
+
     if is_buy:
         raw_sl = entry_price + desired_r * risk_step
         max_safe = mark_price * (1.0 - float(min_mark_gap_pct))
         cand_sl = min(raw_sl, max_safe)
         if cand_sl <= entry_price:
             return None, new_peak, True
-        if current_sl > 0 and cand_sl <= current_sl * 1.0005:
+        if current_sl > 0 and cand_sl <= current_sl * (1.0 + step_pct):
             return None, new_peak, True
         return cand_sl, new_peak, True
 
@@ -1302,6 +1365,6 @@ def compute_full_trail_step_sl(
     cand_sl = max(raw_sl, min_safe)
     if cand_sl >= entry_price:
         return None, new_peak, True
-    if current_sl > 0 and cand_sl >= current_sl * 0.9995:
+    if current_sl > 0 and cand_sl >= current_sl * (1.0 - step_pct):
         return None, new_peak, True
     return cand_sl, new_peak, True

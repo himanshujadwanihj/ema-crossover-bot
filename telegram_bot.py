@@ -837,11 +837,11 @@ def _build_single_coin_block(data, index=None):
         if signal == "BUY":
             squeeze_title = "BTC 15M TREND + 3M BULL CROSS"
             action_desc = "🟢 BUY (LONG) — 15m Bullish + 3m EMA9/26 + Vol/MACD/RSI"
-            market_dynamic = "⚡ <b>BTC 3M Runner:</b> 15m Bullish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA - 0.35×ATR; locks +1.0R @ 1.5R & full-trails -0.75R."
+            market_dynamic = "⚡ <b>BTC 3M Runner:</b> 15m Bullish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA - 0.35×ATR; locks +1.02R (Min 1:1) @ +1.25R & trails w/ 0.45R-0.55R breathing space up to 5.0R."
         else:
             squeeze_title = "BTC 15M TREND + 3M BEAR CROSS"
             action_desc = "🔴 SELL (SHORT) — 15m Bearish + 3m EMA9/26 + Vol/MACD/RSI"
-            market_dynamic = "🩸 <b>BTC 3M Runner:</b> 15m Bearish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA + 0.35×ATR; locks +1.0R @ 1.5R & full-trails -0.75R."
+            market_dynamic = "🩸 <b>BTC 3M Runner:</b> 15m Bearish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA + 0.35×ATR; locks +1.02R (Min 1:1) @ +1.25R & trails w/ 0.45R-0.55R breathing space up to 5.0R."
         block = f"{sq_icon} <b>{num_prefix}{special_tag}{display_symbol} | {squeeze_title}</b>\n"
         block += f"🎯 <b>Action:</b> <b>{action_desc}</b>\n"
     elif is_squeeze:
@@ -945,7 +945,14 @@ def _build_single_coin_block(data, index=None):
     
     target_tp = tp1 or data.get("tp")
     f_rr = float(rr1) if rr1 is not None else (float(data.get("rr")) if data.get("rr") is not None else 1.5)
-    block += f"🎯 <b>TARGET ({f_rr:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{f_rr:.1f} R:R)\n"
+    f_rr2 = float(rr2) if rr2 is not None else f_rr
+    if is_btc_3m_sq or f_rr2 >= 4.0 or bool(data.get("full_trail_mode")):
+        block += (
+            f"🎯 <b>TRAILING RUNNER:</b> Arms Min 1:1 (+1.02R) @ +{f_rr:g}R | "
+            f"{f_rr2:g}R Cap: {format_price(target_tp, symbol)}\n"
+        )
+    else:
+        block += f"🎯 <b>TARGET ({f_rr:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{f_rr:.1f} R:R)\n"
     try:
         from config import is_btc_or_eth_symbol, is_weekend_trading_blocked
         if is_btc_or_eth_symbol(symbol) and is_weekend_trading_blocked(symbol):
