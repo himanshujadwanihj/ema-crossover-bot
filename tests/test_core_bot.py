@@ -2063,7 +2063,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 t5_cands = [x for x in (t5_res or []) if x.get("is_t5_bottom_long")]
                 self.assertTrue(t5_cands, f"Expected T5 bottom BUY candidate in process_symbol_async, got {t5_res}")
                 self.assertEqual(t5_cands[0]["signal"], "BUY")
-                self.assertAlmostEqual(t5_cands[0]["target_r"], 5.0)
+                self.assertAlmostEqual(t5_cands[0]["target_r"], 3.0)
 
             tb.BATCH_CROSSOVERS.clear()
             tb.BATCH_BREAKOUTS.clear()
@@ -3984,7 +3984,7 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(res)
         self.assertEqual(res["signal"], "BUY")
         self.assertTrue(res["full_trail_mode"])
-        self.assertEqual(res["target_r"], 5.0)
+        self.assertEqual(res["target_r"], 3.0)
         # Clamped >= 0.65% from entry
         sl_dist_pct = abs(res["entry"] - res["sl"]) / res["entry"]
         self.assertGreaterEqual(sl_dist_pct, 0.0064)
@@ -4418,6 +4418,121 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             ex3.place_tp_limits.assert_not_awaited()
             ex3.modify_stop_loss.assert_awaited_once()
             self.assertGreaterEqual(float(ex3.modify_stop_loss.call_args.args[3]), 102.04)
+
+    async def test_alert_rr_format_parity_reachable_tp_and_sl_conviction_fixes(self):
+        """Regression tests for BTC R:R format parity, reachable LP/regime TP caps, forming wick SL buffer, and dead-vol/MACD gate."""
+        import telegram_bot as tb
+        import indicators as ind
+        import market_cache as mc
+
+        # 1. queue_alert & _build_single_coin_block never print 1.2R against a 43k/5R or 2.5R target price
+        old_cross = list(tb.BATCH_CROSSOVERS)
+        old_recent = dict(tb._RECENT_ALERT_TIMESTAMPS)
+        tb.BATCH_CROSSOVERS.clear()
+        tb._RECENT_ALERT_TIMESTAMPS.clear()
+        try:
+            states_bear = {"1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "neutral"}
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
+                 patch("fetcher.get_market_session_info", return_value="London"):
+                ok_btc = await tb.queue_alert(
+                    "BTC/USDT", "1H", "SELL", 46784.8, 47533.4, 44913.3,
+                    states_bear, "9/26 EMA Cross", rsi=48.0, adx=28.0,
+                    rr=2.5, tp1=44913.3, tp2=44913.3, rr1=1.25, rr2=2.5,
+                    full_trail_mode=True, trail_trigger_r=1.25, trail_lock_r=1.02,
+                    volume=1800.0, volume_sma=1000.0, macd_line=-12.0, macd_signal_val=-5.0, body_ratio=0.72,
+                )
+            self.assertTrue(ok_btc)
+            saved_alert = tb.BATCH_CROSSOVERS[-1]
+            self.assertEqual(saved_alert["rr2"], 2.5)
+            self.assertTrue(saved_alert["full_trail_mode"])
+            rendered = tb._build_single_coin_block(saved_alert)
+            self.assertIn("2.5R", rendered)
+            self.assertIn("1:2.5 R:R", rendered)
+            self.assertIn("Locks +1.02R (Min 1:1) @ +1.25R", rendered)
+            self.assertNotIn("1:1.2 R:R", rendered)
+
+            # Even if caller passes a 5.0R level with stale rr1=1.25, block derives real 5.0R from entry/sl/tp
+            stale_block = tb._build_single_coin_block({
+                "symbol": "BTC/USDT", "tf_label": "1H", "signal": "SELL",
+                "entry": 46784.8, "sl": 47533.4, "tp": 43041.8, "tp1": 43041.8,
+                "rr": 1.25, "rr1": 1.25, "rr2": 1.25, "tf_states": states_bear,
+                "cross_type": "9/26 EMA Cross",
+            })
+            self.assertIn("1:5.0 R:R", stale_block)
+            self.assertNotIn("1:1.2 R:R", stale_block)
+        finally:
+            tb.BATCH_CROSSOVERS[:] = old_cross
+            tb._RECENT_ALERT_TIMESTAMPS.clear()
+            tb._RECENT_ALERT_TIMESTAMPS.update(old_recent)
+
+        # 2. Reachable regime TP caps + forming-wick SL inclusion
+        ft_trend = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="standard", is_choppy=False)
+        ft_chop = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="standard", is_choppy=True)
+        ft_brk = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="breakout", is_choppy=False)
+        self.assertEqual(ft_trend["target_r"], 2.5)
+        self.assertAlmostEqual(ft_trend["tp1"], 105.0, places=2)
+        self.assertEqual(ft_chop["target_r"], 2.0)
+        self.assertAlmostEqual(ft_chop["tp1"], 104.0, places=2)
+        self.assertEqual(ft_brk["target_r"], 3.0)
+        self.assertAlmostEqual(ft_brk["tp1"], 106.0, places=2)
+
+        idx_sl = pd.date_range("2026-12-01 00:00", periods=30, freq="1h", tz="UTC")
+        df_sl = pd.DataFrame({
+            "open": [100.0] * 30, "high": [100.4] * 30, "low": [99.6] * 30, "close": [100.0] * 30,
+            "volume": [1000.0] * 30, "ema_26": [100.0] * 30,
+        }, index=idx_sl)
+        sl_wick = ind.compute_atr_liquidity_sl(
+            df_sl, "SELL", 100.0, 100.2, symbol="SOL/USDT", extra_levels=[101.6]
+        )
+        self.assertGreater(sl_wick, 101.6)
+
+        # 3. Dead-volume + opposed-MACD conviction gate & retest min score 68 block XLM-style traps
+        check_elig = _extract_eligibility_fn()
+        xlm_trap = {
+            "symbol": "XLM/USDT", "signal": "SELL", "aligned_count": 3, "rsi": 48.0,
+            "adx": 36.0, "volume": 650.0, "volume_sma": 1000.0, "macd_line": 0.005,
+            "macd_signal_val": 0.001, "body_ratio": 0.72, "tf_label": "1D",
+            "cross_type": "EMA 26 Resistance Retest", "is_retest": True,
+        }
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_allowed_trading_asset", return_value=True), \
+             patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"funding_pct": 0.0}), \
+             patch("signal_analyser.analyse_signal", return_value={"score": 75, "verdict": "MODERATE", "components": {}}):
+            ok_xlm, reason_xlm = await check_elig(dict(xlm_trap))
+            self.assertFalse(ok_xlm)
+            self.assertIn("Weak conviction", reason_xlm)
+
+            # Same retest with aligned MACD (<68 score vs >=68 score) enforces bumped 68 floor
+            with patch("signal_analyser.analyse_signal", return_value={"score": 65, "verdict": "MODERATE", "components": {}}):
+                ok_65, _ = await check_elig(dict(xlm_trap, macd_line=-0.005, macd_signal_val=-0.001))
+                self.assertFalse(ok_65)
+
+        # Commodities exempt from spot volume gate
+        self.assertTrue(mc.validate_standard_conviction(xlm_trap, quality_score=75, is_commodity=True)[0])
+
+        # 4. _resolve_target_r & sync_and_manage_live_orders 2.5R/3.0R protection
+        from executor import _resolve_target_r
+        self.assertEqual(_resolve_target_r({"full_trail_mode": True}), 2.5)
+        self.assertEqual(_resolve_target_r({"unique_key": "3M_BTC_SCALP_BUY_t"}), 3.0)
+
+        ex_25 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_25.send_alert = AsyncMock()
+        ex_25.place_tp_limits = AsyncMock()
+        ex_25.modify_stop_loss = AsyncMock(return_value=True)
+        ex_25.get_open_positions = AsyncMock(return_value=[{"positionId": "pos_25", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "102.7"}])
+        ex_25.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "105.0", "side": "SELL", "quantity": "2.0"},
+        ])
+        with patch("state._load", return_value={}), \
+             patch("state._save"), \
+             patch.object(mc, "MARKET_CACHE", {}), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.7)):
+            await ex_25.sync_and_manage_live_orders(session=MagicMock())
+            ex_25.modify_stop_loss.assert_awaited_once()
+            self.assertGreaterEqual(float(ex_25.modify_stop_loss.call_args.args[3]), 102.04)
 
 
 if __name__ == "__main__":

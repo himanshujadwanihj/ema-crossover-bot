@@ -211,7 +211,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                         c_ts = c_ts.tz_convert("UTC")
                     elapsed_mins = max(0.0, (pd.Timestamp.now(tz="UTC") - c_ts).total_seconds() / 60.0)
                     tf_total_mins = 60.0 if tf_upper == "1H" else 240.0
-                    min_late_mins = 0.50 * tf_total_mins  # Uniform 50% candle maturity (30m for 1H, 120m for 4H)
+                    min_late_mins = 0.65 * tf_total_mins  # Strict 65% candle maturity (39m for 1H, 156m for 4H)
                     if not is_stock_symbol(symbol) and elapsed_mins < min_late_mins:
                         logger.info(f"FILTERED RETEST: {symbol} [{tf}] skipped early forming candle ({elapsed_mins:.1f}m < {min_late_mins:.0f}m needed).")
                         continue
@@ -405,12 +405,12 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                 paced_cur_vol = cur_vol / tf_elapsed_ratio if tf_elapsed_ratio > 0 else cur_vol
                 if prev_vol > 0 and cur_vol > 0:
                     if sig_type == "BUY" and prev_row['close'] < prev_row['open']:
-                        if paced_cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected — Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior sell volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.65 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} BUY rejected — Weak Bounce Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.65x prior sell volume {prev_vol:.0f}).")
                             continue
                     elif sig_type == "SELL" and prev_row['close'] > prev_row['open']:
-                        if paced_cur_vol < (0.60 * prev_vol):
-                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected — Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.6x prior buy volume {prev_vol:.0f}).")
+                        if paced_cur_vol < (0.65 * prev_vol):
+                            logger.info(f"FILTERED RETEST: {symbol} SELL rejected — Weak Rejection Volume (raw {cur_vol:.0f}, paced {paced_cur_vol:.0f} < 0.65x prior buy volume {prev_vol:.0f}).")
                             continue
 
                 # F. SOLUTION 2: BTC REAL-TIME MICRO-GATE & RELATIVE STRENGTH
@@ -435,9 +435,16 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                         logger.info(f"FILTERED RETEST: {symbol} 1H {sig_type} rejected — Exhausted Trend ({bars_ago} bars > 48 since 1H EMA cross).")
                         continue
 
-                sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data)
+                forming_wick = [float(row["low"] if sig_type == "BUY" else row["high"])]
+                sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(
+                    df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data, extra_levels=forming_wick
+                )
                 from indicators import build_full_trail_runner_fields
-                _ft_pb = build_full_trail_runner_fields(retest_price, sl, sig_type, symbol)
+                _ft_pb = build_full_trail_runner_fields(
+                    retest_price, sl, sig_type, symbol,
+                    target_r=rr2 if (rr2 and float(rr2) >= 1.65) else None,
+                    setup_kind="standard", tf_data=tf_data, tp_override=tp1,
+                )
                 tp1, tp2 = _ft_pb["tp1"], _ft_pb["tp2"]
                 rr1, rr2 = _ft_pb["rr1"], _ft_pb["rr2"]
                 lbl1, lbl2 = _ft_pb["lbl1"], _ft_pb["lbl2"]
@@ -560,6 +567,10 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                         body_ratio=b_ratio,
                         analysis=pb_ai,
                         is_btc_continuation_trail=is_btc_cont_ret,
+                        full_trail_mode=True,
+                        trail_trigger_r=_ft_pb["trail_trigger_r"],
+                        trail_lock_r=_ft_pb["trail_lock_r"],
+                        trail_gap_r=_ft_pb["trail_gap_r"],
                     )
                     if not is_ret_queued:
                         continue

@@ -461,6 +461,44 @@ def validate_2star_quality(cand: dict, quality_score: int, is_commodity: bool = 
     return True, "2-Star Strict Quality Confirmed"
 
 
+def validate_standard_conviction(
+    cand: dict,
+    quality_score: int = 0,
+    is_commodity: bool = False,
+    is_retest: bool = False,
+) -> tuple[bool, str]:
+    """
+    Blocks low-conviction standard trades (Crossovers & Retests) on non-commodity pairs
+    where BOTH volume is below average (< 0.90x SMA20) AND MACD is opposing direction.
+    Prevents weak high-RSI/HTF setups from auto-executing into SLs without orderflow support.
+    """
+    if is_commodity:
+        return True, "Exempt (Commodity)"
+    if not isinstance(cand, dict):
+        return True, "No candidate metrics"
+    sig_u = "BUY" if str(cand.get("signal") or "").upper() in ("BUY", "LONG") else "SELL"
+    vol_raw = cand.get("volume")
+    vsma_raw = cand.get("volume_sma")
+    macd_l = cand.get("macd_line")
+    macd_s = cand.get("macd_signal_val")
+    if vol_raw is not None and vsma_raw is not None and macd_l is not None and macd_s is not None:
+        try:
+            v = float(vol_raw)
+            vs = float(vsma_raw)
+            ml = float(macd_l)
+            ms = float(macd_s)
+            if v == v and vs == vs and ml == ml and ms == ms and vs > 0:
+                vol_ratio = v / vs
+                macd_aligned = (ml > ms) if sig_u == "BUY" else (ml < ms)
+                if vol_ratio < 0.90 and (not macd_aligned):
+                    return False, (
+                        f"Weak conviction: Volume {vol_ratio:.2f}x < 0.90x avg AND MACD opposing {sig_u}"
+                    )
+        except (TypeError, ValueError):
+            pass
+    return True, "Standard conviction confirmed"
+
+
 def validate_runaway_chase(
     signal: str,
     rsi: float | None,

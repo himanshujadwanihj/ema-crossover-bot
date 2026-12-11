@@ -148,12 +148,64 @@ def is_choppy_adx_regime(
     return False
 
 
-FULL_TRAIL_DEFAULT_TARGET_R = 5.0
+FULL_TRAIL_DEFAULT_TARGET_R = 2.5
+FULL_TRAIL_CHOP_TARGET_R = 2.0
+FULL_TRAIL_BREAKOUT_TARGET_R = 3.0
 FULL_TRAIL_DEFAULT_TRIGGER_R = 1.25
 FULL_TRAIL_DEFAULT_LOCK_R = 1.02
 FULL_TRAIL_TREND_GAP_R = 0.50
 FULL_TRAIL_CHOP_GAP_R = 0.45
 FULL_TRAIL_BTC3M_TREND_GAP_R = 0.55
+
+
+def _infer_1h_chop_regime(tf_data: dict = None, df: pd.DataFrame = None) -> bool | None:
+    """Infers Chop vs Trend regime from 1H (or entry timeframe) closed ADX slope."""
+    src_df = None
+    if isinstance(tf_data, dict):
+        src_df = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+    if src_df is None:
+        src_df = df
+    if src_df is None or len(src_df) < 3:
+        return None
+    try:
+        ind_df = _compute_indicators(src_df)
+        if "adx" not in ind_df.columns:
+            return None
+        v_cur = ind_df["adx"].iloc[-2]
+        v_prv = ind_df["adx"].iloc[-3]
+        adx1 = float(v_cur) if not pd.isna(v_cur) else None
+        adx1_prev = float(v_prv) if not pd.isna(v_prv) else None
+        if adx1 is None:
+            return None
+        return is_choppy_adx_regime(adx1=adx1, adx1_prev=adx1_prev, entry_adx=adx1)
+    except Exception:
+        return None
+
+
+def _resolve_runner_cap_r(
+    symbol: str = "",
+    *,
+    setup_kind: str = "standard",
+    is_choppy: bool | None = None,
+    tf_data: dict | None = None,
+    df: pd.DataFrame | None = None,
+    explicit_target_r: float | None = None,
+) -> float:
+    """Resolves realistic full-exit TP cap: 2.0R chop / 2.5R trend (standard), 2.2R chop / 3.0R trend (breakout)."""
+    if explicit_target_r is not None:
+        try:
+            exp_r = float(explicit_target_r)
+            if exp_r > 0:
+                return round(exp_r, 2)
+        except (TypeError, ValueError):
+            pass
+    chop = is_choppy
+    if chop is None:
+        chop = _infer_1h_chop_regime(tf_data=tf_data, df=df)
+    is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
+    if is_brk:
+        return 2.2 if chop else FULL_TRAIL_BREAKOUT_TARGET_R
+    return FULL_TRAIL_CHOP_TARGET_R if chop else FULL_TRAIL_DEFAULT_TARGET_R
 
 
 def resolve_full_trail_gap_r(
@@ -171,27 +223,49 @@ def resolve_full_trail_gap_r(
     return FULL_TRAIL_BTC3M_TREND_GAP_R if is_btc_3m else FULL_TRAIL_TREND_GAP_R
 
 
-def build_full_trail_runner_fields(entry: float, sl: float, signal: str, symbol: str) -> dict:
-    """Computes unified 5.0R runner TP and 1:1+ trailing metadata from Entry/SL."""
+def build_full_trail_runner_fields(
+    entry: float,
+    sl: float,
+    signal: str,
+    symbol: str,
+    *,
+    target_r: float | None = None,
+    setup_kind: str = "standard",
+    is_choppy: bool | None = None,
+    tf_data: dict | None = None,
+    tp_override: float | None = None,
+) -> dict:
+    """Computes realistic runner TP cap (2.0-3.0R) and 1:1+ trailing metadata from Entry/SL."""
     from executor import round_price
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
     risk = abs(float(entry) - float(sl)) if (entry and sl and entry != sl) else (float(entry or 0.0) * get_min_sl_percent(symbol))
+    eff_target_r = _resolve_runner_cap_r(
+        symbol, setup_kind=setup_kind, is_choppy=is_choppy, tf_data=tf_data, explicit_target_r=target_r,
+    )
     tp_cap = round_price(
         symbol,
-        (float(entry) + FULL_TRAIL_DEFAULT_TARGET_R * risk)
+        (float(entry) + eff_target_r * risk)
         if sig_u == "BUY"
-        else (float(entry) - FULL_TRAIL_DEFAULT_TARGET_R * risk),
+        else (float(entry) - eff_target_r * risk),
     )
+    if tp_override is not None and float(tp_override or 0.0) > 0 and entry and risk > 0:
+        ovr = round_price(symbol, float(tp_override))
+        valid_dir = (ovr > float(entry)) if sig_u == "BUY" else (ovr < float(entry))
+        if valid_dir:
+            ovr_r = round(abs(ovr - float(entry)) / risk, 2)
+            if 1.65 <= ovr_r <= max(eff_target_r, 3.2):
+                tp_cap = ovr
+                eff_target_r = ovr_r
     return {
         "tp1": tp_cap,
         "tp2": tp_cap,
         "tp": tp_cap,
-        "target_r": FULL_TRAIL_DEFAULT_TARGET_R,
-        "rr": FULL_TRAIL_DEFAULT_TARGET_R,
+        "target_r": eff_target_r,
+        "rr": eff_target_r,
         "rr1": FULL_TRAIL_DEFAULT_TRIGGER_R,
-        "rr2": FULL_TRAIL_DEFAULT_TARGET_R,
+        "rr2": eff_target_r,
         "lbl1": f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1)",
-        "lbl2": f"{FULL_TRAIL_DEFAULT_TARGET_R:g}R Runner Cap",
+        "lbl2": f"{eff_target_r:g}R Runner Cap",
         "full_trail_mode": True,
         "trail_trigger_r": FULL_TRAIL_DEFAULT_TRIGGER_R,
         "trail_lock_r": FULL_TRAIL_DEFAULT_LOCK_R,
@@ -360,8 +434,9 @@ def compute_atr_liquidity_sl(
         if ema_26_val is None and default_sl and float(default_sl) < entry:
             ema_26_val = float(default_sl)
         lows = df.iloc[:-1]["low"].astype(float).values if (df is not None and len(df) >= 6) else []
-        recent_lows = lows[-5:] if len(lows) >= 5 else [entry * (1.0 - min_pct)]
-        sweep_sl = float(min(recent_lows)) - atr_buf
+        recent_lows = list(lows[-5:]) if len(lows) >= 5 else [entry * (1.0 - min_pct)]
+        extra_lows = [float(lv) for lv in (extra_levels or []) if lv is not None and 0 < float(lv) < entry]
+        sweep_sl = float(min(recent_lows + extra_lows)) - atr_buf
         atr_sl = entry - atr_risk_floor
         candidates = [sweep_sl, atr_sl]
         if ema_26_val:
@@ -388,8 +463,9 @@ def compute_atr_liquidity_sl(
     if ema_26_val is None and default_sl and float(default_sl) > entry:
         ema_26_val = float(default_sl)
     highs = df.iloc[:-1]["high"].astype(float).values if (df is not None and len(df) >= 6) else []
-    recent_highs = highs[-5:] if len(highs) >= 5 else [entry * (1.0 + min_pct)]
-    sweep_sl = float(max(recent_highs)) + atr_buf
+    recent_highs = list(highs[-5:]) if len(highs) >= 5 else [entry * (1.0 + min_pct)]
+    extra_highs = [float(lv) for lv in (extra_levels or []) if lv is not None and float(lv) > entry]
+    sweep_sl = float(max(recent_highs + extra_highs)) + atr_buf
     atr_sl = entry + atr_risk_floor
     candidates = [sweep_sl, atr_sl]
     if ema_26_val:
@@ -413,33 +489,64 @@ def compute_atr_liquidity_sl(
     return sl
 
 
-def find_liquidity_pool_targets(df: pd.DataFrame, signal: str, entry: float, default_sl: float, symbol: str = "ALT/USDT", tf_data: dict = None, target_r: float = FULL_TRAIL_DEFAULT_TARGET_R) -> tuple:
+def find_liquidity_pool_targets(
+    df: pd.DataFrame,
+    signal: str,
+    entry: float,
+    default_sl: float,
+    symbol: str = "ALT/USDT",
+    tf_data: dict = None,
+    target_r: float = None,
+    setup_kind: str = "standard",
+    is_choppy: bool = None,
+    extra_levels: list = None,
+) -> tuple:
     """
-    Finds dynamic Take-Profit Cap (5.0R Full-Trail Runner) and SL using ATR,
-    26 EMA structural invalidation, and external swing Liquidity Pools.
-    Once +1.25R is crossed (1R + breathing space), SL locks minimum 1:1 (+1.02R)
-    and trails up to target_r.
+    Finds structural Take-Profit target (front-running external BSL/SSL liquidity pools in
+    [1.75R, cap_r], or clean regime cap 2.0R Chop / 2.5R Trend) and SL using ATR,
+    26 EMA structural invalidation, forming wick extreme, and swing Liquidity Pools.
+    Once +1.25R is crossed, 1:1+ trailing locks +1.02R min and trails up to target_r.
     Returns (sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2))
     """
     from executor import round_price
 
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
-    sl = compute_atr_liquidity_sl(df, sig_u, entry, default_sl, symbol=symbol, tf_data=tf_data)
+    sl = compute_atr_liquidity_sl(
+        df, sig_u, entry, default_sl, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels
+    )
     risk = abs(entry - sl)
     if risk == 0:
         risk = entry * get_min_sl_percent(symbol)
 
-    if sig_u == "BUY":
-        clean_tp1 = round_price(symbol, entry + (target_r * risk))
-    else:
-        clean_tp1 = round_price(symbol, entry - (target_r * risk))
-    clean_tp2 = clean_tp1
+    cap_r = _resolve_runner_cap_r(
+        symbol, setup_kind=setup_kind, is_choppy=is_choppy, tf_data=tf_data, df=df, explicit_target_r=target_r,
+    )
+    bsl_levels, ssl_levels = _collect_external_liquidity_pools(df, symbol=symbol, tf_data=tf_data)
+    min_tp_dist = 1.75 * risk
+    max_tp_dist = cap_r * risk
 
-    lbl1 = f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1) | {target_r:g}R Runner Cap"
-    lbl2 = f"{target_r:g}R Full-Trail Cap"
-    rr1 = round(abs(clean_tp1 - entry) / risk, 2)
-    rr2 = rr1
-    return sl, (clean_tp1, clean_tp2), (rr1, rr2), (lbl1, lbl2)
+    if sig_u == "BUY":
+        pool_cands = [
+            p * 0.9975 for p in bsl_levels
+            if (entry + min_tp_dist) <= (p * 0.9975) <= (entry + max_tp_dist)
+        ]
+        raw_tp = min(pool_cands) if pool_cands else (entry + max_tp_dist)
+        tp_src = "LP Front-Run" if pool_cands else "Runner Cap"
+    else:
+        pool_cands = [
+            p * 1.0025 for p in ssl_levels
+            if (entry - max_tp_dist) <= (p * 1.0025) <= (entry - min_tp_dist)
+        ]
+        raw_tp = max(pool_cands) if pool_cands else (entry - max_tp_dist)
+        tp_src = "LP Front-Run" if pool_cands else "Runner Cap"
+
+    clean_tp1 = round_price(symbol, raw_tp)
+    clean_tp2 = clean_tp1
+    actual_cap_r = round(abs(clean_tp1 - entry) / risk, 2)
+
+    lbl1 = f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1) | {actual_cap_r:g}R {tp_src}"
+    lbl2 = f"{actual_cap_r:g}R {tp_src}"
+    return sl, (clean_tp1, clean_tp2), (FULL_TRAIL_DEFAULT_TRIGGER_R, actual_cap_r), (lbl1, lbl2)
 
 def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict = None) -> list:
     """
@@ -570,7 +677,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             "body_ratio": body_ratio,
             # Backward compatibility single fields
             "tp": tp1,
-            "rr": rr1,
+            "rr": rr2,
             "tp_label": lbl1
         })
 
@@ -1264,7 +1371,6 @@ def evaluate_btc_3m_15m_setup(
         return None
 
     tp_15r = round_price(symbol, (entry + 1.5 * risk) if signal == "BUY" else (entry - 1.5 * risk))
-    tp_cap = round_price(symbol, (entry + 5.0 * risk) if signal == "BUY" else (entry - 5.0 * risk))
 
     adx1h_cur = None
     adx1h_prev = None
@@ -1276,6 +1382,8 @@ def evaluate_btc_3m_15m_setup(
             adx1h_cur = float(v_cur) if not pd.isna(v_cur) else None
             adx1h_prev = float(v_prv) if not pd.isna(v_prv) else None
     is_choppy = is_choppy_adx_regime(adx1=adx1h_cur, adx1_prev=adx1h_prev, entry_adx=adx1h_cur)
+    cap_r_3m = _resolve_runner_cap_r(symbol, setup_kind="breakout", is_choppy=is_choppy)
+    tp_cap = round_price(symbol, (entry + cap_r_3m * risk) if signal == "BUY" else (entry - cap_r_3m * risk))
 
     return {
         "symbol": symbol,
@@ -1285,7 +1393,7 @@ def evaluate_btc_3m_15m_setup(
         "tp1": tp_cap,
         "tp2": tp_cap,
         "tp_trigger_15r": tp_15r,
-        "target_r": FULL_TRAIL_DEFAULT_TARGET_R,
+        "target_r": cap_r_3m,
         "auto_be_r": 0.75 if is_choppy else 0.85,
         "is_choppy_entry": is_choppy,
         "entry_adx_1h": adx1h_cur,
