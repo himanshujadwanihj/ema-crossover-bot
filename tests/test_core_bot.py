@@ -3720,7 +3720,7 @@ class TestRiskShieldsAndSlotSeparation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap, (22.0, 23.0))
 
             _, _, _, _, m_chop, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.5, available_margin_inr=50000.0)
-            self.assertAlmostEqual(m_chop * ex.usd_inr_rate, 1500.0, places=2)
+            self.assertAlmostEqual(m_chop * ex.usd_inr_rate, 1250.0, places=2)
 
             mc.MARKET_CACHE["SOL/USDT"] = {"timeframes": {"1H": {"adx": 29.0, "adx_prev": 28.4}}}
             _, _, _, _, m_trend, _ = ex.calculate_position_size("SOL/USDT", 100.0, sl_price=98.5, available_margin_inr=50000.0)
@@ -4819,6 +4819,73 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ex.modify_stop_loss.called)
         self.assertAlmostEqual(float(ex.modify_stop_loss.call_args.args[3]), 99.30, places=2)
         self.assertIn("SOLUSDT_stagnation_done", ex._tp_sl_heal_lock)
+
+    async def test_failed_breakout_early_cut_and_pre_be_btc_sweep_tightener(self):
+        from datetime import datetime, timedelta, timezone
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+        from indicators import compute_failed_breakout_early_cut_sl
+
+        # 1. Failed-Breakout Early Cut helper guards (<2 bars -> None; 2-bar wrong-side EMA26 reclaim -> -0.45R)
+        self.assertIsNone(compute_failed_breakout_early_cut_sl("BUY", 100.0, 2.0, 99.4, 98.0, age_minutes=60, tf_label="1H", two_bar_below_ema26=True))
+        sl_fb = compute_failed_breakout_early_cut_sl("BUY", 100.0, 2.0, 99.4, 98.0, age_minutes=130, tf_label="1H", two_bar_below_ema26=True)
+        self.assertAlmostEqual(sl_fb, 99.10, places=2)
+        sl_fb_sell = compute_failed_breakout_early_cut_sl("SELL", 100.0, 2.0, 100.6, 102.0, age_minutes=35, tf_label="15M", two_bar_above_ema26=True)
+        self.assertAlmostEqual(sl_fb_sell, 100.90, places=2)
+
+        # 2. Live sync: 2-bar EMA26 reclaim tightens losing SOL BUY to -0.45R (99.10)
+        opened_3h = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+            {"symbol": "SOLUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+        ])
+        ex.get_open_positions = AsyncMock(return_value=[
+            {"positionId": "p_fb", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "99.4", "quantity": "1.0", "createdAt": opened_3h}
+        ])
+        ex.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.send_alert = AsyncMock()
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["SOL/USDT"] = {"timeframes": {"1H": {"adx": 28.0, "adx_prev": 28.0, "two_bar_below_ema26": True, "two_bar_above_ema26": False}}}
+            st_fb = {"entry": 100.0, "initial_sl": 98.0, "cur_sl": 98.0, "tp1": 103.6, "direction": "BUY", "target_r": 1.8, "tf_label": "1H"}
+            with patch("state.get_latest_symbol_state", return_value=st_fb), \
+                 patch("state.update_latest_shark_state"), \
+                 patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False):
+                await ex.sync_and_manage_live_orders(MagicMock())
+            self.assertTrue(ex.modify_stop_loss.called)
+            self.assertAlmostEqual(float(ex.modify_stop_loss.call_args.args[3]), 99.10, places=2)
+            self.assertIn("SOLUSDT_failed_reclaim_done", ex._tp_sl_heal_lock)
+
+            # 3. Pre-BE BTC Sweep Tightener: +0.40R (100.80) locks -0.25R (99.50); +0.60R (101.20) locks +0.05R BE (100.10)
+            for mark_px, exp_sl in ((100.80, 99.50), (101.20, 100.10)):
+                ex_sw = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+                ex_sw.get_open_orders = AsyncMock(return_value=[
+                    {"symbol": "ETHUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+                    {"symbol": "ETHUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+                ])
+                ex_sw.get_open_positions = AsyncMock(return_value=[
+                    {"positionId": "p_sw", "symbol": "ETHUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": str(mark_px), "quantity": "1.0"}
+                ])
+                ex_sw.sweep_expired_entry_orders = AsyncMock(return_value=None)
+                ex_sw.modify_stop_loss = AsyncMock(return_value=True)
+                ex_sw.send_alert = AsyncMock()
+                st_sw = {"entry": 100.0, "initial_sl": 98.0, "cur_sl": 98.0, "tp1": 103.6, "direction": "BUY", "target_r": 1.8, "full_trail_mode": True}
+                with patch("state.get_latest_symbol_state", return_value=st_sw), \
+                     patch("state.update_latest_shark_state"), \
+                     patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=mark_px)), \
+                     patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_down": True, "sweep_up": False}), \
+                     patch("market_cache.is_commodity_symbol", return_value=False), \
+                     patch("market_cache.is_stock_symbol", return_value=False):
+                    await ex_sw.sync_and_manage_live_orders(MagicMock())
+                self.assertTrue(ex_sw.modify_stop_loss.called)
+                self.assertAlmostEqual(float(ex_sw.modify_stop_loss.call_args.args[3]), exp_sl, places=2)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
 
 
 if __name__ == "__main__":

@@ -90,6 +90,12 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
             raw_rsi = float(row.get('rsi', 0.0) or 0.0)
             raw_adx = float(row.get('adx', 0.0) or 0.0)
             prev_adx = float(prev_row.get('adx', 0.0) or 0.0)
+            c_cur = float(row.get('close', 0.0) or 0.0)
+            e26_cur = float(row.get('ema_26', 0.0) or 0.0)
+            c_prv = float(prev_row.get('close', 0.0) or 0.0)
+            e26_prv = float(prev_row.get('ema_26', 0.0) or 0.0)
+            two_below_26 = bool(c_cur > 0 and e26_cur > 0 and c_prv > 0 and e26_prv > 0 and c_cur < e26_cur and c_prv < e26_prv)
+            two_above_26 = bool(c_cur > 0 and e26_cur > 0 and c_prv > 0 and e26_prv > 0 and c_cur > e26_cur and c_prv > e26_prv)
             tf_summary[tf] = {
                 "trend": trend,
                 "ema9": ema9,
@@ -97,6 +103,8 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
                 "rsi": raw_rsi if raw_rsi == raw_rsi else 0.0,
                 "adx": raw_adx if raw_adx == raw_adx else 0.0,
                 "adx_prev": prev_adx if prev_adx == prev_adx else 0.0,
+                "two_bar_below_ema26": two_below_26,
+                "two_bar_above_ema26": two_above_26,
                 "bars_ago": bars_ago,
                 "cross_price": cross_price,
                 "detail": detail_str,
@@ -1098,6 +1106,30 @@ def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]
     except (TypeError, ValueError):
         adx_prev = 0.0
     return (adx_cur if adx_cur > 0 else None), (adx_prev if adx_prev > 0 else None)
+
+
+def get_symbol_tf_ema26_reclaim_snapshot(symbol: str, tf_label: str = "1H") -> dict:
+    """Returns cached 2-bar closed EMA26 reclaim flags for `symbol` on `tf_label` (default 1H)."""
+    if not symbol or not MARKET_CACHE:
+        return {}
+    entry = MARKET_CACHE.get(symbol)
+    if entry is None:
+        target_canon = _canon_conflict_symbol(symbol)
+        for k, v in MARKET_CACHE.items():
+            if _canon_conflict_symbol(k) == target_canon:
+                entry = v
+                break
+    if not isinstance(entry, dict):
+        return {}
+    tfs = entry.get("timeframes") or {}
+    tf_u = str(tf_label or "1H").upper().replace("MIN", "M").strip() or "1H"
+    tf_obj = tfs.get(tf_u) or tfs.get("1H") or {}
+    if not isinstance(tf_obj, dict):
+        return {}
+    return {
+        "two_bar_below_ema26": bool(tf_obj.get("two_bar_below_ema26")),
+        "two_bar_above_ema26": bool(tf_obj.get("two_bar_above_ema26")),
+    }
 
 
 def candidate_priority_score(cand: dict) -> tuple:

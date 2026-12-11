@@ -673,7 +673,7 @@ class SharkExchangeExecutor:
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
         self._last_placed_sl.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -913,7 +913,7 @@ class SharkExchangeExecutor:
             if is_choppy is not None
             else is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=adx)
         )
-        margin_mult = 0.75 if choppy_entry else 1.0  # B10: 3.0% margin in Chop vs 4.0% in Trend
+        margin_mult = 0.625 if choppy_entry else 1.0  # 2.5% margin in Chop vs 4.0% in Trend
         if available_margin_inr is not None and float(available_margin_inr) > 0:
             margin_inr = round(
                 max(float(AUTO_TRADE_MIN_MARGIN_INR), float(available_margin_inr) * float(AUTO_TRADE_MARGIN_PCT) * margin_mult),
@@ -3587,7 +3587,12 @@ class SharkExchangeExecutor:
                         from indicators import compute_mid_profit_lock_sl, MID_PROFIT_LOCK_R, MID_PROFIT_LOCK_TRIGGER_R
                         from market_cache import get_btc_sweep_reversal_context, is_commodity_symbol, is_stock_symbol
                         prog_mid_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
-                        if prog_mid_r >= 0.70 and not is_commodity_symbol(sym):
+                        sw_ctx = {}
+                        sw_opp = False
+                        if not is_commodity_symbol(sym) and not is_stock_symbol(sym):
+                            sw_ctx = get_btc_sweep_reversal_context()
+                            sw_opp = bool((direction == "BUY" and sw_ctx.get("sweep_down")) or (direction == "SELL" and sw_ctx.get("sweep_up")))
+                        if (prog_mid_r >= 0.70 or (sw_opp and prog_mid_r >= 0.30)) and not is_commodity_symbol(sym):
                             try:
                                 from web_dashboard import fetch_live_market_price
                                 live_px_mid = float(await fetch_live_market_price(session, sym) or 0.0)
@@ -3597,14 +3602,10 @@ class SharkExchangeExecutor:
                             except Exception:
                                 pass
 
-                        sw_opp = False
-                        if prog_mid_r >= 0.75 and not is_commodity_symbol(sym) and not is_stock_symbol(sym):
-                            sw_ctx = get_btc_sweep_reversal_context()
-                            sw_opp = bool((direction == "BUY" and sw_ctx.get("sweep_down")) or (direction == "SELL" and sw_ctx.get("sweep_up")))
-
                         cand_step_sl = None
                         step_lock_tag = ""
                         step_lock_desc = ""
+                        step_is_be = True
                         is_mid_lock_eligible = bool(
                             is_full_trail_pos and (
                                 (state_entry and state_entry.get("full_trail_mode"))
@@ -3612,15 +3613,28 @@ class SharkExchangeExecutor:
                                 or not (state_entry and float(state_entry.get("target_r") or 0.0) > 0.0)
                             )
                         )
-                        if sw_opp:
-                            sw_lock_r = MID_PROFIT_LOCK_R if prog_mid_r >= 0.90 else 0.35
+                        if sw_opp and prog_mid_r >= 0.35:
+                            if prog_mid_r >= 0.90:
+                                sw_lock_r = MID_PROFIT_LOCK_R
+                                sw_trig_r = 0.75
+                            elif prog_mid_r >= 0.75:
+                                sw_lock_r = 0.35
+                                sw_trig_r = 0.75
+                            elif prog_mid_r >= 0.55:
+                                sw_lock_r = 0.05
+                                sw_trig_r = 0.55
+                            else:
+                                sw_lock_r = -0.25
+                                sw_trig_r = 0.35
+                            step_is_be = sw_lock_r > 0
                             cand_step_sl = compute_mid_profit_lock_sl(
                                 direction=direction, entry_price=entry_price, risk_step=be_risk_step,
                                 mark_price=mark_p, current_sl=live_sl_order_p,
-                                trigger_r=0.75, lock_r=sw_lock_r,
+                                trigger_r=sw_trig_r, lock_r=sw_lock_r,
+                                allow_below_entry=(not step_is_be),
                             )
-                            step_lock_tag = "_btc_sweep_lock"
-                            step_lock_desc = f"BTC 15M LIQUIDITY-SWEEP SHIELD (+{sw_lock_r:.2f}R LOCKED)"
+                            step_lock_tag = "_btc_sweep_lock" if step_is_be else "_btc_sweep_pre"
+                            step_lock_desc = f"BTC 15M LIQUIDITY-SWEEP SHIELD ({sw_lock_r:+.2f}R LOCKED)"
                         elif is_mid_lock_eligible and prog_mid_r >= MID_PROFIT_LOCK_TRIGGER_R:
                             cand_step_sl = compute_mid_profit_lock_sl(
                                 direction=direction, entry_price=entry_price, risk_step=be_risk_step,
@@ -3632,27 +3646,27 @@ class SharkExchangeExecutor:
 
                         if cand_step_sl is not None and (time.time() - self._tp_sl_heal_lock.get(sym + step_lock_tag, 0) >= 20):
                             clean_mid_sl = round_price(sym, cand_step_sl)
-                            if await self.modify_stop_loss(session, sym, direction, clean_mid_sl, pos_qty_abs, is_trailed=True):
+                            if await self.modify_stop_loss(session, sym, direction, clean_mid_sl, pos_qty_abs, is_trailed=step_is_be):
                                 actual_mid_sl = float(self._last_placed_sl.get(sym) or clean_mid_sl)
                                 mid_or_sweep_locked_this_tick = True
                                 self._tp_sl_heal_lock[sym + step_lock_tag] = time.time()
-                                self._tp_sl_heal_lock[sym + "_auto_be"] = time.time()
+                                if step_is_be:
+                                    self._tp_sl_heal_lock[sym + "_auto_be"] = time.time()
                                 live_sl_order_p = actual_mid_sl
                                 if self._can_mutate_global_state():
                                     from state import update_latest_shark_state
-                                    update_latest_shark_state(sym, {
-                                        "cur_sl": actual_mid_sl,
-                                        "be_hit": True,
-                                        "be_hit_time_shield": True,
-                                        "continuation_trailed": True,
-                                        "chop_be_locked": False,
-                                    })
+                                    st_ml_upd = {"cur_sl": actual_mid_sl, "continuation_trailed": True, "chop_be_locked": False}
+                                    if step_is_be:
+                                        st_ml_upd["be_hit"] = True
+                                        st_ml_upd["be_hit_time_shield"] = True
+                                    update_latest_shark_state(sym, st_ml_upd)
                                 if state_entry is not None:
                                     state_entry["cur_sl"] = actual_mid_sl
-                                    state_entry["be_hit"] = True
-                                    state_entry["be_hit_time_shield"] = True
                                     state_entry["continuation_trailed"] = True
                                     state_entry["chop_be_locked"] = False
+                                    if step_is_be:
+                                        state_entry["be_hit"] = True
+                                        state_entry["be_hit_time_shield"] = True
                                 sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_mid_sl, "quantity": pos_qty_abs}]
                                 logger.info(f"🛡️ {step_lock_desc}: {sym} [{direction}] Mark={mark_p} -> SL locked at {actual_mid_sl}")
                                 await self.send_alert(
@@ -3844,6 +3858,55 @@ class SharkExchangeExecutor:
                                     )
                     except Exception as e_stag:
                         logger.warning(f"Pre-TP stagnation check error for {sym}: {e_stag}")
+
+                # Failed-Breakout Early Cut (2 consecutive closed candles reclaiming wrong side of EMA26):
+                # Cuts losing fakeouts from -1.0R down to ~ -0.45R before hitting full SL.
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
+                    try:
+                        is_tp1_fb = bool(state_entry and state_entry.get("tp1_hit"))
+                        if (
+                            not is_tp1_fb
+                            and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
+                            and not self._tp_sl_heal_lock.get(sym + "_failed_reclaim_done")
+                        ):
+                            from indicators import compute_failed_breakout_early_cut_sl, infer_tf_label_from_state
+                            from market_cache import get_symbol_tf_ema26_reclaim_snapshot
+                            tf_fb = infer_tf_label_from_state(state_entry) or "1H"
+                            reclaim_snap = get_symbol_tf_ema26_reclaim_snapshot(sym, tf_label=tf_fb)
+                            if reclaim_snap:
+                                age_mins_fb = max(0.0, (now_utc - pos_time).total_seconds() / 60.0)
+                                cand_fb_sl = compute_failed_breakout_early_cut_sl(
+                                    direction=direction,
+                                    entry_price=entry_price,
+                                    risk_step=be_risk_step,
+                                    mark_price=mark_p,
+                                    current_sl=live_sl_order_p,
+                                    age_minutes=age_mins_fb,
+                                    tf_label=tf_fb,
+                                    two_bar_below_ema26=bool(reclaim_snap.get("two_bar_below_ema26")),
+                                    two_bar_above_ema26=bool(reclaim_snap.get("two_bar_above_ema26")),
+                                )
+                                if cand_fb_sl is not None:
+                                    clean_fb_sl = round_price(sym, cand_fb_sl)
+                                    if await self.modify_stop_loss(session, sym, direction, clean_fb_sl, pos_qty_abs, is_trailed=False):
+                                        actual_fb_sl = float(self._last_placed_sl.get(sym) or clean_fb_sl)
+                                        self._tp_sl_heal_lock[sym + "_failed_reclaim_done"] = time.time()
+                                        live_sl_order_p = actual_fb_sl
+                                        if self._can_mutate_global_state():
+                                            from state import update_latest_shark_state
+                                            update_latest_shark_state(sym, {"cur_sl": actual_fb_sl})
+                                        if state_entry is not None:
+                                            state_entry["cur_sl"] = actual_fb_sl
+                                        sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_fb_sl, "quantity": pos_qty_abs}]
+                                        logger.info(f"🛡️ FAILED-BREAKOUT EARLY CUT: {sym} [{direction}] ({tf_fb} 2-bar EMA26 reclaim) -> SL tightened to {actual_fb_sl}")
+                                        await self.send_alert(
+                                            f"🛡️ <b>FAILED-BREAKOUT EARLY CUT (-0.45R CAP)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                            f"<b>Asset:</b> {sym} [{direction}] ({tf_fb})\n"
+                                            f"<b>Reason:</b> 2 consecutive closed candles reclaimed wrong side of EMA 26\n"
+                                            f"<b>SL Tightened:</b> <code>{format_price(actual_fb_sl)}</code>"
+                                        )
+                    except Exception as e_fb:
+                        logger.warning(f"Failed-breakout early cut check error for {sym}: {e_fb}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and not full_trail_locked_this_tick:
