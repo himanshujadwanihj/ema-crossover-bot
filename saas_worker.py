@@ -885,6 +885,8 @@ async def dispatch_candidate_batch(
                     trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
                     trail_gap_r=float(cand.get("trail_gap_r") or 0.0),
                     auto_be_r=cand.get("auto_be_r"),
+                    tf_label=str(cand.get("tf_label") or ""),
+                    unique_key=str(cand.get("unique_key") or ""),
                 )
             except Exception as e_exec:
                 logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

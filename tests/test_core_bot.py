@@ -6228,10 +6228,85 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
                  patch("config.is_btc_symbol", return_value=False):
                 await sw.dispatch_candidate_batch(
                     MagicMock(),
-                    [{"symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.0, "tp1": 102.90, "tp2": 102.90, "unique_key": "1H_Test", "candle_ts": "2026-12-11T00:00:00"}],
+                    [{"symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.0, "tp1": 102.90, "tp2": 102.90, "tf_label": "1H", "unique_key": "1H_Test", "candle_ts": "2026-12-11T00:00:00"}],
                     _skip_remote_forward=True,
                 )
                 self.assertAlmostEqual(float(mock_sw_ex.execute_signal_trade.call_args.kwargs["target_r"]), 1.45, places=2)
+                self.assertEqual(mock_sw_ex.execute_signal_trade.call_args.kwargs["tf_label"], "1H")
+                self.assertEqual(mock_sw_ex.execute_signal_trade.call_args.kwargs["unique_key"], "1H_Test")
+
+        # 5. SaaS DB user_trade_states persists tf_label & unique_key and _load_account_symbol_state avoids stale 5.0
+        from saas_db import SaaSStore
+        from executor import MultiAccountExecutor
+        with tempfile.TemporaryDirectory() as db_tmp:
+            db = SaaSStore(db_path=os.path.join(db_tmp, "parity.sqlite3"))
+            uid = db.create_user("parity@test.in", "Pass12345!", "Parity User")["id"]
+            aid = db.upsert_exchange_account(uid, api_key="key12345678", api_secret="sec12345678", label="CustAcc")["id"]
+            db.upsert_trade_state(
+                uid, aid, "XAUUSDT", "BUY", "open",
+                entry_price=3600.0, initial_sl=3569.4, cur_sl=3569.4,
+                tf_label="1H", unique_key="1H_XAU_Test", is_choppy_entry=True,
+            )
+            ex_saas = SharkExchangeExecutor("CustAcc", "key12345678", "sec12345678", "http://127.0.0.1", user_id=uid, account_id=aid)
+            with patch("executor.get_saas_db", return_value=db):
+                st_saas = ex_saas._load_account_symbol_state("XAUUSDT")
+            self.assertAlmostEqual(st_saas["target_r"], ind.FULL_TRAIL_DEFAULT_TARGET_R, places=2)
+            self.assertEqual(st_saas["tf_label"], "1H")
+            self.assertEqual(st_saas["unique_key"], "1H_XAU_Test")
+            self.assertTrue(st_saas["is_choppy_entry"])
+
+            # Gold 1H (0.85%) SL floor preserved via SaaS DB state tf_label inside place_tp_limits
+            ex_saas.get_open_orders = AsyncMock(return_value=[])
+            ex_saas.get_open_position = AsyncMock(return_value={"positionId": "p_au_s", "symbol": "XAUUSDT", "positionType": "LONG", "entryPrice": "3600.0", "quantity": "0.1"})
+            ex_saas.execute_fill_protection = AsyncMock(return_value=True)
+            ex_saas.modify_stop_loss = AsyncMock(return_value=True)
+            with patch("executor.get_saas_db", return_value=db):
+                await ex_saas.place_tp_limits(MagicMock(), "XAUUSDT", "BUY", 3600.0, 3655.0, 3655.0, initial_sl=3590.0)
+            self.assertLessEqual(float(ex_saas.execute_fill_protection.call_args.kwargs["sl"]), 3600.0 * (1.0 - 0.0085) + 0.05)
+
+            # 6. MultiAccountExecutor.place_tp_limits forwards target_r and tf_label cleanly
+            multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+            child_acc = MagicMock()
+            child_acc.is_configured.return_value = True
+            child_acc.get_open_position = AsyncMock(return_value={"positionId": "p_m", "symbol": "XAUUSDT", "quantity": "0.1"})
+            child_acc.place_tp_limits = AsyncMock(return_value=True)
+            multi.accounts = [child_acc]
+            with patch("saas_db.get_saas_db", return_value=db):
+                ok_multi = await multi.place_tp_limits(
+                    MagicMock(), "XAUUSDT", "BUY", 3600.0, 3654.0, 3654.0,
+                    initial_sl=3569.4, target_r=1.8, tf_label="1H",
+                )
+            self.assertTrue(ok_multi)
+            self.assertEqual(child_acc.place_tp_limits.call_args.kwargs["target_r"], 1.8)
+            self.assertEqual(child_acc.place_tp_limits.call_args.kwargs["tf_label"], "1H")
+
+            # 7. Cold-cache sync uses DB is_choppy_entry fallback when live ADX snapshot is None
+            db.upsert_trade_state(
+                uid, aid, "SOLUSDT", "BUY", "open",
+                entry_price=100.0, initial_sl=98.0, cur_sl=98.0, tp1=103.6,
+                target_r=1.8, full_trail_mode=True, trail_trigger_r=1.25, trail_lock_r=1.02,
+                is_choppy_entry=True,
+            )
+            ex_ch = SharkExchangeExecutor("CustAcc", "key12345678", "sec12345678", "http://127.0.0.1", user_id=uid, account_id=aid)
+            ex_ch.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "SOLUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+                {"symbol": "SOLUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+            ])
+            ex_ch.get_open_positions = AsyncMock(return_value=[
+                {"positionId": "p_ch", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "101.60", "quantity": "1.0"}
+            ])
+            ex_ch.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex_ch.modify_stop_loss = AsyncMock(return_value=True)
+            ex_ch.send_alert = AsyncMock()
+            with patch("executor.get_saas_db", return_value=db), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=101.60)), \
+                 patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(None, None)), \
+                 patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False):
+                await ex_ch.sync_and_manage_live_orders(MagicMock())
+            self.assertTrue(ex_ch.modify_stop_loss.called)
+            self.assertGreaterEqual(float(ex_ch.modify_stop_loss.call_args.args[3]), 100.20)
 
 
 if __name__ == "__main__":

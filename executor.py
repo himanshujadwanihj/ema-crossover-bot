@@ -757,8 +757,9 @@ class SharkExchangeExecutor:
                     tp1_px = float(row.get("tp1") or 0.0)
                     r_u = abs(e_px - isl_px) if (e_px > 0 and isl_px > 0 and e_px != isl_px) else 0.0
                     imp_r = round(abs(tp1_px - e_px) / r_u, 2) if (r_u > 0 and tp1_px > 0) else 0.0
+                    from indicators import FULL_TRAIL_DEFAULT_TARGET_R
                     stored_tr = float(row.get("target_r") or 0.0)
-                    eff_tr = stored_tr if stored_tr > 0 else (imp_r if imp_r > 0 else 5.0)
+                    eff_tr = stored_tr if stored_tr > 0 else (imp_r if imp_r > 0 else FULL_TRAIL_DEFAULT_TARGET_R)
                     st_entry_dict = {
                         "entry": e_px,
                         "entry_price": e_px,
@@ -791,6 +792,10 @@ class SharkExchangeExecutor:
                         st_entry_dict["is_choppy_entry"] = bool(int(row.get("is_choppy_entry")))
                     if row.get("auto_be_r") is not None and float(row.get("auto_be_r")) >= 0.0:
                         st_entry_dict["auto_be_r"] = float(row.get("auto_be_r"))
+                    if str(row.get("tf_label") or "").strip():
+                        st_entry_dict["tf_label"] = str(row.get("tf_label")).strip()
+                    if str(row.get("unique_key") or "").strip():
+                        st_entry_dict["unique_key"] = str(row.get("unique_key")).strip()
                     return st_entry_dict
             except Exception as e:
                 logger.debug(f"Tenant state read error for {clean_sym}: {e}")
@@ -1773,14 +1778,16 @@ class SharkExchangeExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
-        preserve_tp: bool = False,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
         target_r: float = None,
         full_trail_mode: bool = None,
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
         auto_be_r: float = None,
+        tf_label: str = "",
+        unique_key: str = "",
     ) -> dict:
         if not hasattr(self, "_exec_lock") or self._exec_lock is None:
             self._exec_lock = asyncio.Lock()
@@ -1790,14 +1797,16 @@ class SharkExchangeExecutor:
                 aligned_count=aligned_count, adx=adx,
                 allow_during_maintenance=allow_during_maintenance,
                 force_market=force_market,
-                preserve_tp=preserve_tp,
                 is_choppy=is_choppy,
+                preserve_tp=preserve_tp,
                 target_r=target_r,
                 full_trail_mode=full_trail_mode,
                 trail_trigger_r=trail_trigger_r,
                 trail_lock_r=trail_lock_r,
                 trail_gap_r=trail_gap_r,
                 auto_be_r=auto_be_r,
+                tf_label=tf_label,
+                unique_key=unique_key,
             )
             return res
 
@@ -1815,14 +1824,16 @@ class SharkExchangeExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
-        preserve_tp: bool = False,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
         target_r: float = None,
         full_trail_mode: bool = None,
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
         auto_be_r: float = None,
+        tf_label: str = "",
+        unique_key: str = "",
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -2083,11 +2094,12 @@ class SharkExchangeExecutor:
                     "side": side,
                     "qty": total_qty
                 }
+            from indicators import FULL_TRAIL_DEFAULT_TARGET_R
             r_est_persist = float(target_r or 0.0)
             if r_est_persist <= 0 and clean_entry > 0 and clean_sl > 0 and clean_entry != clean_sl and clean_tp1 > 0:
                 r_est_persist = round(abs(clean_tp1 - clean_entry) / abs(clean_entry - clean_sl), 2)
             if r_est_persist <= 0:
-                r_est_persist = 1.8
+                r_est_persist = FULL_TRAIL_DEFAULT_TARGET_R
             ft_mode_persist = bool(full_trail_mode) if full_trail_mode is not None else (r_est_persist >= 1.35)
             self._persist_account_trade_state(
                 clean_sym,
@@ -2108,6 +2120,8 @@ class SharkExchangeExecutor:
                 entry_adx=float(adx or 0.0),
                 is_choppy_entry=is_choppy,
                 auto_be_r=float(auto_be_r) if auto_be_r is not None else None,
+                tf_label=str(tf_label or ""),
+                unique_key=str(unique_key or ""),
             )
             self._audit(
                 "entry",
@@ -2124,7 +2138,7 @@ class SharkExchangeExecutor:
                     self._invalidate_order_caches()
                     await self.place_tp_limits(
                         session, clean_sym, side, clean_entry, clean_tp1, clean_tp2,
-                        tp3=clean_tp3, initial_sl=clean_sl, adx=adx, target_r=r_est_persist,
+                        tp3=clean_tp3, initial_sl=clean_sl, adx=adx, target_r=r_est_persist, tf_label=tf_label,
                     )
                 except Exception as e_mkt_tp:
                     logger.debug(f"Immediate market TP placement deferred to monitor for {clean_sym}: {e_mkt_tp}")
@@ -5144,6 +5158,8 @@ class MultiAccountExecutor:
         tp3: float = None,
         initial_sl: float = None,
         adx: float = None,
+        target_r: float = None,
+        tf_label: str = "",
     ) -> bool:
         """Places/refreshes TP limits across ALL configured accounts holding an open position for symbol."""
         configured_accs = [acc for acc in self.accounts if acc.is_configured()]
@@ -5156,7 +5172,7 @@ class MultiAccountExecutor:
                 return None
             return await acc.place_tp_limits(
                 session, symbol, direction, entry, tp1, tp2,
-                tp3=tp3, initial_sl=initial_sl, adx=adx,
+                tp3=tp3, initial_sl=initial_sl, adx=adx, target_r=target_r, tf_label=tf_label,
             )
 
         from saas_db import get_saas_db
@@ -5317,15 +5333,17 @@ class MultiAccountExecutor:
         adx: float = None,
         allow_during_maintenance: bool = False,
         force_market: bool = False,
-        preserve_tp: bool = False,
         skip_accounts: list = None,
         is_choppy: bool = None,
+        preserve_tp: bool = False,
         target_r: float = None,
         full_trail_mode: bool = None,
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
         auto_be_r: float = None,
+        tf_label: str = "",
+        unique_key: str = "",
     ) -> dict:
         """
         Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
@@ -5363,14 +5381,16 @@ class MultiAccountExecutor:
                     tp3=tp3, aligned_count=aligned_count, adx=adx,
                     allow_during_maintenance=allow_during_maintenance,
                     force_market=force_market,
-                    preserve_tp=preserve_tp,
                     is_choppy=is_choppy,
+                    preserve_tp=preserve_tp,
                     target_r=target_r,
                     full_trail_mode=full_trail_mode,
                     trail_trigger_r=trail_trigger_r,
                     trail_lock_r=trail_lock_r,
                     trail_gap_r=trail_gap_r,
                     auto_be_r=auto_be_r,
+                    tf_label=tf_label,
+                    unique_key=unique_key,
                 )
 
         tasks = [_run_acc(acc) for acc in configured_accs]
@@ -5530,7 +5550,7 @@ class MultiAccountExecutor:
 
         sync_tasks = []
         now_utc = datetime.now(timezone.utc)
-        from indicators import clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent, get_btc_shock_context
+        from indicators import FULL_TRAIL_DEFAULT_TARGET_R, clamp_sl_to_asset_bounds, get_min_sl_percent, get_sl_cap_percent, get_btc_shock_context
         from market_cache import is_commodity_symbol, is_stock_symbol
         shock_ctx_p = get_btc_shock_context()
         parity_submitted: dict[tuple[str, str], list[str]] = {}
@@ -5585,7 +5605,7 @@ class MultiAccountExecutor:
                     sl_a = entry_a * (1.0 - fb_sl_p if direction == "BUY" else 1.0 + fb_sl_p)
                 if tp_a <= 0:
                     risk_a = abs(entry_a - sl_a) or (entry_a * min_sl_p)
-                    tp_a = entry_a + (1.5 * risk_a if direction == "BUY" else -1.5 * risk_a)
+                    tp_a = entry_a + (FULL_TRAIL_DEFAULT_TARGET_R * risk_a if direction == "BUY" else -FULL_TRAIL_DEFAULT_TARGET_R * risk_a)
 
                 for acc_b in configured_accs:
                     if acc_b.name == acc_a.name or sym in acc_pos[acc_b.name]:

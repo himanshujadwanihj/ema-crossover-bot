@@ -1614,6 +1614,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     "body_ratio": cross.get("body_ratio"),
                     "tf_label": label,
                     "cross_type": cross_type,
+                    "is_btc_continuation_trail": is_btc_cont_1h,
                 }
                 # BUG #1 FIX: Append instead of returning immediately.
                 # Collects signals from ALL timeframes (1H + 4H + 1D all captured).
