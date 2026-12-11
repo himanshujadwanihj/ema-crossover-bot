@@ -9,6 +9,13 @@
     body { background: #070b14; color: #e2e8f0; font-family: Inter, system-ui, sans-serif; }
     .glass { background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(12px); border: 1px solid rgba(51, 65, 85, 0.65); }
     .tab-btn.active { background: #0ea5e9; color: #fff; }
+    @media print {
+      body > *:not(#receipt-modal) { display: none !important; }
+      body { background: #ffffff !important; color: #0f172a !important; padding: 0 !important; margin: 0 !important; }
+      #receipt-modal { position: static !important; inset: auto !important; background: transparent !important; padding: 0 !important; display: block !important; overflow: visible !important; }
+      #receipt-modal .no-print-modal { display: none !important; }
+      #receipt-modal-card { box-shadow: none !important; border: none !important; max-width: 100% !important; width: 100% !important; margin: 0 !important; background: #ffffff !important; color: #0f172a !important; }
+    }
   </style>
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 </head>
@@ -612,6 +619,35 @@
 
         <div id="plans-grid" class="grid grid-cols-1 md:grid-cols-3 gap-5"></div>
         <div id="billing-msg" class="hidden glass rounded-xl p-4 text-xs text-sky-300"></div>
+
+        <!-- PAYMENT RECEIPTS & BILLING HISTORY -->
+        <div class="glass rounded-2xl p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-white text-sm">🧾 Payment Receipts &amp; Billing History</h3>
+              <p class="text-[11px] text-slate-400">Official INR receipts for every plan payment, renewal, UPI transfer, and coupon redemption. Click <span class="text-sky-300 font-semibold">View / PDF</span> to print or download PDF.</p>
+            </div>
+            <button type="button" onclick="loadMyReceipts()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold">↻ Refresh Receipts</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th class="py-2">Receipt No.</th>
+                  <th>Date (IST)</th>
+                  <th>Plan</th>
+                  <th>Method &amp; Ref</th>
+                  <th>Amount Paid</th>
+                  <th>Valid Until (IST)</th>
+                  <th>Receipt</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-billing-receipts" class="divide-y divide-slate-800/70">
+                <tr><td colspan="7" class="py-4 text-center text-slate-500">Loading payment receipts...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <!-- TAB 4: EXECUTION LOGS -->
@@ -849,6 +885,21 @@
       </div>
     </section>
   </main>
+
+  <!-- PRINTABLE / PDF PAYMENT RECEIPT MODAL -->
+  <div id="receipt-modal" class="hidden fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm overflow-y-auto p-4 sm:p-6">
+    <div id="receipt-modal-card" class="max-w-2xl mx-auto bg-white text-slate-900 rounded-2xl shadow-2xl overflow-hidden border border-slate-200 my-4">
+      <div class="no-print-modal flex items-center justify-between gap-2 px-5 py-3 bg-slate-900 text-white border-b border-slate-800">
+        <div class="text-xs font-bold tracking-wide uppercase text-sky-300">Official Payment Receipt</div>
+        <div class="flex items-center gap-2">
+          <button type="button" onclick="printCurrentReceipt()" class="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold">🖨 Print / Save PDF</button>
+          <button type="button" onclick="openCurrentReceiptFullPage()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold">↗ Open Full View</button>
+          <button type="button" onclick="closeReceiptModal()" class="px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-bold">✕ Close</button>
+        </div>
+      </div>
+      <div id="receipt-modal-body" class="p-6 sm:p-8 text-sm"></div>
+    </div>
+  </div>
 
   <script>
     let authMode = 'login';
@@ -1194,6 +1245,7 @@
         }
       }
       await loadLiveStats();
+      await loadMyReceipts();
     }
 
     let pendingCheckoutRef = '';
@@ -1722,7 +1774,8 @@
       if (od.activated_immediately) {
         clearAppliedCoupon();
         const planTitle = (plansCatalog[planCode] && plansCatalog[planCode].name) || planCode;
-        showBillingMsg(`🎉 <b>${escHtml(planTitle)} Activated Free!</b> Coupon <b>${escHtml(od.coupon_code || couponCode)}</b> applied. Unlocking your setup...`);
+        const rBtn = formatReceiptInlineTag(od.receipt, od.reference_id);
+        showBillingMsg(`🎉 <b>${escHtml(planTitle)} Activated Free!</b> Coupon <b>${escHtml(od.coupon_code || couponCode)}</b> applied.${rBtn} Unlocking your setup...`);
         window.__initialTabChosen = false;
         await bootPortal();
         navigateAfterPayment(od.next_step);
@@ -1774,7 +1827,8 @@
             const readyNote = verData.next_step === 'ready_trading'
               ? 'Your existing Shark Exchange API key is already verified — Auto-Trading resumed automatically!'
               : 'Opening your access...';
-            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code> — ${readyNote}`);
+            const rBtn = formatReceiptInlineTag(verData.receipt, verData.order_id || rzpResp.razorpay_order_id);
+            showBillingMsg(`✅ <b>Payment Verified &amp; ${escHtml(planMeta.name || planCode)} Activated!</b> Order: <code>${escHtml(verData.order_id || rzpResp.razorpay_order_id)}</code>.${rBtn} ${readyNote}`);
             window.__initialTabChosen = false;
             await bootPortal();
             navigateAfterPayment(verData.next_step);
@@ -1817,7 +1871,8 @@
       if (data.ok && data.activated_immediately) {
         clearAppliedCoupon();
         const ent = data.entitlements || {};
-        msgEl.innerHTML = `🎁 <b>Coupon ${escHtml(data.coupon_code || '')} Redeemed!</b> Saved ₹${Number(data.discount_inr || 0).toLocaleString('en-IN')} — <b>${escHtml(ent.plan_name || planCode)}</b> activated immediately! Opening Setup...`;
+        const rBtn = formatReceiptInlineTag(data.receipt, data.reference_id);
+        msgEl.innerHTML = `🎁 <b>Coupon ${escHtml(data.coupon_code || '')} Redeemed!</b> Saved ₹${Number(data.discount_inr || 0).toLocaleString('en-IN')} — <b>${escHtml(ent.plan_name || planCode)}</b> activated immediately!${rBtn} Opening Setup...`;
         window.__initialTabChosen = false;
         await bootPortal();
         if (data.next_step === 'connect_exchange' || data.next_step === 'test_connection' || data.next_step === 'link_telegram') {
@@ -1894,7 +1949,8 @@
         const msgEl = document.getElementById('billing-msg');
         if (msgEl) {
           msgEl.classList.remove('hidden');
-          msgEl.innerHTML = `✅ <b>Payment Verified!</b> Your <b>${escHtml(ent.plan_name || ent.plan_code)}</b> plan is now active. Launching setup automatically...`;
+          const rBtn = formatReceiptInlineTag(d.receipt, (d.latest_checkout && d.latest_checkout.reference_id) || '');
+          msgEl.innerHTML = `✅ <b>Payment Verified!</b> Your <b>${escHtml(ent.plan_name || ent.plan_code)}</b> plan is now active.${rBtn} Launching setup automatically...`;
         }
         window.__initialTabChosen = false;
         await bootPortal();
@@ -2069,6 +2125,197 @@
       }).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No matching customers found</td></tr>';
     }
 
+    let myReceiptsCache = {};
+    let activeReceiptRef = '';
+
+    function fmtProviderName(provider) {
+      const p = String(provider || '').toLowerCase();
+      if (p === 'razorpay') return 'Razorpay India (UPI/Card)';
+      if (p === 'coupon') return '100% Promo Coupon';
+      if (p === 'manual_upi') return 'Manual UPI (Verified)';
+      return provider || 'Online';
+    }
+
+    function fmtReceiptInr(val) {
+      const n = Math.round(Number(val || 0));
+      return '₹' + n.toLocaleString('en-IN');
+    }
+
+    function formatReceiptInlineTag(receipt, fallbackRef) {
+      if (receipt && receipt.reference_id) myReceiptsCache[receipt.reference_id] = receipt;
+      if (receipt && receipt.receipt_no) myReceiptsCache[receipt.receipt_no] = receipt;
+      const refVal = (receipt && (receipt.reference_id || receipt.receipt_no)) || fallbackRef || '';
+      const recNo = (receipt && receipt.receipt_no) ? `Receipt <code>${escHtml(receipt.receipt_no)}</code>` : 'Official Receipt';
+      if (!refVal) return '';
+      return ` ${recNo} <button type="button" onclick="openReceiptByRef('${escHtml(refVal)}')" class="ml-2 px-2.5 py-0.5 rounded-md bg-sky-500/25 hover:bg-sky-500/40 text-sky-200 border border-sky-400/40 font-bold text-[11px]">🧾 View / PDF Receipt</button>`;
+    }
+
+    async function loadMyReceipts() {
+      const tb = document.getElementById('tbl-billing-receipts');
+      if (!tb || !token) return;
+      try {
+        const res = await apiFetch('/api/billing/receipts');
+        if (!res.ok) return;
+        const data = await res.json();
+        const list = data.receipts || [];
+        list.forEach(r => {
+          if (r.reference_id) myReceiptsCache[r.reference_id] = r;
+          if (r.receipt_no) myReceiptsCache[r.receipt_no] = r;
+        });
+        if (!list.length) {
+          tb.innerHTML = '<tr><td colspan="7" class="py-5 text-center text-slate-500">No paid receipts yet. Your official receipt will appear here automatically after payment.</td></tr>';
+          return;
+        }
+        tb.innerHTML = list.map(r => {
+          const refArg = escHtml(r.reference_id || r.receipt_no || '');
+          const discBadge = Number(r.discount_inr || 0) > 0
+            ? `<div class="text-[10px] text-emerald-300">Saved ${fmtReceiptInr(r.discount_inr)}${r.coupon_code ? ` (${escHtml(r.coupon_code)})` : ''}</div>`
+            : '';
+          const payIdNote = (r.payment_id && r.payment_id !== r.reference_id)
+            ? `<div class="text-[10px] text-slate-500 font-mono">Pay: ${escHtml(r.payment_id)}</div>`
+            : '';
+          return `
+            <tr>
+              <td class="py-2.5 font-mono font-bold text-sky-300">${escHtml(r.receipt_no || '-')}</td>
+              <td class="text-slate-300">${escHtml(r.paid_at_ist || '-')}</td>
+              <td>
+                <div class="font-semibold text-white">${escHtml(r.plan_name || r.plan_code || '-')}</div>
+                <div class="text-[10px] text-slate-400">${Number(r.duration_days || 30)} days</div>
+              </td>
+              <td>
+                <div class="text-slate-200">${escHtml(fmtProviderName(r.provider))}</div>
+                <div class="text-[10px] text-slate-500 font-mono">${escHtml(r.reference_id || '-')}</div>
+                ${payIdNote}
+              </td>
+              <td>
+                <div class="font-mono font-bold text-emerald-300">${fmtReceiptInr(r.final_inr)} ${escHtml(r.currency || 'INR')}</div>
+                ${discBadge}
+              </td>
+              <td class="text-slate-300 text-[11px]">${escHtml(r.valid_until_ist || 'Active')}</td>
+              <td>
+                <button type="button" onclick="openReceiptByRef('${refArg}')" class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 font-bold text-[11px] whitespace-nowrap">🧾 View / PDF</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      } catch (eRec) {
+        console.warn('Receipt list error:', eRec);
+      }
+    }
+
+    function renderReceiptModal(r) {
+      if (!r) return;
+      activeReceiptRef = r.reference_id || r.receipt_no || '';
+      if (activeReceiptRef) myReceiptsCache[activeReceiptRef] = r;
+      const body = document.getElementById('receipt-modal-body');
+      const modal = document.getElementById('receipt-modal');
+      if (!body || !modal) return;
+      const discVal = Number(r.discount_inr || 0);
+      const cpnTag = r.coupon_code ? ` (${escHtml(r.coupon_code)})` : '';
+      const discHtml = (discVal > 0 || r.coupon_code)
+        ? `<div class="flex justify-between py-2 text-emerald-700 font-semibold border-b border-slate-100"><span>Coupon Discount${cpnTag}</span><span>-${fmtReceiptInr(discVal)}</span></div>`
+        : '';
+      const payHtml = (r.payment_id && r.payment_id !== r.reference_id)
+        ? `<div class="flex justify-between py-1"><span class="text-slate-500">Payment ID</span><span class="font-mono text-slate-800">${escHtml(r.payment_id)}</span></div>`
+        : '';
+      body.innerHTML = `
+        <div class="rounded-xl bg-gradient-to-r from-slate-900 to-sky-800 text-white p-5 flex flex-wrap justify-between items-start gap-4 mb-6">
+          <div>
+            <div class="text-xl font-black tracking-tight">AlphaSniper</div>
+            <div class="text-[11px] uppercase tracking-widest text-sky-200 mt-1">Official Payment Receipt</div>
+          </div>
+          <div class="text-right">
+            <span class="inline-block px-2.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 font-extrabold text-[10px] tracking-wider">PAID</span>
+            <div class="font-mono font-bold text-sm mt-2">${escHtml(r.receipt_no || '-')}</div>
+            <div class="text-xs text-slate-200">${escHtml(r.paid_at_ist || '-')}</div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4 mb-6 text-xs">
+          <div>
+            <div class="text-[10px] uppercase font-bold text-slate-500 mb-1">Billed To</div>
+            <div class="font-bold text-slate-900 text-sm">${escHtml(r.customer_name || 'Customer')}</div>
+            <div class="text-slate-600">${escHtml(r.customer_email || '-')}</div>
+            ${r.customer_telegram ? `<div class="text-slate-500 mt-0.5">Telegram ID: ${escHtml(r.customer_telegram)}</div>` : ''}
+          </div>
+          <div class="sm:text-right">
+            <div class="text-[10px] uppercase font-bold text-slate-500 mb-1">Subscription Validity</div>
+            <div class="font-bold text-slate-900 text-sm">${escHtml(r.plan_name || r.plan_code || '-')}</div>
+            <div class="text-slate-600">${Number(r.duration_days || 30)} Days Access</div>
+            <div class="text-sky-700 font-semibold mt-0.5">Valid Until: ${escHtml(r.valid_until_ist || 'Active')}</div>
+          </div>
+        </div>
+
+        <div class="border-t border-b border-slate-200 mb-5 text-xs">
+          <div class="flex justify-between py-2.5 border-b border-slate-100">
+            <span class="text-slate-700">${escHtml(r.plan_name || r.plan_code || 'Plan')} (${Number(r.duration_days || 30)} Days)</span>
+            <span class="font-semibold text-slate-900">${fmtReceiptInr(r.base_inr)}</span>
+          </div>
+          ${discHtml}
+          <div class="flex justify-between py-3 text-base font-extrabold text-slate-900">
+            <span>Total Amount Paid (${escHtml(r.currency || 'INR')})</span>
+            <span class="text-sky-700">${fmtReceiptInr(r.final_inr)}</span>
+          </div>
+        </div>
+
+        <div class="space-y-1 text-xs mb-6">
+          <div class="flex justify-between py-1"><span class="text-slate-500">Payment Method</span><span class="font-semibold text-slate-900">${escHtml(fmtProviderName(r.provider))}</span></div>
+          <div class="flex justify-between py-1"><span class="text-slate-500">Order / Reference ID</span><span class="font-mono text-slate-800">${escHtml(r.reference_id || '-')}</span></div>
+          ${payHtml}
+        </div>
+
+        <div class="border-t border-dashed border-slate-300 pt-4 text-center text-[11px] text-slate-500 space-y-1">
+          <div>Support WhatsApp: <b class="text-slate-700">8006223423</b> &bull; AlphaSniper Automated SaaS Billing</div>
+          <div class="text-[10px] text-slate-400">Computer-generated payment receipt. Use "Print / Save PDF" above to download as PDF.</div>
+        </div>
+      `;
+      modal.classList.remove('hidden');
+    }
+
+    async function openReceiptByRef(ref) {
+      const cleanRef = String(ref || '').trim();
+      if (!cleanRef) return;
+      if (myReceiptsCache[cleanRef]) {
+        renderReceiptModal(myReceiptsCache[cleanRef]);
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/billing/receipt/' + encodeURIComponent(cleanRef));
+        const data = await res.json();
+        if (!res.ok || !data.receipt) {
+          alert(data.error || 'Receipt not found.');
+          return;
+        }
+        renderReceiptModal(data.receipt);
+      } catch (eOpen) {
+        alert('Could not load receipt details.');
+      }
+    }
+
+    function closeReceiptModal() {
+      const modal = document.getElementById('receipt-modal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    function printCurrentReceipt() {
+      window.print();
+    }
+
+    async function openCurrentReceiptFullPage() {
+      if (!activeReceiptRef) return;
+      try {
+        const res = await apiFetch('/api/billing/receipt/' + encodeURIComponent(activeReceiptRef) + '?format=html');
+        if (!res.ok) return;
+        const htmlTxt = await res.text();
+        const w = window.open('', '_blank');
+        if (w) {
+          w.document.open();
+          w.document.write(htmlTxt);
+          w.document.close();
+        }
+      } catch (eFull) {}
+    }
+
     function renderAdminCheckouts(checkouts, rev) {
       const sumEl = document.getElementById('admin-revenue-summary');
       if (sumEl) {
@@ -2082,7 +2329,9 @@
         const stCls = st === 'paid' ? 'bg-emerald-500/20 text-emerald-300' : (st === 'pending' ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-700 text-slate-300');
         const actionBtn = st === 'pending'
           ? `<button type="button" onclick="approveCheckoutSession('${escHtml(c.reference_id)}')" class="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold">${c.provider === 'manual_upi' ? '✓ Approve UPI' : '✓ Manual Activate'}</button>`
-          : '<span class="text-[10px] text-slate-500">—</span>';
+          : (st === 'paid'
+            ? `<button type="button" onclick="openReceiptByRef('${escHtml(c.reference_id)}')" class="px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 font-bold text-[11px]">🧾 Receipt</button>`
+            : '<span class="text-[10px] text-slate-500">—</span>');
         return `
           <tr>
             <td class="py-2 font-mono text-[10px] text-slate-400">${escHtml(fmtAdminUtc(c.created_at))}</td>

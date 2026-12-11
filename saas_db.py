@@ -1811,9 +1811,11 @@ class SaaSStore:
         currency: str = "INR",
         coupon_code: str = "",
         discount_inr: int = 0,
+        status: str = "pending",
     ) -> Dict[str, Any]:
         now = _utc_now_iso()
         ref = str(reference_id).strip()
+        st_clean = str(status or "pending").strip().lower() or "pending"
         norm_cpn = self.normalize_coupon_code(coupon_code) if coupon_code else ""
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -1822,10 +1824,12 @@ class SaaSStore:
                     user_id, plan_code, provider, reference_id, checkout_url,
                     amount_minor, currency, coupon_code, discount_inr, status, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                ON CONFLICT(reference_id) DO UPDATE SET updated_at = excluded.updated_at
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(reference_id) DO UPDATE SET
+                    status = CASE WHEN checkout_sessions.status = 'paid' THEN 'paid' ELSE excluded.status END,
+                    updated_at = excluded.updated_at
                 """,
-                (int(user_id), plan_code, provider, ref, checkout_url, int(amount_minor), currency, norm_cpn, int(discount_inr), now, now),
+                (int(user_id), plan_code, provider, ref, checkout_url, int(amount_minor), currency, norm_cpn, int(discount_inr), st_clean, now, now),
             )
             row = conn.execute("SELECT * FROM checkout_sessions WHERE reference_id = ?", (ref,)).fetchone()
             return dict(row) if row else {}
@@ -2157,6 +2161,218 @@ class SaaSStore:
                 "UPDATE checkout_sessions SET status = ?, updated_at = ? WHERE reference_id = ?",
                 (str(status).strip().lower(), now, str(reference_id).strip()),
             )
+
+    @staticmethod
+    def _format_ist_dt_str(iso_str: str) -> str:
+        dt = _parse_iso(iso_str)
+        if not dt:
+            return str(iso_str or "")
+        ist_dt = dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        return ist_dt.strftime("%d %b %Y, %I:%M %p IST")
+
+    @staticmethod
+    def _build_receipt_no(reference_id: str, paid_iso: str) -> str:
+        dt = _parse_iso(paid_iso) or datetime.now(timezone.utc)
+        ymd = dt.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%Y%m%d")
+        clean_tail = re.sub(r"[^A-Z0-9]", "", str(reference_id or "").upper())
+        suffix = (clean_tail[-6:] if len(clean_tail) >= 6 else clean_tail) or "000000"
+        return f"AS-{ymd}-{suffix}"
+
+    @staticmethod
+    def _extract_payment_meta_from_raw(raw_payload: str) -> Tuple[str, str, str]:
+        """Returns (order_or_ref_id, payment_id, coupon_code) from stored payment_events JSON."""
+        if not raw_payload:
+            return "", "", ""
+        try:
+            obj = json.loads(raw_payload)
+        except Exception:
+            return "", "", ""
+        if not isinstance(obj, dict):
+            return "", "", ""
+        oid = str(obj.get("razorpay_order_id") or obj.get("reference_id") or "").strip()
+        pid = str(obj.get("razorpay_payment_id") or obj.get("payment_id") or "").strip()
+        cpn = str(obj.get("coupon_code") or "").strip()
+        payload_node = obj.get("payload")
+        if isinstance(payload_node, dict):
+            pay_ent = (payload_node.get("payment") or {}).get("entity") or {}
+            ord_ent = (payload_node.get("order") or {}).get("entity") or {}
+            pl_ent = (payload_node.get("payment_link") or {}).get("entity") or {}
+            sub_ent = (payload_node.get("subscription") or {}).get("entity") or {}
+            if not pid:
+                pid = str(pay_ent.get("id") or "").strip()
+            if not oid:
+                oid = str(sub_ent.get("id") or ord_ent.get("id") or pl_ent.get("id") or pay_ent.get("order_id") or "").strip()
+            notes = pl_ent.get("notes") or ord_ent.get("notes") or pay_ent.get("notes") or sub_ent.get("notes") or {}
+            if not cpn and isinstance(notes, dict):
+                cpn = str(notes.get("coupon_code") or "").strip()
+        return oid, pid, cpn
+
+    def get_user_payment_receipts(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        uid = int(user_id)
+        with self._lock, self._connect() as conn:
+            user_row = conn.execute(
+                "SELECT id, full_name, email, telegram_chat_id FROM users WHERE id = ?",
+                (uid,),
+            ).fetchone()
+            if not user_row:
+                return []
+            sub_row = conn.execute(
+                "SELECT plan_code, status, provider_sub_id, starts_at, valid_until FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            cs_rows = conn.execute(
+                "SELECT * FROM checkout_sessions WHERE user_id = ? AND status = 'paid' ORDER BY id DESC LIMIT ?",
+                (uid, int(limit)),
+            ).fetchall()
+            ev_rows = conn.execute(
+                """
+                SELECT * FROM payment_events
+                WHERE user_id = ? AND status IN (
+                    'verified', 'payment_link.paid', 'payment.captured', 'order.paid',
+                    'subscription.activated', 'subscription.charged', 'coupon.redeemed_100pct', 'manual.approved'
+                )
+                ORDER BY id DESC LIMIT ?
+                """,
+                (uid, int(limit) * 2),
+            ).fetchall()
+
+        cust_name = str(user_row["full_name"] or user_row["email"] or f"Customer #{uid}")
+        cust_email = str(user_row["email"] or "")
+        cust_tg = str(user_row["telegram_chat_id"] or "")
+        sub_dict = dict(sub_row) if sub_row else {}
+
+        pay_by_ref: Dict[str, Tuple[str, str]] = {}
+        for ev in ev_rows:
+            oid, pid, cpn = self._extract_payment_meta_from_raw(ev["raw_payload"] or "")
+            for key_cand in (oid, str(ev["event_id"] or "")):
+                if key_cand and (pid or cpn):
+                    prev_pid, prev_cpn = pay_by_ref.get(key_cand, ("", ""))
+                    pay_by_ref[key_cand] = (pid or prev_pid, cpn or prev_cpn)
+
+        receipts: List[Dict[str, Any]] = []
+        seen_refs: set[str] = set()
+
+        def _append_receipt(
+            *,
+            ref_id: str,
+            pay_id: str,
+            plan_code: str,
+            provider: str,
+            amount_minor: int,
+            discount_inr: int,
+            coupon_code: str,
+            currency: str,
+            paid_at: str,
+        ) -> None:
+            if not ref_id or ref_id in seen_refs:
+                return
+            seen_refs.add(ref_id)
+            meta = PLAN_ENTITLEMENTS.get(plan_code, {})
+            plan_name = str(meta.get("name") or plan_code)
+            dur_days = int(meta.get("duration_days") or 30)
+            base_inr = int(meta.get("price_inr") or 0)
+            final_inr = round(float(amount_minor or 0) / 100.0, 2)
+            disc_val = int(discount_inr or 0)
+            if disc_val <= 0 and base_inr > 0 and final_inr < base_inr:
+                disc_val = max(0, int(round(base_inr - final_inr)))
+            if base_inr <= 0:
+                base_inr = int(round(final_inr + disc_val))
+
+            valid_until = ""
+            if sub_dict and str(sub_dict.get("provider_sub_id") or "").strip() in (ref_id, pay_id):
+                valid_until = str(sub_dict.get("valid_until") or "")
+            if not valid_until:
+                dt_paid = _parse_iso(paid_at)
+                if dt_paid:
+                    valid_until = (dt_paid + timedelta(days=dur_days)).isoformat()
+
+            receipts.append({
+                "receipt_no": self._build_receipt_no(ref_id, paid_at),
+                "reference_id": ref_id,
+                "payment_id": pay_id or ref_id,
+                "user_id": uid,
+                "customer_name": cust_name,
+                "customer_email": cust_email,
+                "customer_telegram": cust_tg,
+                "plan_code": plan_code,
+                "plan_name": plan_name,
+                "duration_days": dur_days,
+                "provider": provider,
+                "base_inr": base_inr,
+                "discount_inr": disc_val,
+                "final_inr": final_inr,
+                "currency": str(currency or "INR").upper(),
+                "coupon_code": coupon_code,
+                "status": "paid",
+                "paid_at": paid_at,
+                "paid_at_ist": self._format_ist_dt_str(paid_at),
+                "valid_until": valid_until,
+                "valid_until_ist": self._format_ist_dt_str(valid_until) if valid_until else "",
+            })
+
+        for cs in cs_rows:
+            ref = str(cs["reference_id"] or "").strip()
+            pid, raw_cpn = pay_by_ref.get(ref, ("", ""))
+            _append_receipt(
+                ref_id=ref,
+                pay_id=pid,
+                plan_code=str(cs["plan_code"] or ""),
+                provider=str(cs["provider"] or "razorpay"),
+                amount_minor=int(cs["amount_minor"] or 0),
+                discount_inr=int(cs["discount_inr"] or 0),
+                coupon_code=str(cs["coupon_code"] or raw_cpn or ""),
+                currency=str(cs["currency"] or "INR"),
+                paid_at=str(cs["updated_at"] or cs["created_at"] or ""),
+            )
+
+        for ev in ev_rows:
+            oid, pid, raw_cpn = self._extract_payment_meta_from_raw(ev["raw_payload"] or "")
+            ev_id = str(ev["event_id"] or "").strip()
+            ref = oid or ev_id
+            if not ref or ref in seen_refs or (pid and any(r["payment_id"] == pid for r in receipts)):
+                continue
+            _append_receipt(
+                ref_id=ref,
+                pay_id=pid or ev_id,
+                plan_code=str(ev["plan_code"] or ""),
+                provider=str(ev["provider"] or "razorpay"),
+                amount_minor=int(ev["amount_minor"] or 0),
+                discount_inr=0,
+                coupon_code=raw_cpn,
+                currency=str(ev["currency"] or "INR"),
+                paid_at=str(ev["created_at"] or ""),
+            )
+
+        receipts.sort(key=lambda r: r.get("paid_at") or "", reverse=True)
+        return receipts[: int(limit)]
+
+    def get_payment_receipt_by_ref(self, ref: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        target = str(ref or "").strip()
+        if not target:
+            return None
+        if user_id is not None:
+            for item in self.get_user_payment_receipts(int(user_id), limit=100):
+                if target in (item["reference_id"], item["payment_id"], item["receipt_no"]):
+                    return item
+            return None
+
+        with self._lock, self._connect() as conn:
+            cs_row = conn.execute(
+                "SELECT user_id FROM checkout_sessions WHERE reference_id = ? LIMIT 1",
+                (target,),
+            ).fetchone()
+            cand_uids: List[int] = [int(cs_row["user_id"])] if cs_row else []
+            if not cand_uids:
+                rows = conn.execute(
+                    "SELECT DISTINCT user_id FROM payment_events WHERE user_id IS NOT NULL ORDER BY id DESC LIMIT 100"
+                ).fetchall()
+                cand_uids = [int(r["user_id"]) for r in rows if r["user_id"] is not None]
+        for uid_cand in cand_uids:
+            found = self.get_user_payment_receipts(uid_cand, limit=100)
+            for item in found:
+                if target in (item["reference_id"], item["payment_id"], item["receipt_no"]):
+                    return item
+        return None
 
     # ── Portal Presence & Onboarding Reminder Persistence ─────────────────────
     def touch_portal_activity(self, user_id: int) -> None:

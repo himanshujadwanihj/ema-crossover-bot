@@ -39,7 +39,12 @@ from billing import (
     process_webhook_event,
     verify_checkout_session_status,
     notify_plan_activated_telegram,
+    deliver_payment_receipt,
+    render_payment_receipt_html,
     send_saas_telegram_dm,
+    is_email_delivery_configured,
+    send_transactional_email,
+    _send_smtp_sync as _shared_send_smtp_sync,
 )
 
 logger = logging.getLogger("saas_routes")
@@ -1034,7 +1039,16 @@ async def api_billing_checkout(request: web.Request) -> web.Response:
     if res.get("activated_immediately"):
         from executor import executor
         executor.reload_accounts()
-        await notify_plan_activated_telegram(user["id"], plan_code)
+        delivery = await deliver_payment_receipt(
+            user["id"],
+            plan_code,
+            reference_id=str(res.get("reference_id") or ""),
+            tg_notifier=notify_plan_activated_telegram,
+        )
+        if not res.get("receipt") and delivery.get("receipt"):
+            res["receipt"] = delivery["receipt"]
+        res["email_receipt_sent"] = bool(delivery.get("email_sent"))
+        res["telegram_receipt_sent"] = bool(delivery.get("telegram_sent"))
         db = get_saas_db()
         ent = db.get_entitlements(user["id"])
         accounts = db.get_user_exchange_accounts(user["id"], include_secrets=False)
@@ -1065,6 +1079,7 @@ async def api_billing_status(request: web.Request) -> web.Response:
 
     newly_activated = False
     activated_plan = ""
+    activated_ref = ""
     if pending_rows:
         async with aiohttp.ClientSession() as s:
             for row in pending_rows:
@@ -1073,13 +1088,21 @@ async def api_billing_status(request: web.Request) -> web.Response:
                     if res.get("status") == "activated":
                         newly_activated = True
                         activated_plan = res.get("plan_code") or row["plan_code"]
+                        activated_ref = str(res.get("reference_id") or row.get("reference_id") or "")
                 except Exception as e_chk:
                     logger.warning(f"On-demand billing check error for user {user['id']}: {e_chk}")
 
+    receipt_obj = None
     if newly_activated:
         from executor import executor
         executor.reload_accounts()
-        await notify_plan_activated_telegram(user["id"], activated_plan)
+        delivery = await deliver_payment_receipt(
+            user["id"],
+            activated_plan,
+            reference_id=activated_ref,
+            tg_notifier=notify_plan_activated_telegram,
+        )
+        receipt_obj = delivery.get("receipt")
 
     ent = db.get_entitlements(user["id"])
     accounts = db.get_user_exchange_accounts(user["id"], include_secrets=False)
@@ -1087,11 +1110,47 @@ async def api_billing_status(request: web.Request) -> web.Response:
     return json_ok({
         "newly_activated": newly_activated,
         "activated_plan": activated_plan,
+        "receipt": receipt_obj,
         "entitlements": ent,
         "latest_checkout": latest_checkout,
         "accounts_count": len(accounts),
         "next_step": _compute_next_onboarding_step(user, ent, accounts),
     })
+
+
+async def api_billing_receipts(request: web.Request) -> web.Response:
+    """List customer's paid payment receipts & billing history (GET /api/billing/receipts)."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    try:
+        limit = max(1, min(200, int(request.query.get("limit") or "50")))
+    except Exception:
+        limit = 50
+    receipts = get_saas_db().get_user_payment_receipts(user["id"], limit=limit)
+    return json_ok({"ok": True, "receipts": receipts}, request=request)
+
+
+async def api_billing_receipt_detail(request: web.Request) -> web.Response:
+    """Get a single payment receipt in JSON or printable HTML (?format=html)."""
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    ref = (request.match_info.get("ref") or "").strip()
+    if not ref:
+        return json_err("Receipt reference is required.", status=400, request=request)
+    is_admin = (user.get("role") or "").strip().lower() == "admin"
+    receipt = get_saas_db().get_payment_receipt_by_ref(ref, user_id=None if is_admin else user["id"])
+    if not receipt:
+        return json_err("Payment receipt not found.", status=404, request=request)
+    fmt = (request.query.get("format") or "json").strip().lower()
+    if fmt == "html":
+        return web.Response(
+            text=render_payment_receipt_html(receipt, printable=True),
+            content_type="text/html",
+            charset="utf-8",
+        )
+    return json_ok({"ok": True, "receipt": receipt}, request=request)
 
 
 async def api_webhook_handler(request: web.Request) -> web.Response:
@@ -1102,7 +1161,13 @@ async def api_webhook_handler(request: web.Request) -> web.Response:
         from executor import executor
         executor.reload_accounts()
         if payload.get("user_id") and payload.get("plan_code"):
-            await notify_plan_activated_telegram(int(payload["user_id"]), str(payload["plan_code"]))
+            await deliver_payment_receipt(
+                int(payload["user_id"]),
+                str(payload["plan_code"]),
+                reference_id=str(payload.get("reference_id") or ""),
+                event_id=str(payload.get("event_id") or ""),
+                tg_notifier=notify_plan_activated_telegram,
+            )
     return json_ok(payload, status=status)
 
 
@@ -1378,11 +1443,19 @@ async def api_admin_approve_checkout(request: web.Request) -> web.Response:
     )
     from executor import executor
     executor.reload_accounts()
+    receipt_obj = None
     try:
-        await notify_plan_activated_telegram(int(cs["user_id"]), str(cs["plan_code"]))
+        delivery = await deliver_payment_receipt(
+            int(cs["user_id"]),
+            str(cs["plan_code"]),
+            reference_id=ref_id,
+            event_id=ev_id,
+            tg_notifier=notify_plan_activated_telegram,
+        )
+        receipt_obj = delivery.get("receipt")
     except Exception:
-        pass
-    return json_ok({"ok": True, "activation": act, "entitlements": db.get_entitlements(int(cs["user_id"]))})
+        receipt_obj = db.get_payment_receipt_by_ref(ref_id, user_id=int(cs["user_id"]))
+    return json_ok({"ok": True, "activation": act, "receipt": receipt_obj, "entitlements": db.get_entitlements(int(cs["user_id"]))})
 
 
 async def api_internal_saas_fanout(request: web.Request) -> web.Response:
@@ -1588,7 +1661,7 @@ async def api_admin_coupons_delete(request: web.Request) -> web.Response:
 
 # ── Self-Service Password Management ──────────────────────────────────────────
 def _is_email_delivery_configured() -> bool:
-    return bool((os.getenv("RESEND_API_KEY") or "").strip() or (os.getenv("SMTP_HOST") or "").strip())
+    return is_email_delivery_configured()
 
 
 def _is_telegram_delivery_configured() -> bool:
@@ -1596,18 +1669,7 @@ def _is_telegram_delivery_configured() -> bool:
 
 
 def _send_smtp_sync(smtp_host: str, smtp_port: int, smtp_user: str, smtp_pass: str, msg) -> None:
-    import smtplib
-    if smtp_port == 465:
-        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
-            if smtp_user and smtp_pass:
-                server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-    else:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.starttls()
-            if smtp_user and smtp_pass:
-                server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
+    _shared_send_smtp_sync(smtp_host, smtp_port, smtp_user, smtp_pass, msg)
 
 
 async def _send_password_reset_email(
@@ -1626,43 +1688,12 @@ async def _send_password_reset_email(
         f"If you did not request a password reset, please ignore this email.\n\n"
         f"— {biz_name} Team"
     )
-    resend_key = (os.getenv("RESEND_API_KEY") or "").strip()
-    if resend_key:
-        from_addr = (os.getenv("RESEND_FROM") or os.getenv("SUPPORT_EMAIL") or "onboarding@resend.dev").strip()
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.post(
-                    "https://api.resend.com/emails",
-                    headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-                    json={"from": from_addr, "to": [to_email], "subject": subject, "text": text_body},
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    if resp.status in (200, 201):
-                        logger.info(f"Password reset email sent via Resend to {to_email}")
-                        return True
-                    err_txt = await resp.text()
-                    logger.warning(f"Resend API failed ({resp.status}) for {to_email}: {err_txt[:200]}")
-        except Exception as e_res:
-            logger.warning(f"Resend request error for {to_email}: {e_res}")
-
-    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
-    if smtp_host:
-        try:
-            from email.mime.text import MIMEText
-            smtp_port = int(os.getenv("SMTP_PORT", "587"))
-            smtp_user = (os.getenv("SMTP_USER") or "").strip()
-            smtp_pass = (os.getenv("SMTP_PASS") or "").strip()
-            from_email = smtp_user or (os.getenv("SUPPORT_EMAIL") or "noreply@alphasniper.app").strip()
-            msg = MIMEText(text_body, "plain", "utf-8")
-            msg["Subject"] = subject
-            msg["From"] = from_email
-            msg["To"] = to_email
-            await asyncio.to_thread(_send_smtp_sync, smtp_host, smtp_port, smtp_user, smtp_pass, msg)
-            logger.info(f"Password reset email sent via SMTP to {to_email}")
-            return True
-        except Exception as e_smtp:
-            logger.warning(f"SMTP reset email error for {to_email}: {e_smtp}")
-    return False
+    return await send_transactional_email(
+        to_email=to_email,
+        subject=subject,
+        text_body=text_body,
+        log_label="password_reset",
+    )
 
 
 async def _send_password_reset_telegram(
@@ -2036,6 +2067,8 @@ def register_saas_routes(app: web.Application) -> None:
     app.router.add_post("/api/billing/validate-coupon", api_billing_validate_coupon)
     app.router.add_post("/api/billing/checkout", api_billing_checkout)
     app.router.add_get("/api/billing/status", api_billing_status)
+    app.router.add_get("/api/billing/receipts", api_billing_receipts)
+    app.router.add_get("/api/billing/receipt/{ref}", api_billing_receipt_detail)
     app.router.add_post("/api/webhooks/{provider}", api_webhook_handler)
 
     # Admin RBAC

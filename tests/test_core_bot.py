@@ -5472,5 +5472,262 @@ class TestFullStrategyAuditEdgeCases(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(float(reloaded["continuation_entry_sl"]), 95800.0, delta=0.01)
 
 
+class TestBillingReceiptsAndDelivery(unittest.IsolatedAsyncioTestCase):
+    """End-to-end tests for Payment Receipts (Portal API + Printable HTML + Telegram DM + Auto Email)."""
+
+    async def test_receipts_across_standard_webhook_coupon_manual_and_isolation(self):
+        import hashlib
+        import hmac
+        import json
+        import tempfile
+        from unittest.mock import AsyncMock, patch
+        from aiohttp.test_utils import make_mocked_request
+        import billing
+        import saas_db as sdb
+        import saas_routes
+        from saas_security import create_access_token
+
+        rzp_key = "rzp_test_receipt_key"
+        rzp_sec = "rzp_test_receipt_secret"
+        wh_sec = "whsec_receipt_test_99"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = sdb.SaaSStore(db_path=os.path.join(tmp, "receipts.db"))
+            orig_singleton = sdb._saas_db_singleton
+            sdb._saas_db_singleton = store
+            try:
+                u1 = store.create_user(
+                    "buyer1@receipt.test",
+                    "BuyerOne123!",
+                    full_name="Aarav <Trader>",
+                    telegram_chat_id="77889900",
+                )
+                u2 = store.create_user(
+                    "other2@receipt.test",
+                    "BuyerTwo123!",
+                    full_name="Rohan",
+                    telegram_chat_id="11223344",
+                )
+                adm = store.create_user(
+                    "admin@receipt.test",
+                    "AdminPass123!",
+                    full_name="Admin User",
+                    role="admin",
+                )
+                tok1 = create_access_token(u1["id"], role="customer")
+                tok2 = create_access_token(u2["id"], role="customer")
+                tok_adm = create_access_token(adm["id"], role="admin")
+
+                store.create_coupon(
+                    "HALF50",
+                    discount_type="percent",
+                    discount_value=50,
+                    applicable_plans="autotrade_monthly",
+                    max_uses=5,
+                )
+                store.create_coupon(
+                    "FREE100",
+                    discount_type="percent",
+                    discount_value=100,
+                    applicable_plans="signals_monthly",
+                    max_uses=5,
+                )
+
+                def _fake_order(k_id, k_sec, payload):
+                    return {
+                        "id": "order_RcptStandard01",
+                        "amount": payload["amount"],
+                        "currency": payload["currency"],
+                        "receipt": payload["receipt"],
+                        "status": "created",
+                    }
+
+                tg_calls = []
+                email_calls = []
+
+                async def _fake_tg_dm(chat_id, html_msg):
+                    tg_calls.append((chat_id, html_msg))
+                    return True, "filter_bot"
+
+                async def _fake_email_send(to_email, subject, text_body, html_body="", log_label="transactional"):
+                    email_calls.append({
+                        "to": to_email,
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                        "label": log_label,
+                    })
+                    return True
+
+                env_cfg = {
+                    "RAZORPAY_KEY_ID": rzp_key,
+                    "RAZORPAY_KEY_SECRET": rzp_sec,
+                    "RAZORPAY_WEBHOOK_SECRET": wh_sec,
+                    "RESEND_API_KEY": "re_test_key_active",
+                    "PUBLIC_BASE_URL": "https://alphasniper.up.railway.app",
+                    "SUPPORT_PHONE": "8006223423",
+                }
+                with patch.dict(os.environ, env_cfg), \
+                     patch("billing._sdk_create_order_sync", side_effect=_fake_order), \
+                     patch("billing.send_saas_telegram_dm", side_effect=_fake_tg_dm), \
+                     patch("billing.send_transactional_email", side_effect=_fake_email_send), \
+                     patch("executor.executor.reload_accounts"):
+
+                    # 1. Razorpay Standard Checkout (50% coupon) + Verify Signature
+                    req_ord = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok1}"})
+                    req_ord.json = AsyncMock(return_value={"plan_code": "autotrade_monthly", "coupon_code": "HALF50"})
+                    r_ord = await saas_routes.api_create_order(req_ord)
+                    self.assertEqual(r_ord.status, 200)
+                    d_ord = json.loads(r_ord.text)
+                    self.assertEqual(d_ord["order_id"], "order_RcptStandard01")
+
+                    sig_std = hmac.new(
+                        rzp_sec.encode("utf-8"),
+                        b"order_RcptStandard01|pay_RcptStd999",
+                        hashlib.sha256,
+                    ).hexdigest()
+                    req_ver = make_mocked_request("POST", "/api/verify-payment", headers={"Authorization": f"Bearer {tok1}"})
+                    req_ver.json = AsyncMock(return_value={
+                        "razorpay_order_id": "order_RcptStandard01",
+                        "razorpay_payment_id": "pay_RcptStd999",
+                        "razorpay_signature": sig_std,
+                    })
+                    r_ver = await saas_routes.api_verify_payment(req_ver)
+                    self.assertEqual(r_ver.status, 200)
+                    d_ver = json.loads(r_ver.text)
+                    self.assertTrue(d_ver["telegram_receipt_sent"])
+                    self.assertTrue(d_ver["email_receipt_sent"])
+                    rec1 = d_ver["receipt"]
+                    self.assertIsNotNone(rec1)
+                    self.assertTrue(rec1["receipt_no"].startswith("AS-"))
+                    self.assertEqual(rec1["payment_id"], "pay_RcptStd999")
+                    self.assertGreater(rec1["discount_inr"], 0)
+                    self.assertEqual(rec1["coupon_code"], "HALF50")
+
+                    # Verify Telegram DM + HTML email received complete receipt info
+                    self.assertEqual(len(tg_calls), 1)
+                    self.assertIn("PAYMENT RECEIPT", tg_calls[0][1])
+                    self.assertIn(rec1["receipt_no"], tg_calls[0][1])
+                    self.assertIn("order_RcptStandard01", tg_calls[0][1])
+                    self.assertIn("pay_RcptStd999", tg_calls[0][1])
+                    self.assertIn("/portal?tab=billing", tg_calls[0][1])
+
+                    self.assertEqual(len(email_calls), 1)
+                    self.assertEqual(email_calls[0]["to"], "buyer1@receipt.test")
+                    self.assertIn(rec1["receipt_no"], email_calls[0]["subject"])
+                    self.assertIn("&lt;Trader&gt;", email_calls[0]["html"])
+                    self.assertIn("8006223423", email_calls[0]["html"])
+
+                    # 2. Webhook replay for same payment must NOT send duplicate DM or email
+                    wh_payload = json.dumps({
+                        "event": "order.paid",
+                        "payload": {
+                            "payment": {
+                                "entity": {
+                                    "id": "pay_RcptStd999",
+                                    "order_id": "order_RcptStandard01",
+                                    "amount": int(d_ord["amount"]),
+                                    "currency": "INR",
+                                    "notes": {"user_id": str(u1["id"]), "plan_code": "autotrade_monthly"},
+                                }
+                            },
+                            "order": {
+                                "entity": {
+                                    "id": "order_RcptStandard01",
+                                    "amount": int(d_ord["amount"]),
+                                    "currency": "INR",
+                                    "notes": {"user_id": str(u1["id"]), "plan_code": "autotrade_monthly"},
+                                }
+                            },
+                        },
+                    }).encode("utf-8")
+                    wh_sig = hmac.new(wh_sec.encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
+                    req_wh = make_mocked_request(
+                        "POST",
+                        "/api/webhooks/razorpay",
+                        headers={"X-Razorpay-Signature": wh_sig},
+                    )
+                    req_wh.match_info["provider"] = "razorpay"
+                    req_wh.read = AsyncMock(return_value=wh_payload)
+                    r_wh = await saas_routes.api_webhook_handler(req_wh)
+                    self.assertEqual(r_wh.status, 200)
+                    self.assertEqual(len(tg_calls), 1)
+                    self.assertEqual(len(email_calls), 1)
+
+                    # 3. 100% Free Coupon creates 'paid' checkout session + sends receipt
+                    req_free = make_mocked_request("POST", "/api/create-order", headers={"Authorization": f"Bearer {tok1}"})
+                    req_free.json = AsyncMock(return_value={"plan_code": "signals_monthly", "coupon_code": "FREE100"})
+                    r_free = await saas_routes.api_create_order(req_free)
+                    self.assertEqual(r_free.status, 200)
+                    d_free = json.loads(r_free.text)
+                    self.assertEqual(d_free["mode"], "coupon_free")
+                    self.assertIsNotNone(d_free["receipt"])
+                    self.assertEqual(d_free["receipt"]["final_inr"], 0)
+                    self.assertEqual(d_free["receipt"]["coupon_code"], "FREE100")
+                    self.assertEqual(len(tg_calls), 2)
+                    self.assertEqual(len(email_calls), 2)
+
+                    # 4. Customer Receipts API + Printable HTML + Ownership Isolation
+                    req_list = make_mocked_request("GET", "/api/billing/receipts", headers={"Authorization": f"Bearer {tok1}"})
+                    r_list = await saas_routes.api_billing_receipts(req_list)
+                    self.assertEqual(r_list.status, 200)
+                    rec_list = json.loads(r_list.text)["receipts"]
+                    self.assertEqual(len(rec_list), 2)
+
+                    req_html = make_mocked_request("GET", "/api/billing/receipt/order_RcptStandard01?format=html", headers={"Authorization": f"Bearer {tok1}"})
+                    req_html.match_info["ref"] = "order_RcptStandard01"
+                    r_html = await saas_routes.api_billing_receipt_detail(req_html)
+                    self.assertEqual(r_html.status, 200)
+                    self.assertIn("text/html", r_html.content_type)
+                    self.assertIn("window.print()", r_html.text)
+                    self.assertIn(rec1["receipt_no"], r_html.text)
+
+                    # Other non-admin customer CANNOT access user 1's receipt
+                    req_other = make_mocked_request("GET", "/api/billing/receipt/order_RcptStandard01", headers={"Authorization": f"Bearer {tok2}"})
+                    req_other.match_info["ref"] = "order_RcptStandard01"
+                    r_other = await saas_routes.api_billing_receipt_detail(req_other)
+                    self.assertEqual(r_other.status, 404)
+
+                    # Admin CAN inspect any customer's receipt
+                    req_adm_rec = make_mocked_request("GET", "/api/billing/receipt/order_RcptStandard01", headers={"Authorization": f"Bearer {tok_adm}"})
+                    req_adm_rec.match_info["ref"] = "order_RcptStandard01"
+                    r_adm_rec = await saas_routes.api_billing_receipt_detail(req_adm_rec)
+                    self.assertEqual(r_adm_rec.status, 200)
+                    self.assertEqual(json.loads(r_adm_rec.text)["receipt"]["receipt_no"], rec1["receipt_no"])
+
+                # 5. Graceful degradation when email is NOT configured + Password Reset helper reuse
+                with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "", "RAZORPAY_KEY_SECRET": "", "RESEND_API_KEY": "", "SMTP_HOST": "", "MERCHANT_UPI_ID": "test@upi"}), \
+                     patch("billing.send_saas_telegram_dm", side_effect=_fake_tg_dm), \
+                     patch("executor.executor.reload_accounts"):
+                    req_upi = make_mocked_request("POST", "/api/billing/checkout", headers={"Authorization": f"Bearer {tok2}"})
+                    req_upi.json = AsyncMock(return_value={"plan_code": "autotrade_monthly", "provider": "razorpay"})
+                    r_upi = await saas_routes.api_billing_checkout(req_upi)
+                    self.assertEqual(r_upi.status, 200)
+                    upi_ref = json.loads(r_upi.text)["reference_id"]
+
+                    req_app = make_mocked_request("POST", f"/api/admin/checkouts/{upi_ref}/approve", headers={"Authorization": f"Bearer {tok_adm}"})
+                    req_app.match_info["ref"] = upi_ref
+                    r_app = await saas_routes.api_admin_approve_checkout(req_app)
+                    self.assertEqual(r_app.status, 200)
+                    d_app = json.loads(r_app.text)
+                    self.assertIsNotNone(d_app["receipt"])
+                    self.assertEqual(d_app["receipt"]["provider"], "manual_upi")
+                    self.assertEqual(len(tg_calls), 3)
+
+                with patch("saas_routes.send_transactional_email", AsyncMock(return_value=True)) as mock_pw_tx:
+                    ok_pw = await saas_routes._send_password_reset_email("buyer1@receipt.test", "Aarav", "https://example.com/reset", "123456")
+                    self.assertTrue(ok_pw)
+                    mock_pw_tx.assert_awaited_once()
+
+                portal_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "portal.html")
+                portal_html = open(portal_path, "r", encoding="utf-8").read()
+                self.assertIn("/api/billing/receipts", portal_html)
+                self.assertIn("openReceiptByRef", portal_html)
+                self.assertIn("printCurrentReceipt", portal_html)
+                self.assertIn("@media print", portal_html)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+
+
 if __name__ == "__main__":
     unittest.main()

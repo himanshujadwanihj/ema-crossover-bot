@@ -208,7 +208,7 @@ async def process_pending_payments(session: Optional[aiohttp.ClientSession] = No
     and sends a Telegram activation confirmation with setup link.
     """
     from saas_db import get_saas_db
-    from billing import verify_checkout_session_status, notify_plan_activated_telegram
+    from billing import verify_checkout_session_status, deliver_payment_receipt
     from executor import executor
 
     db = get_saas_db()
@@ -237,7 +237,11 @@ async def process_pending_payments(session: Optional[aiohttp.ClientSession] = No
     if activated:
         executor.reload_accounts()
         for act in activated:
-            await notify_plan_activated_telegram(act["user_id"], act["plan_code"])
+            await deliver_payment_receipt(
+                act["user_id"],
+                act["plan_code"],
+                reference_id=str(act.get("reference_id") or ""),
+            )
         logger.info(f"Background verifier activated {len(activated)} paid subscription(s).")
     return activated
 
