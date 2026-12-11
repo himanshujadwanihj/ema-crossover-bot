@@ -64,27 +64,31 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 def get_sl_cap_percent(symbol: str) -> float:
     if not symbol:
-        return 0.0225
+        return 0.0160
     sym = symbol.upper().replace("/", "").replace("-", "")
     if "XAU" in sym or "GOLD" in sym:
         return 0.0120  # 1.20% max SL for Gold (~$45 at $3750; clears 1H sweep wicks)
     elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
         return 0.0150  # 1.50% max SL for Silver / Oil / Gas / Metals
     elif "BTC" in sym:
-        return 0.0160  # 1.60% max SL for BTC (~1.5x 1H ATR so swing liquidity pools aren't cramped)
+        return 0.0140  # 1.40% max SL for BTC (tight structural SL keeps 1.8R-2.5R TP reachable)
     elif "ETH" in sym:
-        return 0.0185  # 1.85% max SL for ETH
+        return 0.0150  # 1.50% max SL for ETH
     elif "SOL" in sym:
-        return 0.0225  # 2.25% max SL for SOL
+        return 0.0160  # 1.60% max SL for SOL
     else:
-        return 0.0225  # 2.25% max SL for Altcoins
+        return 0.0160  # 1.60% max SL for Altcoins (prevents 2.25% stretched SL & huge uneven losses)
 
-def get_min_sl_percent(symbol: str) -> float:
+def get_min_sl_percent(symbol: str, tf_label: str = "") -> float:
     if not symbol:
         return 0.0110
     sym = symbol.upper().replace("/", "").replace("-", "")
+    tf_u = str(tf_label or "").upper().replace("MIN", "M").strip()
     if "XAU" in sym or "GOLD" in sym:
-        return 0.0070  # 0.70% min SL for Gold (protects against normal $20-$26 1H intrabar sweeps)
+        # 5M/15M Gold scalps keep 0.70% floor; 1H/4H/1D Gold swings get 0.85% cushion above session wicks
+        if tf_u and tf_u not in ("3M", "5M", "15M"):
+            return 0.0085
+        return 0.0070
     elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
         return 0.0075  # 0.75% min SL for Silver / Oil / Gas / Metals
     elif "BTC" in sym:
@@ -97,13 +101,13 @@ def get_min_sl_percent(symbol: str) -> float:
         return 0.0110  # 1.10% min SL for Altcoins (avoids micro-wick stopouts)
 
 
-def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, direction: str) -> float:
+def clamp_sl_to_asset_bounds(symbol: str, ref_price: float, sl_price: float, direction: str, tf_label: str = "") -> float:
     """Clamps an SL price into the asset's [get_min_sl_percent, get_sl_cap_percent] distance from ref_price."""
     ref = float(ref_price or 0.0)
     if ref <= 0:
         return float(sl_price or 0.0)
     is_buy = str(direction or "").upper() in ("BUY", "LONG")
-    min_pct = get_min_sl_percent(symbol)
+    min_pct = get_min_sl_percent(symbol, tf_label=tf_label)
     max_pct = get_sl_cap_percent(symbol)
     sl_val = float(sl_price or 0.0)
     if sl_val <= 0 or (is_buy and sl_val >= ref) or ((not is_buy) and sl_val <= ref):
@@ -148,14 +152,17 @@ def is_choppy_adx_regime(
     return False
 
 
-FULL_TRAIL_DEFAULT_TARGET_R = 2.5
-FULL_TRAIL_CHOP_TARGET_R = 2.0
-FULL_TRAIL_BREAKOUT_TARGET_R = 3.0
+FULL_TRAIL_DEFAULT_TARGET_R = 1.8
+FULL_TRAIL_CHOP_TARGET_R = 1.6
+FULL_TRAIL_BREAKOUT_TARGET_R = 2.5
+FULL_TRAIL_BREAKOUT_CHOP_R = 2.0
 FULL_TRAIL_DEFAULT_TRIGGER_R = 1.25
 FULL_TRAIL_DEFAULT_LOCK_R = 1.02
-FULL_TRAIL_TREND_GAP_R = 0.50
-FULL_TRAIL_CHOP_GAP_R = 0.45
-FULL_TRAIL_BTC3M_TREND_GAP_R = 0.55
+FULL_TRAIL_TREND_GAP_R = 0.45
+FULL_TRAIL_CHOP_GAP_R = 0.35
+FULL_TRAIL_BTC3M_TREND_GAP_R = 0.50
+MID_PROFIT_LOCK_TRIGGER_R = 1.05
+MID_PROFIT_LOCK_R = 0.55
 
 
 def _infer_1h_chop_regime(tf_data: dict = None, df: pd.DataFrame = None) -> bool | None:
@@ -191,7 +198,7 @@ def _resolve_runner_cap_r(
     df: pd.DataFrame | None = None,
     explicit_target_r: float | None = None,
 ) -> float:
-    """Resolves realistic full-exit TP cap: 2.0R chop / 2.5R trend (standard), 2.2R chop / 3.0R trend (breakout)."""
+    """Resolves realistic full-exit TP cap: 1.6R chop / 1.8R trend (standard), 2.0R chop / 2.5R trend (breakout)."""
     if explicit_target_r is not None:
         try:
             exp_r = float(explicit_target_r)
@@ -204,7 +211,7 @@ def _resolve_runner_cap_r(
         chop = _infer_1h_chop_regime(tf_data=tf_data, df=df)
     is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
     if is_brk:
-        return 2.2 if chop else FULL_TRAIL_BREAKOUT_TARGET_R
+        return FULL_TRAIL_BREAKOUT_CHOP_R if chop else FULL_TRAIL_BREAKOUT_TARGET_R
     return FULL_TRAIL_CHOP_TARGET_R if chop else FULL_TRAIL_DEFAULT_TARGET_R
 
 
@@ -233,14 +240,15 @@ def build_full_trail_runner_fields(
     setup_kind: str = "standard",
     is_choppy: bool | None = None,
     tf_data: dict | None = None,
+    df: pd.DataFrame | None = None,
     tp_override: float | None = None,
 ) -> dict:
-    """Computes realistic runner TP cap (2.0-3.0R) and 1:1+ trailing metadata from Entry/SL."""
+    """Computes realistic runner TP cap (1.6-2.5R, or 1H/4H LP Front-Run >= 1.35R) & 1:1+ trailing metadata."""
     from executor import round_price
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
     risk = abs(float(entry) - float(sl)) if (entry and sl and entry != sl) else (float(entry or 0.0) * get_min_sl_percent(symbol))
     eff_target_r = _resolve_runner_cap_r(
-        symbol, setup_kind=setup_kind, is_choppy=is_choppy, tf_data=tf_data, explicit_target_r=target_r,
+        symbol, setup_kind=setup_kind, is_choppy=is_choppy, tf_data=tf_data, df=df, explicit_target_r=target_r,
     )
     tp_cap = round_price(
         symbol,
@@ -248,14 +256,36 @@ def build_full_trail_runner_fields(
         if sig_u == "BUY"
         else (float(entry) - eff_target_r * risk),
     )
+    tp_src = "Runner Cap"
+    is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
+    min_lp_r = 1.50 if is_brk else 1.35
+
     if tp_override is not None and float(tp_override or 0.0) > 0 and entry and risk > 0:
         ovr = round_price(symbol, float(tp_override))
         valid_dir = (ovr > float(entry)) if sig_u == "BUY" else (ovr < float(entry))
         if valid_dir:
             ovr_r = round(abs(ovr - float(entry)) / risk, 2)
-            if 1.65 <= ovr_r <= max(eff_target_r, 3.2):
+            if min_lp_r <= ovr_r <= max(eff_target_r, 2.6):
                 tp_cap = ovr
                 eff_target_r = ovr_r
+                tp_src = "LP Front-Run"
+    elif (tf_data is not None or df is not None) and target_r is None and entry and risk > 0:
+        bsl_tp, ssl_tp = _collect_external_liquidity_pools(df, symbol=symbol, tf_data=tf_data, for_tp=True)
+        min_d = min_lp_r * risk
+        max_d = eff_target_r * risk
+        if sig_u == "BUY":
+            cands = [p * 0.9975 for p in bsl_tp if (float(entry) + min_d) <= (p * 0.9975) <= (float(entry) + max_d)]
+            if cands:
+                tp_cap = round_price(symbol, min(cands))
+                eff_target_r = round(abs(tp_cap - float(entry)) / risk, 2)
+                tp_src = "LP Front-Run"
+        else:
+            cands = [p * 1.0025 for p in ssl_tp if (float(entry) - max_d) <= (p * 1.0025) <= (float(entry) - min_d)]
+            if cands:
+                tp_cap = round_price(symbol, max(cands))
+                eff_target_r = round(abs(tp_cap - float(entry)) / risk, 2)
+                tp_src = "LP Front-Run"
+
     return {
         "tp1": tp_cap,
         "tp2": tp_cap,
@@ -265,7 +295,7 @@ def build_full_trail_runner_fields(
         "rr1": FULL_TRAIL_DEFAULT_TRIGGER_R,
         "rr2": eff_target_r,
         "lbl1": f"{FULL_TRAIL_DEFAULT_TRIGGER_R:g}R Lock +{FULL_TRAIL_DEFAULT_LOCK_R:g}R (Min 1:1)",
-        "lbl2": f"{eff_target_r:g}R Runner Cap",
+        "lbl2": f"{eff_target_r:g}R {tp_src}",
         "full_trail_mode": True,
         "trail_trigger_r": FULL_TRAIL_DEFAULT_TRIGGER_R,
         "trail_lock_r": FULL_TRAIL_DEFAULT_LOCK_R,
@@ -326,18 +356,51 @@ def _compute_atr_from_df(df: pd.DataFrame, entry: float) -> float:
     return float(entry) * 0.006 if entry and entry > 0 else 0.0
 
 
+def _infer_tf_label_from_df(df: pd.DataFrame = None) -> str:
+    """Infers canonical timeframe label (5M, 15M, 30M, 1H, 4H, 1D) from DataFrame index spacing."""
+    if df is None or len(df) < 2:
+        return ""
+    try:
+        mins = abs((pd.Timestamp(df.index[-1]) - pd.Timestamp(df.index[-2])).total_seconds()) / 60.0
+        if mins <= 4:
+            return "3M"
+        if mins <= 10:
+            return "5M"
+        if mins <= 22:
+            return "15M"
+        if mins <= 45:
+            return "30M"
+        if mins <= 120:
+            return "1H"
+        if mins <= 360:
+            return "4H"
+        return "1D"
+    except Exception:
+        return ""
+
+
 def _collect_external_liquidity_pools(
     df: pd.DataFrame,
     symbol: str = "ALT/USDT",
     tf_data: dict = None,
     extra_levels: list = None,
+    for_tp: bool = False,
 ) -> tuple[list[float], list[float]]:
-    """Extracts structural Buy-Side (swing high) and Sell-Side (swing low) liquidity pools."""
+    """
+    Extracts structural Buy-Side (swing high) and Sell-Side (swing low) liquidity pools.
+    - for_tp=False (SL): entry-timeframe local lookback (16 bars <=30M, 26 bars >30M) so old/higher-TF wicks don't over-stretch SL.
+    - for_tp=True (TP Front-Run): checks df + 30M + 1H + 4H swing walls so TPs fill ahead of 1H/4H liquidity sweeps.
+    """
     bsl_levels: list[float] = []
     ssl_levels: list[float] = []
 
+    inf_tf = _infer_tf_label_from_df(df)
+    is_intraday_scalp = inf_tf in ("3M", "5M", "15M", "30M")
+    sl_lookback = 16 if is_intraday_scalp else 26
+
     if df is not None and len(df) >= 6:
-        sub = df.iloc[-49:-1] if len(df) >= 50 else df.iloc[:-1]
+        tail_n = 48 if for_tp else sl_lookback
+        sub = df.iloc[-(tail_n + 1):-1] if len(df) > tail_n else df.iloc[:-1]
         highs = sub["high"].astype(float).values
         lows = sub["low"].astype(float).values
         for k in range(2, len(sub) - 2):
@@ -346,7 +409,7 @@ def _collect_external_liquidity_pools(
             if lows[k] < lows[k - 1] and lows[k] < lows[k - 2] and lows[k] < lows[k + 1] and lows[k] < lows[k + 2]:
                 ssl_levels.append(float(lows[k]))
 
-        if symbol in ["BTC/USDT", "ETH/USDT"]:
+        if symbol in ["BTC/USDT", "ETH/USDT"] and (for_tp or not is_intraday_scalp):
             try:
                 t_df = sub.copy()
                 if not isinstance(t_df.index, pd.DatetimeIndex):
@@ -364,11 +427,11 @@ def _collect_external_liquidity_pools(
             except Exception:
                 pass
 
-    if tf_data is not None:
-        for t_key in ("30M", "1H"):
+    if tf_data is not None and for_tp:
+        for t_key, lb in (("30M", 48), ("1H", 48), ("4H", 40)):
             r_df = tf_data.get(t_key) if tf_data.get(t_key) is not None else tf_data.get(t_key.lower())
-            if r_df is not None and len(r_df) >= 20:
-                r_sub = r_df.iloc[-49:-1] if len(r_df) >= 50 else r_df.iloc[:-1]
+            if r_df is not None and len(r_df) >= 12:
+                r_sub = r_df.iloc[-(lb + 1):-1] if len(r_df) > lb else r_df.iloc[:-1]
                 r_highs = r_sub["high"].astype(float).values
                 r_lows = r_sub["low"].astype(float).values
                 for k in range(2, len(r_sub) - 2):
@@ -400,13 +463,14 @@ def compute_atr_liquidity_sl(
     atr_override: float = None,
     ema26_override: float = None,
     extra_levels: list = None,
+    tf_label: str = "",
 ) -> float:
     """
     Computes structural Stop-Loss combining:
-    1) Minimum ATR floor (1.25x ATR or asset min SL %, whichever is safer),
-    2) Recent 5-bar structural sweep + 0.35x ATR buffer,
+    1) Minimum ATR floor (1.25x ATR or asset min SL %, with 0.85% Gold 1H/4H floor vs 0.70% scalp),
+    2) Recent 5-bar structural sweep + 0.35x ATR buffer (plus forming wick extreme if supplied),
     3) 26 EMA invalidation + 0.35x ATR buffer, and
-    4) Nearest qualifying external Liquidity Pool (SSL for BUY, BSL for SELL) within asset risk cap.
+    4) Entry-timeframe local external Liquidity Pool (SSL for BUY, BSL for SELL) within asset risk cap.
     Finally clamps to [get_min_sl_percent, get_sl_cap_percent] and applies Liquidation Shield.
     """
     from executor import enforce_sl_above_liquidation, round_price
@@ -416,14 +480,15 @@ def compute_atr_liquidity_sl(
     if entry <= 0:
         return float(default_sl or 0.0)
 
-    min_pct = get_min_sl_percent(symbol)
+    eff_tf = str(tf_label or "").strip() or _infer_tf_label_from_df(df)
+    min_pct = get_min_sl_percent(symbol, tf_label=eff_tf)
     max_pct = get_sl_cap_percent(symbol)
     atr_val = float(atr_override) if (atr_override is not None and float(atr_override) > 0) else _compute_atr_from_df(df, entry)
     atr_buf = max(0.35 * atr_val, entry * 0.0020) if atr_val > 0 else (entry * 0.0025)
     atr_risk_floor = max(1.25 * atr_val, entry * min_pct) if atr_val > 0 else (entry * min_pct)
 
     bsl_levels, ssl_levels = _collect_external_liquidity_pools(
-        df, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels
+        df, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels, for_tp=False
     )
 
     ema_26_val = float(ema26_override) if (ema26_override is not None and float(ema26_override) > 0) else None
@@ -453,7 +518,7 @@ def compute_atr_liquidity_sl(
         sl = min(candidates)
         if ema_26_val:
             sl = min(sl, ema_26_val - atr_buf)
-        sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "BUY")
+        sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "BUY", tf_label=eff_tf)
         sl = enforce_sl_above_liquidation(symbol, entry, sl, "BUY", 10.0)
         if round_price(symbol, sl) >= round_price(symbol, entry):
             sl = entry * (1.0 - min_pct)
@@ -482,7 +547,7 @@ def compute_atr_liquidity_sl(
     sl = max(candidates)
     if ema_26_val:
         sl = max(sl, ema_26_val + atr_buf)
-    sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "SELL")
+    sl = clamp_sl_to_asset_bounds(symbol, entry, sl, "SELL", tf_label=eff_tf)
     sl = enforce_sl_above_liquidation(symbol, entry, sl, "SELL", 10.0)
     if round_price(symbol, sl) <= round_price(symbol, entry):
         sl = entry * (1.0 + min_pct)
@@ -500,29 +565,30 @@ def find_liquidity_pool_targets(
     setup_kind: str = "standard",
     is_choppy: bool = None,
     extra_levels: list = None,
+    tf_label: str = "",
 ) -> tuple:
     """
-    Finds structural Take-Profit target (front-running external BSL/SSL liquidity pools in
-    [1.75R, cap_r], or clean regime cap 2.0R Chop / 2.5R Trend) and SL using ATR,
-    26 EMA structural invalidation, forming wick extreme, and swing Liquidity Pools.
-    Once +1.25R is crossed, 1:1+ trailing locks +1.02R min and trails up to target_r.
+    Finds structural Take-Profit target (front-running external 1H/4H BSL/SSL liquidity pools in
+    [1.35R, cap_r] for standard or [1.50R, cap_r] for breakout, else clean regime cap) and local SL.
     Returns (sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2))
     """
     from executor import round_price
 
+    eff_tf = str(tf_label or "").strip() or _infer_tf_label_from_df(df)
     sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
     sl = compute_atr_liquidity_sl(
-        df, sig_u, entry, default_sl, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels
+        df, sig_u, entry, default_sl, symbol=symbol, tf_data=tf_data, extra_levels=extra_levels, tf_label=eff_tf
     )
     risk = abs(entry - sl)
     if risk == 0:
-        risk = entry * get_min_sl_percent(symbol)
+        risk = entry * get_min_sl_percent(symbol, tf_label=eff_tf)
 
     cap_r = _resolve_runner_cap_r(
         symbol, setup_kind=setup_kind, is_choppy=is_choppy, tf_data=tf_data, df=df, explicit_target_r=target_r,
     )
-    bsl_levels, ssl_levels = _collect_external_liquidity_pools(df, symbol=symbol, tf_data=tf_data)
-    min_tp_dist = 1.75 * risk
+    bsl_levels, ssl_levels = _collect_external_liquidity_pools(df, symbol=symbol, tf_data=tf_data, for_tp=True)
+    is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
+    min_tp_dist = (1.50 if is_brk else 1.35) * risk
     max_tp_dist = cap_r * risk
 
     if sig_u == "BUY":
@@ -1475,3 +1541,45 @@ def compute_full_trail_step_sl(
     if current_sl > 0 and cand_sl >= current_sl * (1.0 - step_pct):
         return None, new_peak, True
     return cand_sl, new_peak, True
+
+
+def compute_mid_profit_lock_sl(
+    direction: str,
+    entry_price: float,
+    risk_step: float,
+    mark_price: float,
+    current_sl: float,
+    *,
+    trigger_r: float = MID_PROFIT_LOCK_TRIGGER_R,
+    lock_r: float = MID_PROFIT_LOCK_R,
+    min_mark_gap_pct: float = 0.0015,
+) -> float | None:
+    """
+    Smooth Step 2 Profit-Lock (+1.05R -> +0.55R) bridging Auto-BE and +1.25R 1:1+ Runner Arming.
+    Guarantees monotonic advancement and stays >= min_mark_gap_pct behind live mark_price.
+    """
+    if entry_price <= 0 or risk_step <= 0 or mark_price <= 0:
+        return None
+    is_buy = str(direction or "").upper() in ("BUY", "LONG")
+    prog_r = ((mark_price - entry_price) / risk_step) if is_buy else ((entry_price - mark_price) / risk_step)
+    sl_pct = risk_step / entry_price
+    eff_trigger_r = max(float(trigger_r), float(lock_r) + ((float(min_mark_gap_pct) + 0.0005) / max(sl_pct, 1e-6)))
+    if prog_r < eff_trigger_r:
+        return None
+
+    if is_buy:
+        raw_sl = entry_price + float(lock_r) * risk_step
+        cand_sl = min(raw_sl, mark_price * (1.0 - float(min_mark_gap_pct)))
+        if cand_sl <= entry_price:
+            return None
+        if current_sl > 0 and cand_sl <= current_sl * 1.0002:
+            return None
+        return cand_sl
+
+    raw_sl = entry_price - float(lock_r) * risk_step
+    cand_sl = max(raw_sl, mark_price * (1.0 + float(min_mark_gap_pct)))
+    if cand_sl >= entry_price:
+        return None
+    if current_sl > 0 and cand_sl >= current_sl * 0.9998:
+        return None
+    return cand_sl

@@ -325,7 +325,7 @@ class TestOrderSweeperAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             await multi.sync_accounts_fill_parity(MagicMock())
         acc2.execute_signal_trade.assert_awaited_once()
         self.assertEqual(acc2.execute_signal_trade.call_args[0][1], "SOLUSDT")
-        self.assertAlmostEqual(acc2.execute_signal_trade.call_args[0][4], round(100.2501 * (1.0 - 0.0225), 4), places=4)
+        self.assertAlmostEqual(acc2.execute_signal_trade.call_args[0][4], round(100.2501 * (1.0 - 0.0160), 4), places=4)
 
         # 3. Fill parity MUST block Account 2 when Account 2 is already at 5/5 directional risk slots
         acc2.execute_signal_trade.reset_mock()
@@ -563,17 +563,21 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
 
         # 2. Wider ATR & Liquidity-Pool SL caps/floors + clamp helper
         self.assertEqual(ind.get_min_sl_percent("XAU/USDT"), 0.0070)
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT", tf_label="5M"), 0.0070)
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT", tf_label="15M"), 0.0070)
+        self.assertEqual(ind.get_min_sl_percent("XAU/USDT", tf_label="1H"), 0.0085)
         self.assertEqual(ind.get_sl_cap_percent("XAU/USDT"), 0.0120)
         self.assertEqual(ind.get_min_sl_percent("BTC/USDT"), 0.0065)
-        self.assertEqual(ind.get_sl_cap_percent("BTC/USDT"), 0.0160)
+        self.assertEqual(ind.get_sl_cap_percent("BTC/USDT"), 0.0140)
         self.assertEqual(ind.get_min_sl_percent("SOL/USDT"), 0.0110)
-        self.assertEqual(ind.get_sl_cap_percent("SOL/USDT"), 0.0225)
+        self.assertEqual(ind.get_sl_cap_percent("SOL/USDT"), 0.0160)
         self.assertEqual(ind.get_min_sl_percent("ETH/USDT"), 0.0080)
-        self.assertEqual(ind.get_sl_cap_percent("ETH/USDT"), 0.0185)
+        self.assertEqual(ind.get_sl_cap_percent("ETH/USDT"), 0.0150)
         self.assertEqual(ind.get_min_sl_percent("CL/USDT"), 0.0075)
         self.assertEqual(ind.get_sl_cap_percent("CL/USDT"), 0.0150)
         self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("XAU/USDT", 3600.0, 3595.0, "BUY"), 3600.0 * 0.993, places=4)
-        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("SOL/USDT", 100.0, 97.0, "BUY"), 97.75, places=4)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("XAU/USDT", 3600.0, 3595.0, "BUY", tf_label="1H"), 3600.0 * 0.9915, places=4)
+        self.assertAlmostEqual(ind.clamp_sl_to_asset_bounds("SOL/USDT", 100.0, 97.0, "BUY"), 98.40, places=4)
         gold_idx = pd.date_range("2026-12-01 00:00", periods=60, freq="1h", tz="UTC")
         gold_df = pd.DataFrame({
             "open": [3635.0] * 60, "high": [3641.0] * 60, "low": [3632.0] * 60,
@@ -602,7 +606,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         btc_lp_df.iloc[35, btc_lp_df.columns.get_loc("high")] = 101.10
         sl_btc_lp, _, _, _ = ind.find_liquidity_pool_targets(btc_lp_df, "SELL", 100.0, 100.2, symbol="BTC/USDT")
         self.assertGreater(sl_btc_lp, 101.10)
-        self.assertLessEqual(sl_btc_lp, 101.60 + 1e-6)
+        self.assertLessEqual(sl_btc_lp, 101.40 + 1e-6)
 
         # 3. Universal ADX >= 20 in analyze_crossovers (overrides stale config ADX_THRESHOLD=15.0)
         cross_df = pd.DataFrame({
@@ -2100,7 +2104,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 t5_cands = [x for x in (t5_res or []) if x.get("is_t5_bottom_long")]
                 self.assertTrue(t5_cands, f"Expected T5 bottom BUY candidate in process_symbol_async, got {t5_res}")
                 self.assertEqual(t5_cands[0]["signal"], "BUY")
-                self.assertAlmostEqual(t5_cands[0]["target_r"], 3.0)
+                self.assertAlmostEqual(t5_cands[0]["target_r"], 2.5)
 
             tb.BATCH_CROSSOVERS.clear()
             tb.BATCH_BREAKOUTS.clear()
@@ -4162,10 +4166,10 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_regime_auto_be_params(5.0, is_choppy=False, explicit_auto_be_r=0.85, is_full_trail=True), (0.85, 0.0012))
 
         from indicators import resolve_full_trail_gap_r
-        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.50)
-        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.45)
-        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.55)
-        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=True), 0.45)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.45)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.35)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.50)
+        self.assertAlmostEqual(resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=True), 0.35)
 
         sl_none, pk, armed = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 101200.0, 99000.0, 0.0)
         self.assertIsNone(sl_none)
@@ -4174,7 +4178,7 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(armed)
         self.assertAlmostEqual(sl_arm, 101020.0, places=1)
         sl_step, pk, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102500.0, sl_arm, pk, already_armed=True)
-        self.assertAlmostEqual(sl_step, 102000.0, places=1)
+        self.assertAlmostEqual(sl_step, 102050.0, places=1)
         sl_pb, pk_pb, _ = compute_full_trail_step_sl("BUY", 100000.0, 1000.0, 102100.0, sl_step, pk, already_armed=True)
         self.assertIsNone(sl_pb)
         self.assertAlmostEqual(pk_pb, 2.5, places=3)
@@ -4210,10 +4214,10 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(res)
         self.assertEqual(res["signal"], "BUY")
         self.assertTrue(res["full_trail_mode"])
-        self.assertEqual(res["target_r"], 3.0)
+        self.assertEqual(res["target_r"], 2.5)
         sl_dist_pct = abs(res["entry"] - res["sl"]) / res["entry"]
         self.assertGreaterEqual(sl_dist_pct, 0.0064)
-        self.assertLessEqual(sl_dist_pct, 0.0161)
+        self.assertLessEqual(sl_dist_pct, 0.0141)
 
     async def test_btc_no_direction_cap_weekend_block_and_1h_profit_trail(self):
         ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
@@ -5146,11 +5150,11 @@ class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase)
                             self.assertLess(trail_elapsed, 4.5)
                             # Single-flight price cache: ALL 200 accounts shared ONE external price fetch!
                             self.assertEqual(len(live_px_calls), 1)
-                            # ALL 200 accounts armed +1.25R trailing SL (102.50 >= +1.02R min 1:1 floor) simultaneously!
+                            # ALL 200 accounts armed +1.30R trailing SL (102.60 = 1.75R - 0.45R >= +1.02R min 1:1 floor) simultaneously!
                             for i in range(200):
                                 sl_ords_i = [o for o in account_orders[i] if o["symbol"] == "SOLUSDT" and o["type"] == "STOP_MARKET"]
                                 self.assertEqual(len(sl_ords_i), 1)
-                                self.assertAlmostEqual(float(sl_ords_i[0]["stopLossPrice"]), 102.50, delta=0.05)
+                                self.assertAlmostEqual(float(sl_ords_i[0]["stopLossPrice"]), 102.60, delta=0.05)
 
                             # Simultaneous SL update across all 200 accounts in 1 wave
                             t_mod = time.monotonic()
@@ -5273,7 +5277,7 @@ class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase)
                     self.assertAlmostEqual(float(tp_ords[0]["price"]), 110.0, delta=0.02)
                     self.assertEqual(len(mod_calls), 0)
 
-                    # Step 2: Price jumps straight to +1.75R (103.5) — single move straight to 102.50, NO double Auto-BE!
+                    # Step 2: Price jumps straight to +1.75R (103.5) — single move straight to 102.60 (1.75R - 0.45R), NO double Auto-BE!
                     live_mark[0] = 103.50
                     acc._orders_cache = (0.0, None)
                     acc._positions_cache = (0.0, None)
@@ -5283,11 +5287,11 @@ class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase)
                         await acc.sync_and_manage_live_orders(MagicMock())
 
                     self.assertEqual(len(mod_calls), 1)
-                    self.assertAlmostEqual(mod_calls[0][0], 102.50, delta=0.05)
+                    self.assertAlmostEqual(mod_calls[0][0], 102.60, delta=0.05)
                     self.assertEqual(acc.send_alert.call_count, 1)
                     sl_ords = [o for o in orders if o.get("type") == "STOP_MARKET"]
                     self.assertEqual(len(sl_ords), 1)
-                    self.assertAlmostEqual(float(sl_ords[0]["stopLossPrice"]), 102.50, delta=0.05)
+                    self.assertAlmostEqual(float(sl_ords[0]["stopLossPrice"]), 102.60, delta=0.05)
             finally:
                 sdb._saas_db_singleton = orig_singleton
                 wd._live_px_cache.clear()
@@ -5416,9 +5420,9 @@ class TestFullStrategyAuditEdgeCases(unittest.IsolatedAsyncioTestCase):
         # 2. Chop vs Trend gaps & BE triggers
         self.assertTrue(ind.is_choppy_adx_regime(adx1=22.0, adx1_prev=23.0, entry_adx=24.0))
         self.assertFalse(ind.is_choppy_adx_regime(adx1=28.5, adx1_prev=27.0, entry_adx=26.0))
-        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.45)
-        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.50)
-        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.55)
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.35)
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.45)
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.50)
         self.assertEqual(ind.resolve_regime_auto_be_params(5.0, is_choppy=True, is_full_trail=True), (0.75, 0.0022))
         self.assertEqual(ind.resolve_regime_auto_be_params(5.0, is_choppy=False, is_full_trail=True), (0.85, 0.0012))
 
@@ -5952,12 +5956,12 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
         ft_trend = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="standard", is_choppy=False)
         ft_chop = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="standard", is_choppy=True)
         ft_brk = ind.build_full_trail_runner_fields(100.0, 98.0, "BUY", "SOL/USDT", setup_kind="breakout", is_choppy=False)
-        self.assertEqual(ft_trend["target_r"], 2.5)
-        self.assertAlmostEqual(ft_trend["tp1"], 105.0, places=2)
-        self.assertEqual(ft_chop["target_r"], 2.0)
-        self.assertAlmostEqual(ft_chop["tp1"], 104.0, places=2)
-        self.assertEqual(ft_brk["target_r"], 3.0)
-        self.assertAlmostEqual(ft_brk["tp1"], 106.0, places=2)
+        self.assertEqual(ft_trend["target_r"], 1.8)
+        self.assertAlmostEqual(ft_trend["tp1"], 103.6, places=2)
+        self.assertEqual(ft_chop["target_r"], 1.6)
+        self.assertAlmostEqual(ft_chop["tp1"], 103.2, places=2)
+        self.assertEqual(ft_brk["target_r"], 2.5)
+        self.assertAlmostEqual(ft_brk["tp1"], 105.0, places=2)
 
         idx_sl = pd.date_range("2026-12-01 00:00", periods=30, freq="1h", tz="UTC")
         df_sl = pd.DataFrame({
@@ -5965,9 +5969,38 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             "volume": [1000.0] * 30, "ema_26": [100.0] * 30,
         }, index=idx_sl)
         sl_wick = ind.compute_atr_liquidity_sl(
-            df_sl, "SELL", 100.0, 100.2, symbol="SOL/USDT", extra_levels=[101.6]
+            df_sl, "SELL", 100.0, 100.2, symbol="SOL/USDT", extra_levels=[101.45]
         )
-        self.assertGreater(sl_wick, 101.6)
+        self.assertGreater(sl_wick, 101.45)
+
+        # Fix 1: Entry-TF-only SL pool isolation (5M setup ignores distant 1H pool)
+        idx_5m = pd.date_range("2026-12-01 00:00", periods=30, freq="5min", tz="UTC")
+        df_5m_loc = pd.DataFrame({
+            "open": [100.0] * 30, "high": [100.2] * 30, "low": [99.8] * 30, "close": [100.0] * 30,
+            "volume": [1000.0] * 30, "ema_26": [100.0] * 30, "atr": [0.35] * 30,
+        }, index=idx_5m)
+        df_1h_far = pd.DataFrame({
+            "open": [100.0] * 60, "high": [100.2] * 60, "low": [99.8] * 60, "close": [100.0] * 60,
+            "volume": [1000.0] * 60, "ema_26": [100.0] * 60, "atr": [0.5] * 60,
+        }, index=pd.date_range("2026-11-29 00:00", periods=60, freq="1h", tz="UTC"))
+        df_1h_far.iloc[-4, df_1h_far.columns.get_loc("high")] = 101.35
+        sl_5m_iso, _, _, _ = ind.find_liquidity_pool_targets(
+            df_5m_loc, "SELL", 100.0, 100.1, symbol="SOL/USDT", tf_data={"5M": df_5m_loc, "1H": df_1h_far}, tf_label="5M"
+        )
+        self.assertLess(sl_5m_iso, 101.30)
+
+        # Fix 2: 4H Liquidity Pool TP Front-Run inside [1.35R, 1.8R] + live sync preserves >=1.35R TP
+        df_4h_lp = pd.DataFrame({
+            "open": [100.0] * 45, "high": [100.5] * 45, "low": [99.5] * 45, "close": [100.0] * 45,
+            "volume": [1000.0] * 45, "ema_26": [100.0] * 45, "atr": [1.0] * 45,
+        }, index=pd.date_range("2026-11-20 00:00", periods=45, freq="4h", tz="UTC"))
+        df_4h_lp.iloc[-10, df_4h_lp.columns.get_loc("high")] = 103.30
+        ft_4h_tp = ind.build_full_trail_runner_fields(
+            100.0, 98.0, "BUY", "SOL/USDT", setup_kind="standard", is_choppy=False, tf_data={"4H": df_4h_lp}
+        )
+        self.assertGreaterEqual(ft_4h_tp["target_r"], 1.35)
+        self.assertLess(ft_4h_tp["target_r"], 1.8)
+        self.assertLess(ft_4h_tp["tp1"], 103.30)
 
         # 3. Dead-volume + opposed-MACD conviction gate & retest min score 68 block XLM-style traps
         check_elig = _extract_eligibility_fn()
@@ -5991,9 +6024,9 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(ok_65)
 
         self.assertTrue(mc.validate_standard_conviction(xlm_trap, quality_score=75, is_commodity=True)[0])
-        from executor import _resolve_target_r
-        self.assertEqual(_resolve_target_r({"full_trail_mode": True}), 2.5)
-        self.assertEqual(_resolve_target_r({"unique_key": "3M_BTC_SCALP_BUY_t"}), 3.0)
+        from executor import _resolve_target_r, classify_closed_position_risk
+        self.assertEqual(_resolve_target_r({"full_trail_mode": True}), 1.8)
+        self.assertEqual(_resolve_target_r({"unique_key": "3M_BTC_SCALP_BUY_t"}), 2.5)
 
         ex_25 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
         ex_25.send_alert = AsyncMock()
@@ -6002,7 +6035,7 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
         ex_25.get_open_positions = AsyncMock(return_value=[{"positionId": "pos_25", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "102.7"}])
         ex_25.get_open_orders = AsyncMock(return_value=[
             {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0"},
-            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "105.0", "side": "SELL", "quantity": "2.0"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "102.9", "side": "SELL", "quantity": "2.0"},
         ])
         with patch("state._load", return_value={}), \
              patch("state._save"), \
@@ -6011,6 +6044,111 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             await ex_25.sync_and_manage_live_orders(session=MagicMock())
             ex_25.modify_stop_loss.assert_awaited_once()
             self.assertGreaterEqual(float(ex_25.modify_stop_loss.call_args.args[3]), 102.04)
+            ex_25.place_tp_limits.assert_not_called()
+
+        # 5. Fix 3: Step 2 Mid-Profit Lock (+1.05R -> +0.55R, CB-neutral TRAIL_LOCK)
+        sl_mid = ind.compute_mid_profit_lock_sl("BUY", 100.0, 2.0, 102.12, 100.12)
+        self.assertIsNotNone(sl_mid)
+        self.assertAlmostEqual(sl_mid, 101.10, places=2)
+        mem_mid = {
+            "SOL/USDT|1H_EMA_CROSS_BUY|t_mid": {
+                "shark_order_placed": True, "outcome": "PENDING", "direction": "BUY",
+                "initial_sl": 98.0, "cur_sl": 100.12, "tp1": 103.6, "tp2": 103.6,
+                "target_r": 1.8, "full_trail_mode": True, "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                "be_hit": True, "limit_filled": True,
+            }
+        }
+        ex_mid = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_mid.send_alert = AsyncMock()
+        ex_mid.place_tp_limits = AsyncMock()
+        ex_mid.modify_stop_loss = AsyncMock(return_value=True)
+        ex_mid.get_open_positions = AsyncMock(return_value=[{"positionId": "pos_mid", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "102.12"}])
+        ex_mid.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "100.12"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "103.6", "side": "SELL", "quantity": "2.0"},
+        ])
+        with patch("state._load", side_effect=lambda: mem_mid), \
+             patch("state._save", side_effect=lambda d: mem_mid.update(d)), \
+             patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_up": False, "sweep_down": False}), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.12)):
+            await ex_mid.sync_and_manage_live_orders(session=MagicMock())
+            ex_mid.modify_stop_loss.assert_awaited_once()
+            self.assertAlmostEqual(float(ex_mid.modify_stop_loss.call_args.args[3]), 101.10, delta=0.02)
+            self.assertTrue(mem_mid["SOL/USDT|1H_EMA_CROSS_BUY|t_mid"]["continuation_trailed"])
+            self.assertFalse(mem_mid["SOL/USDT|1H_EMA_CROSS_BUY|t_mid"]["chop_be_locked"])
+        cls_mid = classify_closed_position_risk(
+            110.0, entry_price=100.0, qty=1.0, initial_sl=98.0, is_continuation_trailed=True, is_chop_cash_locked=False
+        )
+        self.assertEqual(cls_mid["bucket"], "TRAIL_LOCK")
+        self.assertTrue(cls_mid["cb_neutral"])
+
+        # 6. Fix 4: BTC 15M Liquidity-Sweep Reversal Profit Shield (+0.35R on opposing crypto, exempt XAU)
+        df_sw_15m = pd.DataFrame({
+            "open": [90200.0] * 30, "high": [90450.0] * 30, "low": [90050.0] * 30,
+            "close": [90250.0] * 30, "volume": [1000.0] * 30, "ema_9": [90200.0] * 30, "ema_26": [90220.0] * 30,
+        }, index=pd.date_range("2026-12-01 00:00", periods=30, freq="15min", tz="UTC"))
+        df_sw_15m.iloc[-2, df_sw_15m.columns.get_loc("open")] = 90080.0
+        df_sw_15m.iloc[-2, df_sw_15m.columns.get_loc("low")] = 89700.0
+        df_sw_15m.iloc[-2, df_sw_15m.columns.get_loc("high")] = 90200.0
+        df_sw_15m.iloc[-2, df_sw_15m.columns.get_loc("close")] = 90160.0
+        old_pulse = dict(mc._BTC_PULSE)
+        try:
+            mc.update_btc_pulse({"15M": df_sw_15m})
+            self.assertTrue(mc.get_btc_sweep_reversal_context()["sweep_up"])
+        finally:
+            mc._BTC_PULSE.clear()
+            mc._BTC_PULSE.update(old_pulse)
+
+        mem_sw = {
+            "SOL/USDT|1H_EMA_CROSS_SELL|t_sw": {
+                "shark_order_placed": True, "outcome": "PENDING", "direction": "SELL",
+                "initial_sl": 102.0, "cur_sl": 102.0, "tp1": 96.4, "tp2": 96.4,
+                "target_r": 1.8, "full_trail_mode": True, "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                "limit_filled": True,
+            },
+            "XAU/USDT|1H_EMA_CROSS_SELL|t_xau": {
+                "shark_order_placed": True, "outcome": "PENDING", "direction": "SELL",
+                "initial_sl": 3636.0, "cur_sl": 3636.0, "tp1": 3535.2, "tp2": 3535.2,
+                "target_r": 1.8, "full_trail_mode": True, "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                "limit_filled": True,
+            },
+        }
+        ex_sw = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_sw.send_alert = AsyncMock()
+        ex_sw.place_tp_limits = AsyncMock()
+        ex_sw.modify_stop_loss = AsyncMock(return_value=True)
+        ex_sw.get_open_positions = AsyncMock(return_value=[
+            {"positionId": "pos_sol", "symbol": "SOLUSDT", "positionType": "SHORT", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "98.40"},
+            {"positionId": "pos_xau", "symbol": "XAUUSDT", "positionType": "SHORT", "entryPrice": "3600.0", "quantity": "0.1", "markPrice": "3571.2"},
+        ])
+        ex_sw.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "102.0"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "96.4", "side": "BUY", "quantity": "2.0"},
+            {"symbol": "XAUUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "3636.0"},
+            {"symbol": "XAUUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "3535.2", "side": "BUY", "quantity": "0.1"},
+        ])
+        async def _mock_live_p(_s, sym_arg):
+            return 98.40 if "SOL" in str(sym_arg) else 3571.2
+        with patch("state._load", side_effect=lambda: mem_sw), \
+             patch("state._save", side_effect=lambda d: mem_sw.update(d)), \
+             patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_up": True, "sweep_down": False}), \
+             patch("web_dashboard.fetch_live_market_price", side_effect=_mock_live_p):
+            await ex_sw.sync_and_manage_live_orders(session=MagicMock())
+            self.assertEqual(ex_sw.modify_stop_loss.await_count, 1)
+            self.assertEqual(ex_sw.modify_stop_loss.call_args.args[1], "SOLUSDT")
+            self.assertAlmostEqual(float(ex_sw.modify_stop_loss.call_args.args[3]), 99.30, delta=0.02)
+
+        # 7. Excluded Fix 5 check: Crypto directional cap remains 5 slots untouched
+        ex_slots = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_slots.get_open_positions = AsyncMock(return_value=[
+            {"symbol": f"C{i}USDT", "positionType": "LONG", "entryPrice": "100.0"} for i in range(4)
+        ])
+        ex_slots.get_open_orders = AsyncMock(return_value=[
+            {"symbol": f"C{i}USDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0"} for i in range(4)
+        ])
+        res_slots = await ex_slots.get_directional_risk_slots(MagicMock(), "BUY", symbol="SOL/USDT")
+        self.assertTrue(res_slots["allowed"])
+        self.assertEqual(res_slots["max_at_risk"], 5)
 
 
 if __name__ == "__main__":
