@@ -537,7 +537,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     from indicators import build_full_trail_runner_fields, clamp_sl_to_asset_bounds, get_min_sl_percent
                                     entry_t5 = round_price(symbol, t5_res["entry"])
                                     sl_t5 = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry_t5, t5_res["raw_sl"], "BUY"))
-                                    _ft_t5 = build_full_trail_runner_fields(entry_t5, sl_t5, "BUY", symbol)
+                                    _ft_t5 = build_full_trail_runner_fields(entry_t5, sl_t5, "BUY", symbol, setup_kind="breakout", tf_data=tf_data)
                                     target_r_t5 = _ft_t5["target_r"]
                                     tp1_t5 = _ft_t5["tp1"]
                                     tp2_t5 = _ft_t5["tp2"]
@@ -575,6 +575,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         is_dedicated_squeeze=True,
                                         is_trap_reversal=True,
                                         is_t5_bottom_long=True,
+                                        full_trail_mode=True,
+                                        trail_trigger_r=_ft_t5["trail_trigger_r"],
+                                        trail_lock_r=_ft_t5["trail_lock_r"],
+                                        trail_gap_r=_ft_t5["trail_gap_r"],
                                     )
                                     if t5_queued:
                                         mark_sent(
@@ -836,7 +840,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 if sq_signal:
                                     from indicators import build_full_trail_runner_fields
                                     dyn_sl = sl
-                                    _ft_sq = build_full_trail_runner_fields(entry, dyn_sl, sq_signal, symbol)
+                                    _ft_sq = build_full_trail_runner_fields(entry, dyn_sl, sq_signal, symbol, setup_kind="breakout", tf_data=tf_data)
                                     tp1, tp2 = _ft_sq["tp1"], _ft_sq["tp2"]
                                     target_r = _ft_sq["target_r"]
                                     rr1, rr2 = _ft_sq["rr1"], _ft_sq["rr2"]
@@ -861,7 +865,11 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         is_special_list=(symbol in SPECIAL_LIST),
                                         rsi=sq_rsi,
                                         is_dedicated_squeeze=True,
-                                        is_trap_reversal=is_trap_reversal
+                                        is_trap_reversal=is_trap_reversal,
+                                        full_trail_mode=True,
+                                        trail_trigger_r=_ft_sq["trail_trigger_r"],
+                                        trail_lock_r=_ft_sq["trail_lock_r"],
+                                        trail_gap_r=_ft_sq["trail_gap_r"],
                                     )
                                     auto_be_1h = 1.2 if (is_btc_eth_1h and not is_trap_reversal) else 0.0
                                     if sq_queued:
@@ -1077,7 +1085,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     symbol=symbol, tf_data=tf_data, atr_override=atr_1h_rc,
                                 ),
                             )
-                            _ft_rc = build_full_trail_runner_fields(entry, sl, rc_signal, symbol)
+                            _ft_rc = build_full_trail_runner_fields(entry, sl, rc_signal, symbol, setup_kind="breakout", tf_data=tf_data)
                             tp1, tp2 = _ft_rc["tp1"], _ft_rc["tp2"]
                             target_r = _ft_rc["target_r"]
 
@@ -1167,6 +1175,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     htf_room_ok=room_ok,
                                     ob_wall_blocking=bool(ob_res.get("wall_blocking", False)),
                                     is_runaway_chase=True,
+                                    full_trail_mode=True,
+                                    trail_trigger_r=_ft_rc["trail_trigger_r"],
+                                    trail_lock_r=_ft_rc["trail_lock_r"],
+                                    trail_gap_r=_ft_rc["trail_gap_r"],
                                 )
                                 if rc_queued:
                                     mark_sent(
@@ -1293,7 +1305,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
                                         cross_type_eth_sq = "🩸 ETH 15M Tight 12H Squeeze Breakdown (Pullback Limit + CVD ✅)"
 
-                                    _ft_eth = build_full_trail_runner_fields(entry, sl, eth_sq_sig, symbol)
+                                    _ft_eth = build_full_trail_runner_fields(entry, sl, eth_sq_sig, symbol, setup_kind="breakout", tf_data=tf_data)
                                     tp1, tp2 = _ft_eth["tp1"], _ft_eth["tp2"]
                                     target_r = _ft_eth["target_r"]
                                     from telegram_bot import queue_alert
@@ -1317,6 +1329,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         adx=adx_15_sq,
                                         is_dedicated_squeeze=True,
                                         is_eth_tight_squeeze=True,
+                                        full_trail_mode=True,
+                                        trail_trigger_r=_ft_eth["trail_trigger_r"],
+                                        trail_lock_r=_ft_eth["trail_lock_r"],
+                                        trail_gap_r=_ft_eth["trail_gap_r"],
                                     )
                                     if eth_sq_queued:
                                         mark_sent(
@@ -1532,7 +1548,11 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 )
 
                 from indicators import build_full_trail_runner_fields
-                _ft_x = build_full_trail_runner_fields(entry, sl, signal, symbol)
+                _ft_x = build_full_trail_runner_fields(
+                    entry, sl, signal, symbol,
+                    target_r=cross.get("rr2"), tp_override=cross.get("tp1"),
+                    setup_kind="standard", tf_data=tf_data,
+                )
                 tp1, tp2, tp = _ft_x["tp1"], _ft_x["tp2"], _ft_x["tp"]
                 rr1, rr2, rr = _ft_x["rr1"], _ft_x["rr2"], _ft_x["rr"]
                 lbl1, lbl2 = _ft_x["lbl1"], _ft_x["lbl2"]
@@ -1548,6 +1568,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                     macd_line=cross.get("macd_line"), macd_signal_val=cross.get("macd_signal"),
                     body_ratio=cross.get("body_ratio"),
                     is_btc_continuation_trail=is_btc_cont_1h,
+                    full_trail_mode=True,
+                    trail_trigger_r=_ft_x["trail_trigger_r"],
+                    trail_lock_r=_ft_x["trail_lock_r"],
+                    trail_gap_r=_ft_x["trail_gap_r"],
                 )
                 if not is_queued:
                     record_quiet_scan_event("RSI / Quality Filter (ADX / Body / RSI)", f"{symbol} {label} {signal}")
@@ -1650,8 +1674,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 rr=res_3m["target_r"],
                                 rr1=res_3m["trail_trigger_r"],
                                 rr2=res_3m["target_r"],
-                                lbl1="1.25R Lock +1.02R (Min 1:1)",
-                                lbl2="5.0R Trail Runner Cap",
+                                lbl1=f"{res_3m['trail_trigger_r']:g}R Lock +{res_3m['trail_lock_r']:g}R (Min 1:1)",
+                                lbl2=f"{res_3m['target_r']:g}R Runner Cap",
                                 tf_data=tf_data,
                                 is_special_list=(symbol in SPECIAL_LIST),
                                 rsi=res_3m["rsi"],
@@ -1662,6 +1686,10 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 macd_signal_val=res_3m["macd_signal_val"],
                                 body_ratio=res_3m["body_ratio"],
                                 is_btc_3m_scalp=True,
+                                full_trail_mode=True,
+                                trail_trigger_r=res_3m["trail_trigger_r"],
+                                trail_lock_r=res_3m["trail_lock_r"],
+                                trail_gap_r=res_3m["trail_gap_r"],
                             )
                             if q_3m_ok:
                                 mark_sent(
@@ -2675,8 +2703,8 @@ async def main_loop():
                                 else:
                                     # RSI is healthy!
                                     # - 2-Star (1H+4H Bull Long): strict >= 72 AI floor (+ ADX/Volume/MACD checks below)
-                                    # - 3-Star / 4-Star Retests: min score 60; 4-Star Cross: 65; 3-Star Cross: 70.
-                                    min_score_required = 72 if is_strict_2star else (60 if is_retest else (65 if stars >= 4 else 70))
+                                    # - 3-Star / 4-Star Retests: min score 68; 4-Star Cross: 65; 3-Star Cross: 70.
+                                    min_score_required = 72 if is_strict_2star else (68 if is_retest else (65 if stars >= 4 else 70))
                                     if quality_score < min_score_required:
                                         comps = analysis.get("components", {})
                                         comp_summary = (
@@ -2691,6 +2719,13 @@ async def main_loop():
                                     ok_2s, reason_2s = validate_2star_quality(c, quality_score, is_commodity=is_commodity_sym)
                                     if not ok_2s:
                                         return False, reason_2s
+                                elif not c.get("is_dedicated_squeeze") and not c.get("is_runaway_chase") and not c.get("is_trap_reversal") and not c.get("is_t5_bottom_long") and not c.get("is_btc_3m_scalp") and not c.get("is_btc_continuation_trail"):
+                                    from market_cache import validate_standard_conviction
+                                    ok_conv, reason_conv = validate_standard_conviction(
+                                        c, quality_score, is_commodity=is_commodity_sym, is_retest=is_retest,
+                                    )
+                                    if not ok_conv:
+                                        return False, reason_conv
 
                                 # USER DIRECTIVE: Funding Rate Squeeze Shield (Live Binance Microstructure)
                                 # Shields against crowded trades (Short Squeezes & Long Liquidations)

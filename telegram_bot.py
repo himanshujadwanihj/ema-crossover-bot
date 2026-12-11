@@ -623,6 +623,24 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
                 if not ok_2s_q:
                     logger.info(f"🚫 BLOCKED 2-Star {symbol} {signal} ({tf_label}) — {reason_2s_q}")
                     return False
+
+    if (not is_trap_type) and (not is_squeeze_type) and (not is_runaway_chase) and (not is_btc_3m_scalp) and (not is_btc_cont_trail):
+        from market_cache import validate_standard_conviction, is_commodity_symbol, is_stock_symbol
+        if not is_commodity_symbol(symbol) and not is_stock_symbol(symbol):
+            ok_conv, reason_conv = validate_standard_conviction(
+                {
+                    "signal": signal,
+                    "volume": m_vol,
+                    "volume_sma": m_vsma,
+                    "macd_line": m_ml,
+                    "macd_signal_val": m_ms,
+                },
+                quality_score=int(ai_check.get("score", 0)) if isinstance(ai_check, dict) else 0,
+                is_retest=("Retest" in cross_type),
+            )
+            if not ok_conv:
+                logger.info(f"🚫 BLOCKED {symbol} {signal} ({tf_label}) — {reason_conv}")
+                return False
     
  
             
@@ -657,8 +675,12 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         "symbol": symbol, "tf_label": tf_label, "signal": signal, "entry": entry,
         "sl": sl, "tp": tp, "tf_states": tf_states, "cross_type": cross_type,
         "candle_time": candle_time, "macro_struct": macro_struct, "rr": rr,
-        "tp1": tp1, "tp2": tp1 if tp1 is not None else tp, "tp3": tp1 if tp1 is not None else tp,
-        "rr1": rr1, "rr2": rr1 if rr1 is not None else rr, "rr3": rr1 if rr1 is not None else rr,
+        "tp1": tp1, "tp2": tp2 if tp2 is not None else (tp1 if tp1 is not None else tp), "tp3": tp3 if tp3 is not None else (tp2 if tp2 is not None else (tp1 if tp1 is not None else tp)),
+        "rr1": rr1, "rr2": rr2 if rr2 is not None else (rr if rr is not None else rr1), "rr3": rr3 if rr3 is not None else (rr2 if rr2 is not None else (rr if rr is not None else rr1)),
+        "full_trail_mode": bool(kwargs.get("full_trail_mode", False)),
+        "trail_trigger_r": kwargs.get("trail_trigger_r"),
+        "trail_lock_r": kwargs.get("trail_lock_r"),
+        "trail_gap_r": kwargs.get("trail_gap_r"),
         "is_special_list": is_special_list, "tf_data": tf_data, "aligned_count": aligned_count,
         "rsi": rsi, "adx": adx,
         "volume": m_vol, "volume_sma": m_vsma,
@@ -833,15 +855,33 @@ def _build_single_coin_block(data, index=None):
         is_cross = ("Cross" in cross_type or "Crossover" in cross_type) and not is_retest
         is_squeeze = ("Squeeze" in cross_type or "Breakout" in cross_type or "Breakdown" in cross_type) and not is_retest and not is_cross
     if is_btc_3m_sq:
+        from indicators import (
+            FULL_TRAIL_BREAKOUT_TARGET_R,
+            FULL_TRAIL_CHOP_GAP_R,
+            FULL_TRAIL_DEFAULT_LOCK_R,
+            FULL_TRAIL_DEFAULT_TRIGGER_R,
+            FULL_TRAIL_BTC3M_TREND_GAP_R,
+        )
+        _b3_cap = float(rr2 or data.get("rr") or FULL_TRAIL_BREAKOUT_TARGET_R)
+        _b3_trig = float(data.get("trail_trigger_r") or FULL_TRAIL_DEFAULT_TRIGGER_R)
+        _b3_lock = float(data.get("trail_lock_r") or FULL_TRAIL_DEFAULT_LOCK_R)
         sq_icon = "⚡"
         if signal == "BUY":
             squeeze_title = "BTC 15M TREND + 3M BULL CROSS"
             action_desc = "🟢 BUY (LONG) — 15m Bullish + 3m EMA9/26 + Vol/MACD/RSI"
-            market_dynamic = "⚡ <b>BTC 3M Runner:</b> 15m Bullish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA - 0.35×ATR; locks +1.02R (Min 1:1) @ +1.25R & trails w/ 0.45R-0.55R breathing space up to 5.0R."
+            market_dynamic = (
+                f"⚡ <b>BTC 3M Runner:</b> 15m Bullish aligned with 3m EMA Cross (>1.2x Vol). "
+                f"SL @ 15m 26 EMA - 0.35×ATR; locks +{_b3_lock:g}R (Min 1:1) @ +{_b3_trig:g}R & "
+                f"trails w/ {FULL_TRAIL_CHOP_GAP_R:g}R-{FULL_TRAIL_BTC3M_TREND_GAP_R:g}R breathing space up to {_b3_cap:g}R."
+            )
         else:
             squeeze_title = "BTC 15M TREND + 3M BEAR CROSS"
             action_desc = "🔴 SELL (SHORT) — 15m Bearish + 3m EMA9/26 + Vol/MACD/RSI"
-            market_dynamic = "🩸 <b>BTC 3M Runner:</b> 15m Bearish aligned with 3m EMA Cross (>1.2x Vol). SL @ 15m 26 EMA + 0.35×ATR; locks +1.02R (Min 1:1) @ +1.25R & trails w/ 0.45R-0.55R breathing space up to 5.0R."
+            market_dynamic = (
+                f"🩸 <b>BTC 3M Runner:</b> 15m Bearish aligned with 3m EMA Cross (>1.2x Vol). "
+                f"SL @ 15m 26 EMA + 0.35×ATR; locks +{_b3_lock:g}R (Min 1:1) @ +{_b3_trig:g}R & "
+                f"trails w/ {FULL_TRAIL_CHOP_GAP_R:g}R-{FULL_TRAIL_BTC3M_TREND_GAP_R:g}R breathing space up to {_b3_cap:g}R."
+            )
         block = f"{sq_icon} <b>{num_prefix}{special_tag}{display_symbol} | {squeeze_title}</b>\n"
         block += f"🎯 <b>Action:</b> <b>{action_desc}</b>\n"
     elif is_squeeze:
@@ -943,16 +983,31 @@ def _build_single_coin_block(data, index=None):
     block += f"🎯 <b>ENTRY:</b> {format_price(entry, symbol)}\n"
     block += f"🔴 <b>STOP-LOSS:</b> {format_price(sl, symbol)}\n"
     
+    from indicators import (
+        FULL_TRAIL_CHOP_GAP_R,
+        FULL_TRAIL_DEFAULT_LOCK_R,
+        FULL_TRAIL_DEFAULT_TARGET_R,
+        FULL_TRAIL_DEFAULT_TRIGGER_R,
+        FULL_TRAIL_TREND_GAP_R,
+    )
     target_tp = tp1 or data.get("tp")
-    f_rr = float(rr1) if rr1 is not None else (float(data.get("rr")) if data.get("rr") is not None else 1.5)
-    f_rr2 = float(rr2) if rr2 is not None else f_rr
-    if is_btc_3m_sq or f_rr2 >= 4.0 or bool(data.get("full_trail_mode")):
+    f_trig = float(data.get("trail_trigger_r") or (rr1 if rr1 is not None else FULL_TRAIL_DEFAULT_TRIGGER_R))
+    f_lock = float(data.get("trail_lock_r") or FULL_TRAIL_DEFAULT_LOCK_R)
+    f_rr2 = float(rr2) if rr2 is not None else (float(data.get("rr")) if data.get("rr") is not None else (float(rr1) if rr1 is not None else FULL_TRAIL_DEFAULT_TARGET_R))
+    calc_tp_rr = None
+    try:
+        if target_tp is not None and entry is not None and sl is not None and abs(float(entry) - float(sl)) > 1e-12:
+            calc_tp_rr = round(abs(float(target_tp) - float(entry)) / abs(float(entry) - float(sl)), 2)
+    except (TypeError, ValueError):
+        calc_tp_rr = None
+    tp_rr_disp = calc_tp_rr if (calc_tp_rr is not None and calc_tp_rr > 0 and abs(calc_tp_rr - f_rr2) >= 0.15) else (f_rr2 if f_rr2 > 0 else (calc_tp_rr or FULL_TRAIL_DEFAULT_TARGET_R))
+    is_trail_alert = bool(is_btc_3m_sq or data.get("full_trail_mode") or tp_rr_disp >= 1.9)
+    block += f"🎯 <b>TARGET ({tp_rr_disp:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{tp_rr_disp:.1f} R:R)\n"
+    if is_trail_alert:
         block += (
-            f"🎯 <b>TRAILING RUNNER:</b> Arms Min 1:1 (+1.02R) @ +{f_rr:g}R | "
-            f"{f_rr2:g}R Cap: {format_price(target_tp, symbol)}\n"
+            f"🛡️ <b>1:1+ TRAIL:</b> Locks +{f_lock:g}R (Min 1:1) @ +{f_trig:g}R | "
+            f"-{FULL_TRAIL_CHOP_GAP_R:g}R/{FULL_TRAIL_TREND_GAP_R:g}R Breathing Space\n"
         )
-    else:
-        block += f"🎯 <b>TARGET ({f_rr:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{f_rr:.1f} R:R)\n"
     try:
         from config import is_btc_or_eth_symbol, is_weekend_trading_blocked
         if is_btc_or_eth_symbol(symbol) and is_weekend_trading_blocked(symbol):

@@ -568,7 +568,7 @@ import asyncio
 _global_execution_lock = None
 
 def _resolve_target_r(state_entry: dict) -> float:
-    """Resolve target R-multiple (explicit state override, 5.0R Full-Trail default, 2.2R Squeeze/Runaway)."""
+    """Resolve target R-multiple (explicit state override, 2.5R/3.0R Full-Trail defaults, 2.2R Squeeze/Runaway)."""
     if not state_entry:
         return 1.5
     if state_entry.get("target_r") is not None:
@@ -579,8 +579,10 @@ def _resolve_target_r(state_entry: dict) -> float:
         except (TypeError, ValueError):
             pass
     uk = str(state_entry.get("unique_key", ""))
-    if state_entry.get("full_trail_mode") or "3M_BTC_SCALP" in uk:
-        return 5.0
+    if "3M_BTC_SCALP" in uk:
+        return 3.0
+    if state_entry.get("full_trail_mode"):
+        return 2.5
     if "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
         return 2.2
     return 1.5
@@ -771,7 +773,7 @@ class SharkExchangeExecutor:
                         "signal": row.get("direction") or "",
                         "total_qty": row.get("quantity") or 0.0,
                         "target_r": eff_tr,
-                        "full_trail_mode": bool(row.get("full_trail_mode")) or eff_tr >= 4.0,
+                        "full_trail_mode": bool(row.get("full_trail_mode")) or eff_tr >= 1.9,
                         "trail_trigger_r": float(row.get("trail_trigger_r") or 1.25),
                         "trail_lock_r": float(row.get("trail_lock_r") or 1.02),
                         "trail_gap_r": float(row.get("trail_gap_r") or 0.0),
@@ -1585,7 +1587,7 @@ class SharkExchangeExecutor:
             # - For SELL: new TP <= current_tp * 0.998 (extends target downwards into trend)
             # - If TP is missing (current_tp == 0), restore it immediately.
             _st_trail = self._load_account_symbol_state(clean_sym) or {}
-            is_full_trail_pos = bool(_st_trail.get("full_trail_mode"))
+            is_full_trail_pos = bool(_st_trail.get("full_trail_mode") or float(_st_trail.get("target_r") or 0.0) >= 2.0)
             is_better_tp = False
             if current_tp == 0:
                 is_better_tp = True
@@ -2086,8 +2088,8 @@ class SharkExchangeExecutor:
             if r_est_persist <= 0 and clean_entry > 0 and clean_sl > 0 and clean_entry != clean_sl and clean_tp1 > 0:
                 r_est_persist = round(abs(clean_tp1 - clean_entry) / abs(clean_entry - clean_sl), 2)
             if r_est_persist <= 0:
-                r_est_persist = 5.0
-            ft_mode_persist = bool(full_trail_mode) if full_trail_mode is not None else (r_est_persist >= 4.0)
+                r_est_persist = 2.5
+            ft_mode_persist = bool(full_trail_mode) if full_trail_mode is not None else (r_est_persist >= 1.9)
             self._persist_account_trade_state(
                 clean_sym,
                 side,
@@ -2129,8 +2131,9 @@ class SharkExchangeExecutor:
                     logger.debug(f"Immediate market TP placement deferred to monitor for {clean_sym}: {e_mkt_tp}")
 
             risk_step_est = abs(clean_entry - clean_sl) if (clean_entry and clean_sl and clean_entry != clean_sl) else (clean_entry * 0.015)
-            r_ratio_est = round(abs(clean_tp1 - clean_entry) / max(risk_step_est, 1e-8), 1) if (clean_tp1 and clean_entry) else 1.5
-            r_label = f"{r_ratio_est:.1f}R" if abs(r_ratio_est - 1.5) > 0.1 else "1.5R"
+            r_ratio_est = round(abs(clean_tp1 - clean_entry) / max(risk_step_est, 1e-8), 1) if (clean_tp1 and clean_entry) else 2.5
+            r_label = f"{r_ratio_est:.1f}R"
+            trail_note = " | 1:1+ Trail" if r_ratio_est >= 1.9 else ""
 
             # Dispatch wallet summary + Telegram confirmation off the critical order path for zero batch delay
             async def _dispatch_exec_alert():
@@ -2140,9 +2143,9 @@ class SharkExchangeExecutor:
                     title_txt = "MARKET ORDER EXECUTED" if force_market else "LIMIT ORDER PLACED"
                     entry_lbl = "Est. Market Entry:" if force_market else "Entry Limit:"
                     status_txt = (
-                        f"Status: Market position opened immediately. {r_label} Maker Limit TP armed."
+                        f"Status: Market position opened immediately. {r_label}{trail_note} Maker Limit TP armed."
                         if force_market
-                        else f"Status: Entry limit resting on order book. {r_label} Maker Limit TP armed."
+                        else f"Status: Entry limit resting on order book. {r_label}{trail_note} Maker Limit TP armed."
                     )
                     exec_card = (
                         f"🦈 <b>REAL LIVE TRADE: {title_txt} (SHARK EXCHANGE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -2152,7 +2155,7 @@ class SharkExchangeExecutor:
                         f"<b>Margin Used:</b> ₹{actual_margin_inr:,.0f} INR (~${margin_usdt:.2f} USDT)\n"
                         f"<b>Leverage:</b> {self.leverage}x Fixed\n"
                         f"<b>Notional:</b> ~${notional_usdt:.2f} USDT\n\n"
-                        f"🎯 <b>Take-Profit Target ({r_label}):</b> {format_price(clean_tp1)} (100% Full Booking)\n"
+                        f"🎯 <b>Take-Profit Target ({r_label}):</b> {format_price(clean_tp1)} (100% Full Booking{trail_note})\n"
                         f"🛡️ <b>Stop-Loss Limit:</b> {format_price(clean_sl)}{bal_block}\n\n"
                         f"<i>{status_txt}</i>"
                     )
@@ -2342,7 +2345,7 @@ class SharkExchangeExecutor:
                         tp2=tp1,
                         quantity=actual_qty,
                         target_r=float(target_r or 0.0),
-                        full_trail_mode=bool(target_r >= 4.0 or (st_entry_check and st_entry_check.get("full_trail_mode"))),
+                        full_trail_mode=bool(target_r >= 1.9 or (st_entry_check and st_entry_check.get("full_trail_mode"))),
                     )
                 if self._can_mutate_global_state():
                     from state import update_latest_shark_state
@@ -3677,7 +3680,7 @@ class SharkExchangeExecutor:
                     (state_entry or {}).get("full_trail_mode")
                     or "3M_BTC_SCALP" in uk_ft
                     or float((state_entry or {}).get("target_r") or 0.0) >= 2.0
-                    or implied_tp_r_ft >= 4.0
+                    or implied_tp_r_ft >= 1.9
                 )
                 if is_full_trail_pos and pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0:
                     try:
@@ -3959,7 +3962,7 @@ class SharkExchangeExecutor:
 
                 # Active Trade TP1 Target Resolution (2.2R for Squeeze/Runaway/RangeBreak, 1.5R standard — 100% Unified Exit)
                 target_r = _resolve_target_r(state_entry)
-                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not state_entry or not float(state_entry.get("target_r") or 0.0)):
+                if implied_tp_r_ft >= 1.9 and target_r < 1.9 and (not state_entry or not float(state_entry.get("target_r") or 0.0)):
                     target_r = round(implied_tp_r_ft, 2)
                 if not tp1:
                     if direction == "BUY":
@@ -4219,7 +4222,7 @@ class SharkExchangeExecutor:
                 target_r = 1.5
                 if st_heal:
                     target_r = _resolve_target_r(st_heal)
-                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
+                if implied_tp_r_ft >= 1.9 and target_r < 1.9 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
                     target_r = round(implied_tp_r_ft, 2)
 
                 if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
