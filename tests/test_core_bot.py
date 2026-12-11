@@ -4672,6 +4672,66 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_slots["allowed"])
         self.assertEqual(res_slots["max_at_risk"], 5)
 
+    async def test_single_source_r_defaults_place_tp_limits_and_gold_tf_parity(self):
+        import tempfile
+        import state as st_mod
+        from executor import SharkExchangeExecutor, _resolve_target_r
+        import indicators as ind
+
+        # 1. No stale 2.2R fallback on Breakout/Squeeze/Runaway in _resolve_target_r
+        self.assertEqual(_resolve_target_r({"unique_key": "1H_SqueezeBreakout_BUY_t"}), ind.FULL_TRAIL_BREAKOUT_TARGET_R)
+        self.assertEqual(_resolve_target_r({"unique_key": "15M_RunawayChase_SELL_t"}), ind.FULL_TRAIL_BREAKOUT_TARGET_R)
+        self.assertEqual(_resolve_target_r({"unique_key": "3M_BTC_SCALP_BUY_t"}), ind.FULL_TRAIL_BREAKOUT_TARGET_R)
+        self.assertEqual(_resolve_target_r({"full_trail_mode": True}), ind.FULL_TRAIL_DEFAULT_TARGET_R)
+
+        # 2. place_tp_limits preserves 1.45R LP Front-Run & 2.5R BTC-3M even with empty state (no 1.5R clobber)
+        ex_lp = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_lp.get_open_orders = AsyncMock(return_value=[])
+        ex_lp.get_open_position = AsyncMock(return_value={"positionId": "p_lp", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0"})
+        ex_lp.execute_fill_protection = AsyncMock(return_value=True)
+        ex_lp.modify_stop_loss = AsyncMock(return_value=True)
+        with patch("state.get_latest_symbol_state", return_value={}):
+            await ex_lp.place_tp_limits(MagicMock(), "SOLUSDT", "BUY", 100.0, 102.90, 102.90, initial_sl=98.0)
+        self.assertAlmostEqual(float(ex_lp.execute_fill_protection.call_args.kwargs["tp1"]), 102.90, places=2)
+
+        ex_btc = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_btc.get_open_orders = AsyncMock(return_value=[])
+        ex_btc.get_open_position = AsyncMock(return_value={"positionId": "p_btc", "symbol": "BTCUSDT", "positionType": "LONG", "entryPrice": "100000.0", "quantity": "0.01"})
+        ex_btc.execute_fill_protection = AsyncMock(return_value=True)
+        ex_btc.modify_stop_loss = AsyncMock(return_value=True)
+        with patch("state.get_latest_symbol_state", return_value={}):
+            await ex_btc.place_tp_limits(MagicMock(), "BTCUSDT", "BUY", 100000.0, 102500.0, 102500.0, initial_sl=99000.0, target_r=2.5)
+        self.assertAlmostEqual(float(ex_btc.execute_fill_protection.call_args.kwargs["tp1"]), 102500.0, places=1)
+
+        # 3. Gold 1H (0.85%) vs 5M (0.70%) SL floor parity inside place_tp_limits via state tf_label
+        ex_au = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_au.get_open_orders = AsyncMock(return_value=[])
+        ex_au.get_open_position = AsyncMock(return_value={"positionId": "p_au", "symbol": "XAUUSDT", "positionType": "LONG", "entryPrice": "3600.0", "quantity": "0.1"})
+        ex_au.execute_fill_protection = AsyncMock(return_value=True)
+        ex_au.modify_stop_loss = AsyncMock(return_value=True)
+        with patch("state.get_latest_symbol_state", return_value={"direction": "BUY", "tf_label": "1H", "initial_sl": 3590.0}), \
+             patch("state.update_latest_shark_state"):
+            await ex_au.place_tp_limits(MagicMock(), "XAUUSDT", "BUY", 3600.0, 3654.0, 3654.0, initial_sl=3590.0)
+        self.assertLessEqual(float(ex_au.execute_fill_protection.call_args.kwargs["sl"]), 3600.0 * (1.0 - 0.0085) + 0.05)
+
+        ex_au.execute_fill_protection.reset_mock()
+        with patch("state.get_latest_symbol_state", return_value={"direction": "BUY", "tf_label": "5M", "initial_sl": 3590.0}), \
+             patch("state.update_latest_shark_state"):
+            await ex_au.place_tp_limits(MagicMock(), "XAUUSDT", "BUY", 3600.0, 3645.0, 3645.0, initial_sl=3590.0)
+        self.assertAlmostEqual(float(ex_au.execute_fill_protection.call_args.kwargs["sl"]), 3600.0 * (1.0 - 0.0070), delta=0.05)
+
+        # 4. state.mark_sent never defaults to stale 5.0 (uses 1.8 default or inferred R)
+        with tempfile.TemporaryDirectory() as tmpd:
+            mem = {}
+            with patch.object(st_mod, "_load", side_effect=lambda: dict(mem)), \
+                 patch.object(st_mod, "_save", side_effect=lambda d: (mem.clear(), mem.update(d))):
+                st_mod.mark_sent("SOL/USDT", "1H_Test", "BUY", "2026-12-11T00:00:00", entry=100.0, sl=98.0, tp1=102.90)
+                st_mod.mark_sent("BTC/USDT", "1H_Def", "BUY", "2026-12-11T01:00:00", entry=100.0, sl=98.0)
+                k1 = st_mod._make_key("SOL/USDT", "1H_Test", "BUY", "2026-12-11T00:00:00")
+                k2 = st_mod._make_key("BTC/USDT", "1H_Def", "BUY", "2026-12-11T01:00:00")
+                self.assertAlmostEqual(mem[k1]["target_r"], 1.45, places=2)
+                self.assertAlmostEqual(mem[k2]["target_r"], ind.FULL_TRAIL_DEFAULT_TARGET_R, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

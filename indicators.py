@@ -163,6 +163,22 @@ FULL_TRAIL_CHOP_GAP_R = 0.35
 FULL_TRAIL_BTC3M_TREND_GAP_R = 0.50
 MID_PROFIT_LOCK_TRIGGER_R = 1.05
 MID_PROFIT_LOCK_R = 0.55
+MIN_LP_FRONTRUN_R = 1.35
+MIN_BREAKOUT_LP_FRONTRUN_R = 1.50
+
+
+def infer_tf_label_from_state(state_entry: dict | None) -> str:
+    """Best-effort timeframe label ('1H', '4H', '15M', '5M', '3M') from state metadata."""
+    if not isinstance(state_entry, dict):
+        return ""
+    explicit = str(state_entry.get("tf_label") or "").strip().upper()
+    if explicit in ("3M", "5M", "15M", "30M", "1H", "4H", "1D", "1W"):
+        return explicit
+    uk = str(state_entry.get("unique_key") or "").upper()
+    for tf_cand in ("15M", "30M", "5M", "3M", "1H", "4H", "1D", "1W"):
+        if uk.startswith(tf_cand + "_") or f"_{tf_cand}_" in uk or uk.startswith(tf_cand + "|"):
+            return tf_cand
+    return ""
 
 
 def _infer_1h_chop_regime(tf_data: dict = None, df: pd.DataFrame = None) -> bool | None:
@@ -258,14 +274,14 @@ def build_full_trail_runner_fields(
     )
     tp_src = "Runner Cap"
     is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
-    min_lp_r = 1.50 if is_brk else 1.35
+    min_lp_r = MIN_BREAKOUT_LP_FRONTRUN_R if is_brk else MIN_LP_FRONTRUN_R
 
     if tp_override is not None and float(tp_override or 0.0) > 0 and entry and risk > 0:
         ovr = round_price(symbol, float(tp_override))
         valid_dir = (ovr > float(entry)) if sig_u == "BUY" else (ovr < float(entry))
         if valid_dir:
             ovr_r = round(abs(ovr - float(entry)) / risk, 2)
-            if min_lp_r <= ovr_r <= max(eff_target_r, 2.6):
+            if (min_lp_r - 0.02) <= ovr_r <= max(eff_target_r + 0.02, FULL_TRAIL_BREAKOUT_TARGET_R + 0.1):
                 tp_cap = ovr
                 eff_target_r = ovr_r
                 tp_src = "LP Front-Run"
@@ -588,7 +604,7 @@ def find_liquidity_pool_targets(
     )
     bsl_levels, ssl_levels = _collect_external_liquidity_pools(df, symbol=symbol, tf_data=tf_data, for_tp=True)
     is_brk = str(setup_kind or "standard").lower() in ("breakout", "squeeze", "runaway", "t5", "btc3m")
-    min_tp_dist = (1.50 if is_brk else 1.35) * risk
+    min_tp_dist = (MIN_BREAKOUT_LP_FRONTRUN_R if is_brk else MIN_LP_FRONTRUN_R) * risk
     max_tp_dist = cap_r * risk
 
     if sig_u == "BUY":
