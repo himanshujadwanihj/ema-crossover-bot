@@ -2560,6 +2560,20 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_ctx["direction"], "SELL")
             self.assertFalse(s_ctx["is_clean_cascade"])
 
+            # 2c. Live forming 15m flash spike (-1.35% body, 1.95% range on iloc[-1]) triggers Shock immediately mid-bar
+            df_live = df_normal.copy()
+            df_live.iloc[-1, df_live.columns.get_loc("open")] = 44800.0
+            df_live.iloc[-1, df_live.columns.get_loc("close")] = 44195.0  # -1.35% live drop
+            df_live.iloc[-1, df_live.columns.get_loc("high")] = 44850.0
+            df_live.iloc[-1, df_live.columns.get_loc("low")] = 43980.0    # 1.94% range
+            with patch("fetcher.fetch_ohlcv_async", new=AsyncMock(return_value=df_live)):
+                is_sh_live, _ = await ind.check_btc_volatility_shock(MagicMock(), sem)
+            s_live_ctx = ind.get_btc_shock_context()
+            ind._btc_shock_until = None
+            ind._btc_shock_state.clear()
+            self.assertTrue(is_sh_live)
+            self.assertEqual(s_live_ctx["direction"], "SELL")
+
             # 3. Non-crypto / TradFi / Stablecoin hygiene & Cloud prefix safety
             for bad in ["RWUSD/USDT", "SOXLB/USDT", "NVDAB/USDT", "SKHYNIX/USDT", "ANTB/USDT", "EWY/USDT", "TQQQ/USDT", "SAMSUNG/USDT", "PAXG/USDT", "XAU/USDT", "CL/USDT"]:
                 self.assertTrue(fetcher.is_non_crypto_futures_symbol(bad), bad)
