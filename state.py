@@ -146,6 +146,15 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
     except (TypeError, ValueError):
         entry_adx_val = None
     is_chop_entry = bool(cand.get("is_choppy_entry"))
+    from indicators import FULL_TRAIL_DEFAULT_TARGET_R
+    cand_entry = float(cand.get("entry") or 0.0)
+    cand_sl = float(cand.get("sl") or 0.0)
+    cand_tp1 = float(cand.get("tp1") or 0.0)
+    eff_cand_target_r = float(cand.get("target_r") or 0.0)
+    if eff_cand_target_r <= 0 and cand_entry > 0 and cand_sl > 0 and cand_entry != cand_sl and cand_tp1 > 0:
+        eff_cand_target_r = round(abs(cand_tp1 - cand_entry) / abs(cand_entry - cand_sl), 2)
+    if eff_cand_target_r <= 0:
+        eff_cand_target_r = FULL_TRAIL_DEFAULT_TARGET_R
     existing = _load().get(state_key)
     if not isinstance(existing, dict) or str(existing.get("outcome") or "").upper().startswith("CANCELLED_"):
         mark_sent(
@@ -158,7 +167,7 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
             tp=cand.get("tp", 0.0),
             tp1=cand.get("tp1", 0.0),
             tp2=cand.get("tp2", 0.0),
-            target_r=cand.get("target_r", 5.0),
+            target_r=eff_cand_target_r,
             auto_be_r=cand.get("auto_be_r", 0.0),
             limit_expire_mins=cand.get("limit_expire_mins"),
             entry_adx=entry_adx_val,
@@ -169,11 +178,13 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
             trail_gap_r=cand.get("trail_gap_r", 0.0),
         )
     prog_extra = {"is_choppy_entry": is_chop_entry}
+    if cand.get("tf_label"):
+        prog_extra["tf_label"] = str(cand.get("tf_label")).upper()
     if entry_adx_val is not None:
         prog_extra["entry_adx"] = entry_adx_val
     if cand.get("full_trail_mode", True):
         prog_extra["full_trail_mode"] = True
-        prog_extra["target_r"] = float(cand.get("target_r") or 5.0)
+        prog_extra["target_r"] = eff_cand_target_r
         prog_extra["trail_trigger_r"] = float(cand.get("trail_trigger_r") or 1.25)
         prog_extra["trail_lock_r"] = float(cand.get("trail_lock_r") or 1.02)
         prog_extra["trail_gap_r"] = float(cand.get("trail_gap_r") or 0.0)
@@ -385,12 +396,18 @@ def update_latest_shark_state(symbol: str, updates: dict) -> bool:
 
 
 
-def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = 5.0, auto_be_r: float = 0.0, limit_expire_mins: float = None, entry_adx: float = None, is_choppy_entry: bool = False, full_trail_mode: bool = True, trail_trigger_r: float = 1.25, trail_lock_r: float = 1.02, trail_gap_r: float = 0.0) -> None:
+def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 0.0, sl: float = 0.0, tp: float = 0.0, tp1: float = 0.0, tp2: float = 0.0, tp3: float = 0.0, target_r: float = None, auto_be_r: float = 0.0, limit_expire_mins: float = None, entry_adx: float = None, is_choppy_entry: bool = False, full_trail_mode: bool = True, trail_trigger_r: float = 1.25, trail_lock_r: float = 1.02, trail_gap_r: float = 0.0) -> None:
+    from indicators import FULL_TRAIL_DEFAULT_TARGET_R
     state = _load()
     key = _make_key(symbol, tf, signal, candle_ts)
     risk = abs(entry - sl) if (entry and sl) else (entry * 0.01 if entry else 1.0)
-    
-    eff_tp1 = tp1 if (tp1 and tp1 != entry) else (entry + target_r * risk if signal == "BUY" else entry - target_r * risk)
+    eff_target_r = float(target_r) if (target_r is not None and float(target_r or 0.0) > 0) else 0.0
+    if eff_target_r <= 0 and tp1 and entry and sl and entry != sl and tp1 != entry:
+        eff_target_r = round(abs(float(tp1) - float(entry)) / abs(float(entry) - float(sl)), 2)
+    if eff_target_r <= 0:
+        eff_target_r = FULL_TRAIL_DEFAULT_TARGET_R
+
+    eff_tp1 = tp1 if (tp1 and tp1 != entry) else (entry + eff_target_r * risk if signal == "BUY" else entry - eff_target_r * risk)
     if signal == "BUY":
         eff_tp2 = tp2 if (tp2 and tp2 >= eff_tp1) else eff_tp1
         eff_tp3 = tp3 if (tp3 and tp3 >= eff_tp2) else eff_tp2
@@ -413,7 +430,7 @@ def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 
         "sl": sl,
         "initial_sl": sl,
         "cur_sl": sl,
-        "target_r": target_r,
+        "target_r": eff_target_r,
         "auto_be_r": float(auto_be_r or 0.0),
         "entry_adx": clean_entry_adx,
         "is_choppy_entry": bool(is_choppy_entry),

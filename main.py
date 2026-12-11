@@ -556,6 +556,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         candle_time=t5_ts,
                                         macro_struct=macro_struct,
                                         tp1=tp1_t5, tp2=tp2_t5,
+                                        rr=target_r_t5,
                                         rr1=_ft_t5["rr1"], rr2=_ft_t5["rr2"],
                                         lbl1=_ft_t5["lbl1"], lbl2=_ft_t5["lbl2"],
                                         tf_data=tf_data,
@@ -764,8 +765,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                             if cvd_aligned:
                                 from indicators import clamp_sl_to_asset_bounds, compute_atr_liquidity_sl, get_min_sl_percent, get_sl_cap_percent
                                 if is_trap_reversal:
-                                    # REVERSAL SETUP: Quick 1.5R target back to 26 EMA / Range Boundary
-                                    target_r = 1.5
+                                    # REVERSAL SETUP: Target resolved by build_full_trail_runner_fields (1.6R chop / 1.8R trend or LP Front-Run)
                                     if trap_direction == 'BEAR_TRAP':
                                         entry = round_price(symbol, candle_close)
                                         raw_sl = float(c_low) * 0.998
@@ -774,9 +774,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bear trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
                                         sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY", tf_label="1H"))
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
-                                        tp1 = round_price(symbol, entry + (target_r * risk))
-                                        tp2 = tp1
                                         cross_type = "🚀 1H Bear Trap Reversal (Short Squeeze Bounce + SFP ✅)"
                                     else:
                                         entry = round_price(symbol, candle_close)
@@ -786,17 +783,12 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bull trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
                                         sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL", tf_label="1H"))
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
-                                        tp1 = round_price(symbol, entry - (target_r * risk))
-                                        tp2 = tp1
                                         cross_type = "🩸 1H Bull Trap Reversal (Long Squeeze Flush + SFP ✅)"
                                 else:
                                     # RETEST-ONLY LIMIT DISCIPLINE (V2): Never market-chase late 1H squeeze spikes;
                                     # always place disciplined retest limit at frozen box boundary with ATR + Liquidity Pool SL!
-                                    target_r = 2.2
                                     box_hi_ref = float(radar_entry.get("range_high") or range_high) if has_radar else range_high
                                     box_lo_ref = float(radar_entry.get("range_low") or range_low) if has_radar else range_low
-                                    sq_min_sl = get_min_sl_percent(symbol)
 
                                     if sq_signal == 'BUY':
                                         retest_target = box_hi_ref * 1.0015
@@ -813,9 +805,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                                 extra_levels=[box_lo_ref],
                                             ),
                                         )
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
-                                        tp1 = round_price(symbol, entry + (target_r * risk))
-                                        tp2 = tp1
                                         cross_type = "🚀 1H Range Breakout (Volume Expansion + CVD ✅)" if not has_radar else "🚀 1H Short-Squeeze Breakout (Retest Limit + CVD ✅)"
                                     else:
                                         retest_target = box_lo_ref * 0.9985
@@ -832,9 +821,6 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                                 extra_levels=[box_hi_ref],
                                             ),
                                         )
-                                        risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * sq_min_sl)
-                                        tp1 = round_price(symbol, entry - (target_r * risk))
-                                        tp2 = tp1
                                         cross_type = "🩸 1H Range Breakdown (Volume Expansion + CVD ✅)" if not has_radar else "🩸 1H Long-Squeeze Breakdown (Retest Limit + CVD ✅)"
 
                                 if sq_signal:
@@ -863,6 +849,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         candle_time=candle_ts,
                                         macro_struct=macro_struct,
                                         tp1=tp1, tp2=tp2,
+                                        rr=target_r,
                                         rr1=rr1, rr2=rr2,
                                         lbl1=lbl1, lbl2=lbl2,
                                         tf_data=tf_data,
@@ -1554,8 +1541,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                 from indicators import build_full_trail_runner_fields
                 _ft_x = build_full_trail_runner_fields(
                     entry, sl, signal, symbol,
-                    target_r=cross.get("rr2"), tp_override=cross.get("tp1"),
-                    setup_kind="standard", tf_data=tf_data,
+                    tp_override=cross.get("tp1") if ("LP Front-Run" in str(cross.get("lbl2") or "")) else None,
+                    setup_kind="standard", tf_data=tf_data, df=df,
                 )
                 tp1, tp2, tp = _ft_x["tp1"], _ft_x["tp2"], _ft_x["tp"]
                 rr1, rr2, rr = _ft_x["rr1"], _ft_x["rr2"], _ft_x["rr"]

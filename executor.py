@@ -568,7 +568,8 @@ import asyncio
 _global_execution_lock = None
 
 def _resolve_target_r(state_entry: dict) -> float:
-    """Resolve target R-multiple (explicit state override, 1.8R standard / 2.5R BTC-3M Full-Trail defaults)."""
+    """Resolve target R-multiple (explicit state override, 1.8R standard / 2.5R Breakout & BTC-3M Full-Trail defaults)."""
+    from indicators import FULL_TRAIL_BREAKOUT_TARGET_R, FULL_TRAIL_DEFAULT_TARGET_R
     if not state_entry:
         return 1.5
     if state_entry.get("target_r") is not None:
@@ -579,12 +580,10 @@ def _resolve_target_r(state_entry: dict) -> float:
         except (TypeError, ValueError):
             pass
     uk = str(state_entry.get("unique_key", ""))
-    if "3M_BTC_SCALP" in uk:
-        return 2.5
+    if "3M_BTC_SCALP" in uk or "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
+        return FULL_TRAIL_BREAKOUT_TARGET_R
     if state_entry.get("full_trail_mode"):
-        return 1.8
-    if "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk:
-        return 2.2
+        return FULL_TRAIL_DEFAULT_TARGET_R
     return 1.5
 
 def _get_execution_lock():
@@ -2125,15 +2124,16 @@ class SharkExchangeExecutor:
                     self._invalidate_order_caches()
                     await self.place_tp_limits(
                         session, clean_sym, side, clean_entry, clean_tp1, clean_tp2,
-                        tp3=clean_tp3, initial_sl=clean_sl, adx=adx,
+                        tp3=clean_tp3, initial_sl=clean_sl, adx=adx, target_r=r_est_persist,
                     )
                 except Exception as e_mkt_tp:
                     logger.debug(f"Immediate market TP placement deferred to monitor for {clean_sym}: {e_mkt_tp}")
 
+            from indicators import MIN_LP_FRONTRUN_R
             risk_step_est = abs(clean_entry - clean_sl) if (clean_entry and clean_sl and clean_entry != clean_sl) else (clean_entry * 0.015)
             r_ratio_est = round(abs(clean_tp1 - clean_entry) / max(risk_step_est, 1e-8), 1) if (clean_tp1 and clean_entry) else 2.5
             r_label = f"{r_ratio_est:.1f}R"
-            trail_note = " | 1:1+ Trail" if r_ratio_est >= 1.35 else ""
+            trail_note = " | 1:1+ Trail" if r_ratio_est >= MIN_LP_FRONTRUN_R else ""
 
             # Dispatch wallet summary + Telegram confirmation off the critical order path for zero batch delay
             async def _dispatch_exec_alert():
@@ -2214,24 +2214,30 @@ class SharkExchangeExecutor:
         tp2: float,
         tp3: float = None,
         initial_sl: float = None,
-        adx: float = None
+        adx: float = None,
+        target_r: float = None,
+        tf_label: str = "",
     ) -> bool:
         """
         Called when entry order is filled.
-        Locates active position on Shark Exchange and attaches 1 SL + 3 TP LIMIT orders
-        (40% at TP1, 30% at TP2, 30% at TP3) via placeType: 'POSITION'.
-
-        IMPORTANT: initial_sl must be the REAL stop-loss price from the signal,
-        NOT the entry price. If not provided, reads from state. Falls back to
-        a safe 2% buffer below/above entry only as last resort.
+        Locates active position on Shark Exchange and attaches 1 SL + 100% TP1 LIMIT order
+        via placeType: 'POSITION'.
         """
         if not self.is_configured() or not session:
             return False
 
         clean_sym = clean_contract_symbol(symbol)
         try:
-            from indicators import get_min_sl_percent, get_sl_cap_percent, clamp_sl_to_asset_bounds
-            min_sl_pct_asset = get_min_sl_percent(clean_sym)
+            from indicators import (
+                MIN_LP_FRONTRUN_R,
+                clamp_sl_to_asset_bounds,
+                get_min_sl_percent,
+                get_sl_cap_percent,
+                infer_tf_label_from_state,
+            )
+            st_entry_check = self._load_account_symbol_state(clean_sym)
+            eff_tf_pl = str(tf_label or "").strip().upper() or infer_tf_label_from_state(st_entry_check)
+            min_sl_pct_asset = get_min_sl_percent(clean_sym, tf_label=eff_tf_pl)
             max_sl_pct_asset = get_sl_cap_percent(clean_sym)
 
             # Fetch open orders & open position concurrently in 1 RTT
@@ -2245,9 +2251,8 @@ class SharkExchangeExecutor:
             if (not actual_sl or actual_sl == entry) and orig_exch_sl > 0:
                 actual_sl = orig_exch_sl
             if not actual_sl or actual_sl == entry:
-                state_entry = self._load_account_symbol_state(clean_sym)
-                if state_entry:
-                    actual_sl = float(state_entry.get("cur_sl") or state_entry.get("initial_sl") or state_entry.get("sl") or 0)
+                if st_entry_check:
+                    actual_sl = float(st_entry_check.get("cur_sl") or st_entry_check.get("initial_sl") or st_entry_check.get("sl") or 0)
             # Last resort: asset-capped fallback buffer (never breakeven, never exceeds cap)
             if not actual_sl or actual_sl == entry:
                 fb_pct = min(max(0.015, min_sl_pct_asset), max_sl_pct_asset)
@@ -2272,7 +2277,12 @@ class SharkExchangeExecutor:
                 else:
                     pos_direction = direction
 
-                st_entry_check = self._load_account_symbol_state(clean_sym)
+                st_sig_chk = str((st_entry_check or {}).get("direction") or (st_entry_check or {}).get("signal") or "").upper()
+                st_dir_matches = (not st_sig_chk) or ((st_sig_chk in ("BUY", "LONG")) == (pos_direction == "BUY"))
+                if not st_dir_matches:
+                    st_entry_check = {}
+                    eff_tf_pl = str(tf_label or "").strip().upper()
+                    min_sl_pct_asset = get_min_sl_percent(clean_sym, tf_label=eff_tf_pl)
                 is_cont_trailed = bool(st_entry_check and st_entry_check.get("continuation_trailed"))
                 is_already_be = self._is_sl_at_breakeven(pos_direction, actual_sl, fill_price) or bool(
                     st_entry_check and (
@@ -2283,7 +2293,7 @@ class SharkExchangeExecutor:
                 )
 
                 if not is_cont_trailed and not is_already_be and fill_price > 0:
-                    actual_sl = clamp_sl_to_asset_bounds(clean_sym, fill_price, actual_sl, pos_direction)
+                    actual_sl = clamp_sl_to_asset_bounds(clean_sym, fill_price, actual_sl, pos_direction, tf_label=eff_tf_pl)
                     if orig_exch_sl > 0:
                         orig_dist = abs(fill_price - orig_exch_sl)
                         out_of_bounds = orig_dist < (fill_price * min_sl_pct_asset * 0.99) or orig_dist > (fill_price * max_sl_pct_asset * 1.01)
@@ -2295,10 +2305,32 @@ class SharkExchangeExecutor:
                 live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
                 actual_sl = enforce_sl_above_liquidation(clean_sym, fill_price, actual_sl, pos_direction, self.leverage, live_liq, is_trailed=is_already_be)
 
-                # User Directive: Dynamic target policy (2.2R for Breakdown continuation / RunawayChase, 1.5R for standard)
-                target_r = 1.5
-                if st_entry_check:
-                    target_r = _resolve_target_r(st_entry_check)
+                # Resolve target R cleanly: explicit arg -> state -> implied passed TP (never overwrite valid 1.35R+ LP/runner TP!)
+                orig_entry_ref = float(entry or fill_price or 0.0)
+                orig_risk_ref = abs(orig_entry_ref - actual_sl) if (orig_entry_ref and actual_sl and orig_entry_ref != actual_sl) else 0.0
+                passed_tp_r = 0.0
+                if tp1 and float(tp1) > 0 and orig_risk_ref > 0:
+                    valid_tp_dir = (float(tp1) > orig_entry_ref) if pos_direction == "BUY" else (float(tp1) < orig_entry_ref)
+                    if valid_tp_dir:
+                        passed_tp_r = abs(float(tp1) - orig_entry_ref) / orig_risk_ref
+
+                eff_target_r = 1.5
+                st_has_target = bool(
+                    st_entry_check and (
+                        st_entry_check.get("target_r") is not None
+                        or st_entry_check.get("full_trail_mode")
+                        or "3M_BTC_SCALP" in str(st_entry_check.get("unique_key") or "")
+                    )
+                )
+                if target_r is not None and float(target_r or 0.0) > 0:
+                    eff_target_r = round(float(target_r), 2)
+                elif st_has_target:
+                    eff_target_r = _resolve_target_r(st_entry_check)
+                elif passed_tp_r >= MIN_LP_FRONTRUN_R:
+                    eff_target_r = round(passed_tp_r, 2)
+                elif st_entry_check:
+                    eff_target_r = _resolve_target_r(st_entry_check)
+                target_r = eff_target_r
 
                 trailed_tp_candidate = float((st_entry_check.get("tp1") if st_entry_check else 0) or tp1 or 0)
                 orig_st_sl_risk = float((st_entry_check.get("initial_sl") if st_entry_check else 0) or 0)
@@ -3918,11 +3950,30 @@ class SharkExchangeExecutor:
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick:
                     try:
                         from config import is_btc_or_eth_symbol
-                        from indicators import is_choppy_adx_regime, resolve_regime_auto_be_params
+                        from indicators import (
+                            FULL_TRAIL_BREAKOUT_CHOP_R,
+                            FULL_TRAIL_BREAKOUT_TARGET_R,
+                            FULL_TRAIL_CHOP_TARGET_R,
+                            FULL_TRAIL_DEFAULT_TARGET_R,
+                            MIN_LP_FRONTRUN_R,
+                            is_choppy_adx_regime,
+                            resolve_regime_auto_be_params,
+                        )
                         from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol
                         uk_be = str((state_entry or {}).get("unique_key") or "")
                         is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
-                        is_full_trail_be = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_be)
+                        st_target_raw = float((state_entry or {}).get("target_r") or 0.0) if state_entry else 0.0
+                        is_full_trail_be = bool(
+                            (state_entry or {}).get("full_trail_mode")
+                            or "3M_BTC_SCALP" in uk_be
+                            or (not state_entry and implied_tp_r_ft >= MIN_LP_FRONTRUN_R)
+                            or st_target_raw in (
+                                FULL_TRAIL_CHOP_TARGET_R,
+                                FULL_TRAIL_DEFAULT_TARGET_R,
+                                FULL_TRAIL_BREAKOUT_CHOP_R,
+                                FULL_TRAIL_BREAKOUT_TARGET_R,
+                            )
+                        )
                         target_r_be = _resolve_target_r(state_entry)
                         adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
                         entry_adx_val = (state_entry or {}).get("entry_adx")
@@ -4224,8 +4275,8 @@ class SharkExchangeExecutor:
                 # SL GUARD: Ensure SL exists and enforces safe liquidation floor & distance for live positions
                 pos_qty_abs = abs(pos_qty)
                 live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
-                from indicators import get_min_sl_percent
-                min_sl_pct = get_min_sl_percent(sym)
+                from indicators import get_min_sl_percent, infer_tf_label_from_state
+                min_sl_pct = get_min_sl_percent(sym, tf_label=infer_tf_label_from_state(state_entry))
 
                 # Default fallback threshold
                 safe_sl_threshold = enforce_sl_above_liquidation(sym, entry_price, entry_price * (0.97 if direction == "BUY" else 1.03), direction, self.leverage, live_liq)

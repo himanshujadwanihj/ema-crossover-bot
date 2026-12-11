@@ -859,6 +859,12 @@ async def dispatch_candidate_batch(
 
         async with coin_sem:
             try:
+                from indicators import FULL_TRAIL_DEFAULT_TARGET_R
+                cand_tr = float(cand.get("target_r") or 0.0)
+                if cand_tr <= 0 and float(cand.get("entry") or 0) > 0 and float(cand.get("sl") or 0) > 0 and float(cand["entry"]) != float(cand["sl"]) and float(cand.get("tp1") or 0) > 0:
+                    cand_tr = round(abs(float(cand["tp1"]) - float(cand["entry"])) / abs(float(cand["entry"]) - float(cand["sl"])), 2)
+                if cand_tr <= 0:
+                    cand_tr = FULL_TRAIL_DEFAULT_TARGET_R
                 shark_res = await executor.execute_signal_trade(
                     session,
                     sym,
@@ -873,7 +879,7 @@ async def dispatch_candidate_batch(
                     preserve_tp=bool(cand.get("is_btc_3m_scalp")),
                     skip_accounts=blocked_acc_names,
                     is_choppy=cand.get("is_choppy_entry"),
-                    target_r=float(cand.get("target_r") or 5.0),
+                    target_r=cand_tr,
                     full_trail_mode=bool(cand.get("full_trail_mode", True)),
                     trail_trigger_r=float(cand.get("trail_trigger_r") or 1.25),
                     trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
