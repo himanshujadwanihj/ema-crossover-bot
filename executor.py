@@ -1265,8 +1265,7 @@ class SharkExchangeExecutor:
 
                 # If new signal is in the SAME direction as existing position
                 if pos_dir == sig_dir:
-                    from state import get_latest_symbol_state
-                    st_entry = get_latest_symbol_state(clean_sym)
+                    st_entry = self._load_account_symbol_state(clean_sym)
                     tp1_hit = bool(st_entry and st_entry.get("tp1_hit"))
                     realized_pnl = float(pos_obj.get("realizedProfitInMarginAsset") or pos_obj.get("realizedProfit") or 0.0)
                     pos_e_sc = float(pos_obj.get("entryPrice") or pos_obj.get("avgPrice") or 0.0)
@@ -1572,8 +1571,7 @@ class SharkExchangeExecutor:
             # - For BUY: new TP >= current_tp * 1.002 (extends target upwards into trend)
             # - For SELL: new TP <= current_tp * 0.998 (extends target downwards into trend)
             # - If TP is missing (current_tp == 0), restore it immediately.
-            from state import get_latest_symbol_state as _get_trail_st
-            _st_trail = _get_trail_st(clean_sym) or {}
+            _st_trail = self._load_account_symbol_state(clean_sym) or {}
             is_full_trail_pos = bool(_st_trail.get("full_trail_mode"))
             is_better_tp = False
             if current_tp == 0:
@@ -1616,8 +1614,8 @@ class SharkExchangeExecutor:
             # Persist deferred new-signal entry SL milestone monotonically for same-direction open trade
             cont_target_saved = False
             if deferred_cont_sl > 0:
-                from state import get_latest_symbol_state, update_latest_shark_state
-                st_prev = get_latest_symbol_state(clean_sym)
+                from state import update_latest_shark_state
+                st_prev = self._load_account_symbol_state(clean_sym)
                 prev_sig = str((st_prev or {}).get("direction") or (st_prev or {}).get("signal") or "").upper()
                 prev_dir_ok = (not prev_sig) or ((prev_sig in ("BUY", "LONG")) == (sig_dir == "BUY"))
                 prev_pending = (not st_prev) or (str(st_prev.get("outcome") or "PENDING").upper() == "PENDING")
@@ -2212,8 +2210,7 @@ class SharkExchangeExecutor:
             if (not actual_sl or actual_sl == entry) and orig_exch_sl > 0:
                 actual_sl = orig_exch_sl
             if not actual_sl or actual_sl == entry:
-                from state import get_latest_symbol_state
-                state_entry = get_latest_symbol_state(clean_sym)
+                state_entry = self._load_account_symbol_state(clean_sym)
                 if state_entry:
                     actual_sl = float(state_entry.get("cur_sl") or state_entry.get("initial_sl") or state_entry.get("sl") or 0)
             # Last resort: asset-capped fallback buffer (never breakeven, never exceeds cap)
@@ -2508,8 +2505,7 @@ class SharkExchangeExecutor:
             self._audit("fill", "open", f"Filled @ {fill_disp_audit}, qty={actual_qty}, SL={clean_sl}, TP={clean_tp1}", symbol=clean_sym, signal=direction)
             async def _dispatch_fill_alert():
                 try:
-                    from state import get_latest_symbol_state
-                    st_fill = get_latest_symbol_state(clean_sym)
+                    st_fill = self._load_account_symbol_state(clean_sym)
                     disp_r = _resolve_target_r(st_fill)
                     if (not st_fill or not st_fill.get("target_r")) and fill_price and clean_sl and fill_price != clean_sl:
                         disp_r = round(abs(clean_tp1 - fill_price) / abs(fill_price - clean_sl), 1)
@@ -2634,6 +2630,7 @@ class SharkExchangeExecutor:
             # ── Error 3023 Auto-Recovery: force-purge any hidden old SL and retry ──
             if status == 400 and isinstance(res, dict) and res.get("error") == "3023":
                 logger.warning(f"Error 3023 for {clean_sym}: Old SL still active. Force-purging open SL orders...")
+                self._orders_cache = (0.0, None)
                 all_ops = await self.get_open_orders(session, symbol=clean_sym)
                 for o in all_ops:
                     if o.get("linkType") == "ORDER_SL" or o.get("subType") == "STOP_LOSS" or o.get("type", "").upper() in ("STOP_MARKET", "STOP_LIMIT", "STOP"):
@@ -3598,146 +3595,8 @@ class SharkExchangeExecutor:
                     except Exception as e_sbe:
                         logger.debug(f"Anti-shock BE check error for {sym}: {e_sbe}")
 
-                # B10 Regime-Adaptive Auto-Breakeven:
-                # - Choppy 1H ADX: +0.75R (+1.10R on 2.2R) locks +0.22% Cash-in-Hand.
-                # - Trending 1H ADX: +0.85R (1.5R), +1.20R (BTC/ETH 1H Sq), +1.15R (>=2.0R) locks +0.12% CTC.
-                reached_auto_be = False
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0:
-                    try:
-                        from config import is_btc_or_eth_symbol
-                        from indicators import is_choppy_adx_regime, resolve_regime_auto_be_params
-                        from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol
-                        uk_be = str((state_entry or {}).get("unique_key") or "")
-                        is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
-                        is_full_trail_be = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_be)
-                        target_r_be = _resolve_target_r(state_entry)
-                        adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
-                        entry_adx_val = (state_entry or {}).get("entry_adx")
-                        choppy_regime = is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=entry_adx_val)
-                        auto_be_r, be_buf_pct = resolve_regime_auto_be_params(
-                            target_r=target_r_be,
-                            is_choppy=choppy_regime,
-                            is_btc_or_eth_squeeze=(is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be)),
-                            explicit_auto_be_r=float((state_entry or {}).get("auto_be_r") or 0.0),
-                            is_eth_tight_squeeze=is_eth_tight_sq,
-                            is_full_trail=is_full_trail_be,
-                        )
-                        if auto_be_r > 0 and be_risk_step > 0 and not is_commodity_symbol(sym):
-                            prog_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
-                            if prog_r >= (auto_be_r * 0.70):
-                                try:
-                                    from web_dashboard import fetch_live_market_price
-                                    live_px_be = float(await fetch_live_market_price(session, sym) or 0.0)
-                                    if live_px_be > 0:
-                                        mark_p = live_px_be
-                                except Exception:
-                                    pass
-                        reached_auto_be = auto_be_r > 0 and (
-                            (direction == "BUY" and mark_p >= entry_price + auto_be_r * be_risk_step)
-                            or (direction == "SELL" and mark_p <= entry_price - auto_be_r * be_risk_step)
-                        )
-                        if reached_auto_be:
-                            is_chop_lock = bool(choppy_regime and be_buf_pct >= 0.0020)
-                            lock_hdr = "CHOP CASH-LOCK" if is_chop_lock else "AUTO-BREAKEVEN"
-                            lock_note = "+0.22% Cash-in-Hand" if is_chop_lock else "+0.12% Fee-Buffered BE"
-                            alert_tmpl = (
-                                f"🛡️ <b>{lock_hdr} ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"<b>Asset:</b> {sym} [{direction}]\n"
-                                f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
-                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> ({lock_note})"
-                            )
-                            moved_be, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
-                                session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
-                                state_entry, "_auto_be", be_buf_pct,
-                                {"be_hit": True, "be_hit_time_shield": True, "chop_be_locked": is_chop_lock},
-                                sl_orders,
-                                alert_msg=alert_tmpl,
-                            )
-                            if moved_be:
-                                logger.info(f"🛡️ {lock_hdr} (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at {live_sl_order_p} ({lock_note})")
-                    except Exception as e_abe:
-                        logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
-
-                # Night Maintenance Profit-Lock Shield (12:30 AM - 05:30 AM IST):
-                # Protects already-open profitable positions reaching >= +0.50R overnight -> +0.12% Fee-Buffered CTC
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and not reached_auto_be:
-                    try:
-                        if is_night_maintenance_window() and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
-                            prog_night_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
-                            if prog_night_r >= 0.35:
-                                try:
-                                    from web_dashboard import fetch_live_market_price
-                                    live_px_nbe = float(await fetch_live_market_price(session, sym) or 0.0)
-                                    if live_px_nbe > 0:
-                                        mark_p = live_px_nbe
-                                except Exception:
-                                    pass
-                            reached_night_be = (
-                                (direction == "BUY" and mark_p >= entry_price + 0.50 * be_risk_step)
-                                or (direction == "SELL" and mark_p <= entry_price - 0.50 * be_risk_step)
-                            )
-                            if reached_night_be:
-                                alert_tmpl_night = (
-                                    f"🌙 <b>NIGHT PROFIT-LOCK ARMED (+0.50R OVERNIGHT BE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"<b>Asset:</b> {sym} [{direction}]\n"
-                                    f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
-                                    f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered CTC)"
-                                )
-                                moved_nbe, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
-                                    session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
-                                    state_entry, "_night_be", 0.0012,
-                                    {"be_hit": True, "be_hit_time_shield": True, "night_be_locked": True},
-                                    sl_orders,
-                                    alert_msg=alert_tmpl_night,
-                                )
-                                if moved_nbe:
-                                    logger.info(f"🌙 NIGHT BE SHIELD (+0.50R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
-                    except Exception as e_nbe:
-                        logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
-
-                # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry:
-                    try:
-                        cont_entry_sl = float(state_entry.get("continuation_entry_sl") or 0.0)
-                        st_sig_ce = str(state_entry.get("direction") or state_entry.get("signal") or "").upper()
-                        st_dir_ce = (not st_sig_ce) or ((st_sig_ce in ("BUY", "LONG")) == (direction == "BUY"))
-                        st_pending_ce = str(state_entry.get("outcome") or "PENDING").upper() == "PENDING"
-                        if cont_entry_sl > 0 and st_dir_ce and st_pending_ce:
-                            is_buy_ce = (direction == "BUY")
-                            cushion_ok = (mark_p >= cont_entry_sl * 1.005) if is_buy_ce else (mark_p <= cont_entry_sl * 0.995)
-                            tighter_ok = (
-                                live_sl_order_p <= 0
-                                or (is_buy_ce and cont_entry_sl > live_sl_order_p * 1.002)
-                                or ((not is_buy_ce) and cont_entry_sl < live_sl_order_p * 0.998)
-                            )
-                            if cushion_ok and tighter_ok and (time.time() - self._tp_sl_heal_lock.get(sym + "_cont_entry_sl", 0) > 120):
-                                clean_cont_sl = round_price(sym, cont_entry_sl)
-                                cont_is_be = (entry_price > 0) and (
-                                    (is_buy_ce and clean_cont_sl >= entry_price * 0.9995)
-                                    or ((not is_buy_ce) and clean_cont_sl <= entry_price * 1.0005)
-                                )
-                                if await self.modify_stop_loss(session, sym, direction, clean_cont_sl, pos_qty_abs, is_trailed=cont_is_be):
-                                    self._tp_sl_heal_lock[sym + "_cont_entry_sl"] = time.time()
-                                    self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
-                                    live_sl_order_p = clean_cont_sl
-                                    if self.account_id is not None:
-                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=clean_cont_sl, quantity=pos_qty_abs)
-                                    if self._can_mutate_global_state():
-                                        from state import update_latest_shark_state
-                                        update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
-                                    state_entry["cur_sl"] = clean_cont_sl
-                                    state_entry["continuation_trailed"] = True
-                                    sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": clean_cont_sl, "quantity": pos_qty_abs}]
-                                    await self.send_alert(
-                                        f"🔄 <b>CONTINUATION ENTRY-SL LOCKED (0.50% SAFE CUSHION)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"<b>Asset:</b> {sym} [{direction}]\n"
-                                        f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Cost Entry:</b> {format_price(entry_price)}\n"
-                                        f"<b>SL Locked At Signal Entry:</b> <code>{format_price(clean_cont_sl)}</code>"
-                                    )
-                    except Exception as e_cesl:
-                        logger.debug(f"Continuation entry SL ratchet error for {sym}: {e_cesl}")
-
-                # 1:1+ Full-Trail Engine (crosses 1R + breathing space -> locks min 1:1 (+1.02R) & trails up to 5.0R cap)
+                # 1:1+ Full-Trail Engine (runs first so sharp +1.25R+ surges jump straight to >=1:1 in 1 SL update)
+                full_trail_locked_this_tick = False
                 uk_ft = str((state_entry or {}).get("unique_key") or "")
                 implied_tp_r_ft = (
                     (abs(float(tp1) - entry_price) / be_risk_step)
@@ -3824,6 +3683,7 @@ class SharkExchangeExecutor:
                         if cand_ft_sl is not None and (time.time() - self._tp_sl_heal_lock.get(sym + "_full_trail", 0) >= 12):
                             clean_ft_sl = round_price(sym, cand_ft_sl)
                             if await self.modify_stop_loss(session, sym, direction, clean_ft_sl, pos_qty_abs, is_trailed=True):
+                                full_trail_locked_this_tick = True
                                 self._tp_sl_heal_lock[sym + "_full_trail"] = time.time()
                                 self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
                                 live_sl_order_p = clean_ft_sl
@@ -3864,8 +3724,149 @@ class SharkExchangeExecutor:
                                         f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Peak:</b> +{new_peak_ft:.2f}R\n"
                                         f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
                                     )
+                        elif armed_now_ft and self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                            full_trail_locked_this_tick = True
                     except Exception as e_ft:
                         logger.warning(f"Full-trail step SL error for {sym}: {e_ft}")
+
+                # B10 Regime-Adaptive Auto-Breakeven:
+                # - Choppy 1H ADX: +0.75R (+1.10R on 2.2R) locks +0.22% Cash-in-Hand.
+                # - Trending 1H ADX: +0.85R (1.5R), +1.20R (BTC/ETH 1H Sq), +1.15R (>=2.0R) locks +0.12% CTC.
+                reached_auto_be = False
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and not full_trail_locked_this_tick:
+                    try:
+                        from config import is_btc_or_eth_symbol
+                        from indicators import is_choppy_adx_regime, resolve_regime_auto_be_params
+                        from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol
+                        uk_be = str((state_entry or {}).get("unique_key") or "")
+                        is_eth_tight_sq = ("15M_TightSqueeze" in uk_be) or bool((state_entry or {}).get("is_eth_tight_squeeze"))
+                        is_full_trail_be = bool((state_entry or {}).get("full_trail_mode") or "3M_BTC_SCALP" in uk_be)
+                        target_r_be = _resolve_target_r(state_entry)
+                        adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
+                        entry_adx_val = (state_entry or {}).get("entry_adx")
+                        choppy_regime = is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=entry_adx_val)
+                        auto_be_r, be_buf_pct = resolve_regime_auto_be_params(
+                            target_r=target_r_be,
+                            is_choppy=choppy_regime,
+                            is_btc_or_eth_squeeze=(is_btc_or_eth_symbol(sym) and ("1H_SqueezeBreakout" in uk_be or "1H_RangeBreak" in uk_be)),
+                            explicit_auto_be_r=float((state_entry or {}).get("auto_be_r") or 0.0),
+                            is_eth_tight_squeeze=is_eth_tight_sq,
+                            is_full_trail=is_full_trail_be,
+                        )
+                        if auto_be_r > 0 and be_risk_step > 0 and not is_commodity_symbol(sym):
+                            prog_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                            if prog_r >= (auto_be_r * 0.70):
+                                try:
+                                    from web_dashboard import fetch_live_market_price
+                                    live_px_be = float(await fetch_live_market_price(session, sym) or 0.0)
+                                    if live_px_be > 0:
+                                        mark_p = live_px_be
+                                except Exception:
+                                    pass
+                        reached_auto_be = auto_be_r > 0 and (
+                            (direction == "BUY" and mark_p >= entry_price + auto_be_r * be_risk_step)
+                            or (direction == "SELL" and mark_p <= entry_price - auto_be_r * be_risk_step)
+                        )
+                        if reached_auto_be:
+                            is_chop_lock = bool(choppy_regime and be_buf_pct >= 0.0020)
+                            lock_hdr = "CHOP CASH-LOCK" if is_chop_lock else "AUTO-BREAKEVEN"
+                            lock_note = "+0.22% Cash-in-Hand" if is_chop_lock else "+0.12% Fee-Buffered BE"
+                            alert_tmpl = (
+                                f"🛡️ <b>{lock_hdr} ARMED (+{auto_be_r:g}R PROFIT LOCK)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                f"<b>Asset:</b> {sym} [{direction}]\n"
+                                f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
+                                f"<b>SL Protected:</b> <code>{{be_sl}}</code> ({lock_note})"
+                            )
+                            moved_be, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                state_entry, "_auto_be", be_buf_pct,
+                                {"be_hit": True, "be_hit_time_shield": True, "chop_be_locked": is_chop_lock},
+                                sl_orders,
+                                alert_msg=alert_tmpl,
+                            )
+                            if moved_be:
+                                logger.info(f"🛡️ {lock_hdr} (+{auto_be_r:g}R): {sym} [{direction}] Mark={mark_p} -> SL locked at {live_sl_order_p} ({lock_note})")
+                    except Exception as e_abe:
+                        logger.warning(f"Auto-BE check error for {sym}: {e_abe}")
+
+                # Night Maintenance Profit-Lock Shield (12:30 AM - 05:30 AM IST):
+                # Protects already-open profitable positions reaching >= +0.50R overnight -> +0.12% Fee-Buffered CTC
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and not reached_auto_be and not full_trail_locked_this_tick:
+                    try:
+                        if is_night_maintenance_window() and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                            prog_night_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                            if prog_night_r >= 0.35:
+                                try:
+                                    from web_dashboard import fetch_live_market_price
+                                    live_px_nbe = float(await fetch_live_market_price(session, sym) or 0.0)
+                                    if live_px_nbe > 0:
+                                        mark_p = live_px_nbe
+                                except Exception:
+                                    pass
+                            reached_night_be = (
+                                (direction == "BUY" and mark_p >= entry_price + 0.50 * be_risk_step)
+                                or (direction == "SELL" and mark_p <= entry_price - 0.50 * be_risk_step)
+                            )
+                            if reached_night_be:
+                                alert_tmpl_night = (
+                                    f"🌙 <b>NIGHT PROFIT-LOCK ARMED (+0.50R OVERNIGHT BE)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"<b>Asset:</b> {sym} [{direction}]\n"
+                                    f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Entry:</b> {format_price(entry_price)}\n"
+                                    f"<b>SL Protected:</b> <code>{{be_sl}}</code> (+0.12% Fee-Buffered CTC)"
+                                )
+                                moved_nbe, live_sl_order_p, sl_orders = await self._apply_breakeven_shield(
+                                    session, sym, direction, entry_price, live_sl_order_p, pos_qty_abs,
+                                    state_entry, "_night_be", 0.0012,
+                                    {"be_hit": True, "be_hit_time_shield": True, "night_be_locked": True},
+                                    sl_orders,
+                                    alert_msg=alert_tmpl_night,
+                                )
+                                if moved_nbe:
+                                    logger.info(f"🌙 NIGHT BE SHIELD (+0.50R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
+                    except Exception as e_nbe:
+                        logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
+
+                # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry and not full_trail_locked_this_tick:
+                    try:
+                        cont_entry_sl = float(state_entry.get("continuation_entry_sl") or 0.0)
+                        st_sig_ce = str(state_entry.get("direction") or state_entry.get("signal") or "").upper()
+                        st_dir_ce = (not st_sig_ce) or ((st_sig_ce in ("BUY", "LONG")) == (direction == "BUY"))
+                        st_pending_ce = str(state_entry.get("outcome") or "PENDING").upper() == "PENDING"
+                        if cont_entry_sl > 0 and st_dir_ce and st_pending_ce:
+                            is_buy_ce = (direction == "BUY")
+                            cushion_ok = (mark_p >= cont_entry_sl * 1.005) if is_buy_ce else (mark_p <= cont_entry_sl * 0.995)
+                            tighter_ok = (
+                                live_sl_order_p <= 0
+                                or (is_buy_ce and cont_entry_sl > live_sl_order_p * 1.002)
+                                or ((not is_buy_ce) and cont_entry_sl < live_sl_order_p * 0.998)
+                            )
+                            if cushion_ok and tighter_ok and (time.time() - self._tp_sl_heal_lock.get(sym + "_cont_entry_sl", 0) > 120):
+                                clean_cont_sl = round_price(sym, cont_entry_sl)
+                                cont_is_be = (entry_price > 0) and (
+                                    (is_buy_ce and clean_cont_sl >= entry_price * 0.9995)
+                                    or ((not is_buy_ce) and clean_cont_sl <= entry_price * 1.0005)
+                                )
+                                if await self.modify_stop_loss(session, sym, direction, clean_cont_sl, pos_qty_abs, is_trailed=cont_is_be):
+                                    self._tp_sl_heal_lock[sym + "_cont_entry_sl"] = time.time()
+                                    self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
+                                    live_sl_order_p = clean_cont_sl
+                                    if self.account_id is not None:
+                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=clean_cont_sl, quantity=pos_qty_abs)
+                                    if self._can_mutate_global_state():
+                                        from state import update_latest_shark_state
+                                        update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
+                                    state_entry["cur_sl"] = clean_cont_sl
+                                    state_entry["continuation_trailed"] = True
+                                    sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": clean_cont_sl, "quantity": pos_qty_abs}]
+                                    await self.send_alert(
+                                        f"🔄 <b>CONTINUATION ENTRY-SL LOCKED (0.50% SAFE CUSHION)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                        f"<b>Asset:</b> {sym} [{direction}]\n"
+                                        f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Cost Entry:</b> {format_price(entry_price)}\n"
+                                        f"<b>SL Locked At Signal Entry:</b> <code>{format_price(clean_cont_sl)}</code>"
+                                    )
+                    except Exception as e_cesl:
+                        logger.debug(f"Continuation entry SL ratchet error for {sym}: {e_cesl}")
 
                 # Active Trade TP1 Target Resolution (2.2R for Squeeze/Runaway/RangeBreak, 1.5R standard — 100% Unified Exit)
                 target_r = _resolve_target_r(state_entry)
@@ -4015,7 +4016,7 @@ class SharkExchangeExecutor:
                                 session, sym, "TP1", entry_price, tp1, tp1, tp1)
                         else:
                             logger.warning(f"⚠️ {sym}: 0 TPs while position is STILL OPEN (qty={pos_qty_abs}) — auto-healing 100% TP1 limit order now!")
-                            st_heal = get_latest_symbol_state(sym)
+                            st_heal = state_entry or self._load_account_symbol_state(sym)
                             sl_val = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price)
                             await self.place_tp_limits(
                                 session, sym, direction, entry_price, tp1, tp1, tp1, initial_sl=sl_val)
@@ -4037,7 +4038,7 @@ class SharkExchangeExecutor:
                     last_heal = self._tp_sl_heal_lock.get(sym + "_sl", 0)
                     if time.time() - last_heal > 15:  # immediate protection, max once per 15s
                         logger.warning(f"🚨 SL MISSING on Shark for active position {sym} (Qty: {pos_qty_abs}) — placing emergency SL immediately!")
-                        st_heal = get_latest_symbol_state(sym)
+                        st_heal = state_entry or self._load_account_symbol_state(sym)
                         raw_sl = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or safe_sl_threshold)
                         safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq)
                         await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
@@ -4051,7 +4052,7 @@ class SharkExchangeExecutor:
                         last_heal = self._tp_sl_heal_lock.get(sym + "_sl_scalein", 0)
                         if time.time() - last_heal > 60:
                             logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order covers {total_sl_qty}. Resizing SL to match exact remaining position size!")
-                            st_heal = get_latest_symbol_state(sym)
+                            st_heal = state_entry or self._load_account_symbol_state(sym)
                             sl_p_cur = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("price") or st_heal.get("cur_sl") or safe_sl_threshold)
                             safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq)
                             await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
@@ -4116,7 +4117,7 @@ class SharkExchangeExecutor:
                 # Target floor: 2.2R for Breakdown continuation, 1.5R for standard
                 realigned_key = sym + "_tp1_realigned"
                 has_distant_tp1 = False
-                st_heal = get_latest_symbol_state(sym)
+                st_heal = state_entry or self._load_account_symbol_state(sym)
                 is_continuation_trailed = bool(
                     (st_heal and st_heal.get("continuation_trailed"))
                     or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
@@ -4159,7 +4160,7 @@ class SharkExchangeExecutor:
                             calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
                         reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal"))
                         logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
-                        st_heal = get_latest_symbol_state(sym)
+                        st_heal = state_entry or self._load_account_symbol_state(sym)
                         orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
                         sl_from_order = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
                         if is_sl_protected_or_be and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
@@ -4172,6 +4173,8 @@ class SharkExchangeExecutor:
                         if has_distant_tp1:
                             self._tp_sl_heal_lock[realigned_key] = True
                             self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1
+                            if self.account_id is not None:
+                                self._persist_account_trade_state(sym, direction, "open", tp1=calc_tp1, quantity=pos_qty_abs)
                             if self._can_mutate_global_state():
                                 try:
                                     from state import update_latest_shark_state
@@ -4231,8 +4234,8 @@ class SharkExchangeExecutor:
         except Exception as e:
             logger.warning(f"Could not fetch live position for {clean_sym}: {e}")
 
-        from state import get_latest_symbol_state, _load, _save
-        state_entry = get_latest_symbol_state(clean_sym)
+        from state import _load, _save
+        state_entry = self._load_account_symbol_state(clean_sym)
         if not direction:
             st_sig = str(state_entry.get("signal") or "").upper() if state_entry else ""
             if st_sig in ("LONG", "BUY"):

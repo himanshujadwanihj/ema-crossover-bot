@@ -5176,6 +5176,125 @@ class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase)
                 wd._live_px_inflight.update(orig_px_inflight)
                 ea.reset_shark_rate_limiter_for_tests()
 
+    async def test_saas_preserves_5r_tp_below_be_and_skips_double_auto_be_on_1r_spike(self):
+        """
+        Regression guard for 1:1+ trailing in SaaS mode:
+          1) Below BE (+0.30R), tenant state from SQLite preserves 5.0R TP (never downgrades to 1.5R).
+          2) When price jumps straight past +1.25R before Auto-BE armed, 1:1+ Trail jumps straight to >=+1.02R
+             in ONE modify_stop_loss call and ONE alert (no redundant intermediate BE SL replacement).
+        """
+        import asyncio as _aio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock, patch
+        import executor as ex_mod
+        import saas_db as sdb
+        import web_dashboard as wd
+
+        orig_singleton = sdb._saas_db_singleton
+        orig_px_cache = dict(wd._live_px_cache)
+        orig_px_inflight = dict(wd._live_px_inflight)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = sdb.SaaSStore(db_path=str(Path(tmp) / "saas_1r.db"))
+            sdb._saas_db_singleton = db
+            user_row = db.create_user("runner@test.io", "Pass123!@", full_name="Runner")
+            uid = int(user_row["id"])
+            db.set_subscription(uid, "autotrade_monthly", "active")
+            acc_row = db.upsert_exchange_account(uid, api_key="k_run", api_secret="s_run", label="Runner_1", bot_enabled=True)
+            aid = int(acc_row["id"])
+            db.upsert_trade_state(
+                user_id=uid, account_id=aid, symbol="ETHUSDT", direction="BUY", status="open",
+                entry_price=100.0, initial_sl=98.0, cur_sl=98.0, tp1=110.0, tp2=110.0,
+                quantity=1.0, target_r=5.0, full_trail_mode=True, trail_trigger_r=1.25, trail_lock_r=1.02,
+            )
+
+            live_mark = [100.60]  # +0.30R initially (below BE)
+            orders = [
+                {"clientOrderId": "eth_sl", "symbol": "ETHUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0", "quantity": "1.0"},
+                {"clientOrderId": "eth_tp", "symbol": "ETHUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "110.0", "side": "SELL", "quantity": "1.0"},
+            ]
+
+            class _RunnerAdapter:
+                def is_configured(self):
+                    return True
+
+                async def signed_get(self, session, endpoint, params=None, bypass_cache=False, _retries=3):
+                    if endpoint == "/v1/positions/OPEN":
+                        return 200, {"data": [{"positionId": "pos_eth", "symbol": "ETHUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "1.0", "markPrice": str(live_mark[0])}]}
+                    if endpoint == "/v1/order/open-orders":
+                        return 200, {"data": list(orders)}
+                    return 200, {}
+
+                async def signed_post(self, session, endpoint, payload, _retries=3, _retry_on_exc=True):
+                    if endpoint == "/v1/order/place-order":
+                        cid = f"ord_{len(orders) + 1}"
+                        orders.append({
+                            "clientOrderId": cid,
+                            "symbol": payload["symbol"],
+                            "type": payload.get("type"),
+                            "placeType": payload.get("placeType"),
+                            "reduceOnly": bool(payload.get("reduceOnly", False)),
+                            "price": str(payload.get("price") or ""),
+                            "stopLossPrice": str(payload.get("stopLossPrice") or ""),
+                            "quantity": str(payload.get("quantity") or ""),
+                        })
+                        return 200, {"orderId": cid, "clientOrderId": cid}
+                    return 200, {}
+
+                async def signed_delete(self, session, endpoint, payload, _retries=2):
+                    cid = str(payload.get("clientOrderId") or "")
+                    orders[:] = [o for o in orders if str(o.get("clientOrderId") or "") != cid]
+                    return 200, {"deleted": True}
+
+            try:
+                with patch.dict(os.environ, {"SAAS_WEB_ONLY": "true"}), \
+                     patch("state.get_latest_symbol_state", return_value=None), \
+                     patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+                    acc = ex_mod.SharkExchangeExecutor(
+                        name="Runner_1", api_key="k_run", api_secret="s_run",
+                        user_id=uid, account_id=aid,
+                    )
+                    acc.adapter = _RunnerAdapter()
+                    acc.send_alert = AsyncMock()
+                    orig_mod = acc.modify_stop_loss
+                    mod_calls = []
+
+                    async def _spy_modify(session, symbol, direction, new_sl, qty, is_trailed=False):
+                        mod_calls.append((new_sl, is_trailed))
+                        return await orig_mod(session, symbol, direction, new_sl, qty, is_trailed=is_trailed)
+
+                    acc.modify_stop_loss = _spy_modify
+
+                    # Step 1: Below BE (+0.30R) — 5.0R TP (110.0) MUST remain untouched!
+                    await acc.sync_and_manage_live_orders(MagicMock())
+                    tp_ords = [o for o in orders if o.get("type") == "LIMIT"]
+                    self.assertEqual(len(tp_ords), 1)
+                    self.assertAlmostEqual(float(tp_ords[0]["price"]), 110.0, delta=0.02)
+                    self.assertEqual(len(mod_calls), 0)
+
+                    # Step 2: Price jumps straight to +1.75R (103.5) — single move straight to 102.50, NO double Auto-BE!
+                    live_mark[0] = 103.50
+                    acc._orders_cache = (0.0, None)
+                    acc._positions_cache = (0.0, None)
+                    wd._live_px_cache.clear()
+                    wd._live_px_inflight.clear()
+                    with patch("web_dashboard._fetch_live_market_price_uncached", AsyncMock(return_value=103.50)):
+                        await acc.sync_and_manage_live_orders(MagicMock())
+
+                    self.assertEqual(len(mod_calls), 1)
+                    self.assertAlmostEqual(mod_calls[0][0], 102.50, delta=0.05)
+                    self.assertEqual(acc.send_alert.call_count, 1)
+                    sl_ords = [o for o in orders if o.get("type") == "STOP_MARKET"]
+                    self.assertEqual(len(sl_ords), 1)
+                    self.assertAlmostEqual(float(sl_ords[0]["stopLossPrice"]), 102.50, delta=0.05)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+                wd._live_px_cache.clear()
+                wd._live_px_cache.update(orig_px_cache)
+                wd._live_px_inflight.clear()
+                wd._live_px_inflight.update(orig_px_inflight)
+
 
 if __name__ == "__main__":
     unittest.main()
