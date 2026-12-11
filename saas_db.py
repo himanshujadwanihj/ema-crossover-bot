@@ -127,6 +127,14 @@ class SaaSStore:
         self.db_path = db_path or default_db_path()
         self._lock = threading.RLock()
         self._accounts_revision = 1
+        self._global_pause_cache: Optional[Tuple[float, bool]] = None
+        self._entitlement_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+        self._active_trade_cache: Dict[Tuple[int, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
+        self._preloaded_active_accounts: Dict[int, float] = {}
+        self._daily_loss_cache: Dict[Tuple[int, str], Tuple[float, float]] = {}
+        self._batch_depth: int = 0
+        self._queued_trade_upserts: List[Tuple[tuple, dict]] = []
+        self._queued_audits: List[tuple] = []
         self._init_schema()
 
     def get_accounts_revision(self) -> int:
@@ -134,6 +142,7 @@ class SaaSStore:
 
     def _bump_accounts_revision(self) -> None:
         self._accounts_revision += 1
+        self._entitlement_cache.clear()
 
     def _pick_proxy_ip_for_conn(self, conn: sqlite3.Connection) -> str:
         """Selects the first static proxy IP with fewer than SHARK_PROXY_MAX_USERS_PER_IP users (25)."""
@@ -219,12 +228,11 @@ class SaaSStore:
     @contextmanager
     def _connect(self):
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             yield conn
             conn.commit()
         except Exception:
@@ -233,9 +241,85 @@ class SaaSStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def batch_writes(self):
+        """Coalesces high-scale multi-account trade state + audit writes into one single SQLite commit."""
+        with self._lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            should_flush = False
+            with self._lock:
+                self._batch_depth = max(0, self._batch_depth - 1)
+                should_flush = (self._batch_depth == 0)
+            if should_flush:
+                self.flush_batch()
+
+    def flush_batch(self) -> None:
+        """Flushes all queued trade-state upserts and audit logs inside one single SQLite transaction."""
+        with self._lock:
+            upserts = list(self._queued_trade_upserts)
+            audits = list(self._queued_audits)
+            self._queued_trade_upserts.clear()
+            self._queued_audits.clear()
+            if not upserts and not audits:
+                return
+            with self._connect() as conn:
+                for u_args, u_kwargs in upserts:
+                    self._upsert_trade_state_conn(conn, *u_args, **u_kwargs)
+                if audits:
+                    conn.executemany(
+                        """
+                        INSERT INTO execution_audit_logs (user_id, account_id, symbol, signal, action, status, message, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        audits,
+                    )
+
+    def preload_batch_context(
+        self,
+        user_ids: Optional[List[int]] = None,
+        account_ids: Optional[List[int]] = None,
+    ) -> None:
+        """Preloads global kill switch, entitlements, and active trade states in one SQLite connect."""
+        import time as _t
+        now_m = _t.monotonic()
+        u_ids = sorted({int(uid) for uid in (user_ids or []) if uid is not None})
+        a_ids = sorted({int(aid) for aid in (account_ids or []) if aid is not None})
+        with self._lock, self._connect() as conn:
+            row_p = conn.execute("SELECT value FROM platform_settings WHERE key = 'global_trading_paused'").fetchone()
+            paused = (str(row_p["value"]).lower() in ("1", "true", "yes")) if row_p else False
+            self._global_pause_cache = (now_m + 3.0, paused)
+
+            if u_ids:
+                ph = ",".join("?" for _ in u_ids)
+                u_rows = conn.execute(f"SELECT * FROM users WHERE id IN ({ph})", u_ids).fetchall()
+                s_rows = conn.execute(f"SELECT * FROM subscriptions WHERE user_id IN ({ph})", u_ids).fetchall()
+                s_map = {int(s["user_id"]): dict(s) for s in s_rows}
+                for u_r in u_rows:
+                    ud = dict(u_r)
+                    uid = int(ud["id"])
+                    ent = self._compute_entitlements_from_rows(ud, s_map.get(uid))
+                    self._entitlement_cache[uid] = (now_m + 10.0, ent)
+
+            if a_ids:
+                ph_a = ",".join("?" for _ in a_ids)
+                t_rows = conn.execute(
+                    f"SELECT * FROM user_trade_states WHERE account_id IN ({ph_a}) AND status IN ('resting', 'open') ORDER BY id ASC",
+                    a_ids,
+                ).fetchall()
+                for aid in a_ids:
+                    self._preloaded_active_accounts[aid] = now_m + 5.0
+                for tr in t_rows:
+                    td = dict(tr)
+                    self._active_trade_cache[(int(td["account_id"]), str(td["symbol"]).upper())] = (now_m + 5.0, td)
+
     def _init_schema(self) -> None:
         with self._lock:
             with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS users (
@@ -496,12 +580,23 @@ class SaaSStore:
                 """,
                 (key, str(value), now),
             )
+            if key == "global_trading_paused":
+                self._global_pause_cache = None
 
     def is_global_trading_paused(self) -> bool:
-        return self.get_setting("global_trading_paused", "false").lower() in ("1", "true", "yes")
+        import time as _t
+        cached = self._global_pause_cache
+        now_m = _t.monotonic()
+        if cached is not None and cached[0] > now_m:
+            return cached[1]
+        paused = self.get_setting("global_trading_paused", "false").lower() in ("1", "true", "yes")
+        self._global_pause_cache = (now_m + 3.0, paused)
+        return paused
 
     def set_global_trading_paused(self, paused: bool) -> None:
         self.set_setting("global_trading_paused", "true" if paused else "false")
+        import time as _t
+        self._global_pause_cache = (_t.monotonic() + 3.0, bool(paused))
 
     def get_affiliate_config(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -969,14 +1064,13 @@ class SaaSStore:
         self._bump_accounts_revision()
         return self.get_subscription(user_id)
 
-    def get_entitlements(self, user_id: int) -> Dict[str, Any]:
-        user = self.get_user_by_id(user_id)
+    def _compute_entitlements_from_rows(
+        self, user: Optional[Dict[str, Any]], sub: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
         if not user or not user.get("is_active", 1):
             return {"has_signals": False, "has_autotrade": False, "plan_code": "none", "status": "disabled", "valid_until": None, "days_left": 0, "max_accounts": 0}
         if user.get("role") == "admin":
             return {"has_signals": True, "has_autotrade": True, "plan_code": "autotrade_quarterly", "plan_name": "Master Admin", "status": "active", "valid_until": None, "days_left": 9999, "max_accounts": 10}
-
-        sub = self.get_subscription(user_id)
         if not sub:
             return {"has_signals": False, "has_autotrade": False, "plan_code": "none", "status": "none", "valid_until": None, "days_left": 0, "max_accounts": 0}
 
@@ -1000,6 +1094,19 @@ class SaaSStore:
             "max_accounts": int(meta.get("max_accounts", 1)) if active_now else 0,
             "provider": sub.get("provider", "manual"),
         }
+
+    def get_entitlements(self, user_id: int) -> Dict[str, Any]:
+        import time as _t
+        uid = int(user_id)
+        now_m = _t.monotonic()
+        cached = self._entitlement_cache.get(uid)
+        if cached is not None and cached[0] > now_m:
+            return dict(cached[1])
+        user = self.get_user_by_id(uid)
+        sub = self.get_subscription(uid) if (user and user.get("is_active", 1) and user.get("role") != "admin") else None
+        ent = self._compute_entitlements_from_rows(user, sub)
+        self._entitlement_cache[uid] = (now_m + 10.0, ent)
+        return dict(ent)
 
     def has_signal_access_by_telegram(self, telegram_chat_id: str) -> bool:
         u = self.get_user_by_telegram(str(telegram_chat_id))
@@ -1179,7 +1286,8 @@ class SaaSStore:
         return self.get_exchange_account(account_id, include_secrets=False)
 
     def get_all_configured_accounts(self, include_secrets: bool = True, only_enabled: bool = False) -> List[Dict[str, Any]]:
-        """Returns all exchange accounts with owner entitlement flags attached."""
+        """Returns all exchange accounts with owner entitlement flags attached in a single batched DB pass."""
+        import time as _t
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1189,15 +1297,21 @@ class SaaSStore:
                 ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, ea.id ASC
                 """
             ).fetchall()
+            sub_rows = conn.execute("SELECT * FROM subscriptions").fetchall()
+        sub_by_uid = {int(sr["user_id"]): dict(sr) for sr in sub_rows}
 
+        now_m = _t.monotonic()
         out: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
             if only_enabled and not d.get("bot_enabled"):
                 continue
-            ent = self.get_entitlements(d["user_id"])
+            uid = int(d["user_id"])
+            user_stub = {"id": uid, "role": d.get("role", "customer"), "is_active": d.get("user_active", 1)}
+            ent = self._compute_entitlements_from_rows(user_stub, sub_by_uid.get(uid))
+            self._entitlement_cache[uid] = (now_m + 10.0, ent)
             hydrated = self._hydrate_account(d, include_secrets=include_secrets)
-            hydrated["entitlements"] = ent
+            hydrated["entitlements"] = dict(ent)
             hydrated["autotrade_allowed"] = bool(ent.get("has_autotrade") and d.get("bot_enabled") and d.get("user_active", 1))
             out.append(hydrated)
         return out
@@ -1246,17 +1360,153 @@ class SaaSStore:
         full_trail_armed: Optional[bool] = None,
         full_trail_peak_r: float = 0.0,
     ) -> None:
+        import time as _t
         now = _utc_now_iso()
+        sym = str(symbol).upper()
+        aid = int(account_id)
+        cache_key = (aid, sym)
+        now_m = _t.monotonic()
+
+        with self._lock:
+            prev_cached = self._active_trade_cache.get(cache_key)
+            prev_dict = dict(prev_cached[1]) if (prev_cached and isinstance(prev_cached[1], dict)) else None
+            if status in ("closed", "cancelled"):
+                self._active_trade_cache[cache_key] = (now_m + 5.0, None)
+                self._daily_loss_cache.pop((int(user_id), datetime.now(timezone.utc).strftime("%Y-%m-%d")), None)
+            else:
+                merged = dict(prev_dict or {
+                    "user_id": int(user_id),
+                    "account_id": aid,
+                    "symbol": sym,
+                    "client_order_id": "",
+                    "entry_price": 0.0,
+                    "initial_sl": 0.0,
+                    "cur_sl": 0.0,
+                    "tp1": 0.0,
+                    "tp2": 0.0,
+                    "tp1_hit": 0,
+                    "tp1_hit_at": "",
+                    "quantity": 0.0,
+                    "realized_pnl_inr": 0.0,
+                    "target_r": 0.0,
+                    "full_trail_mode": 0,
+                    "trail_trigger_r": 0.0,
+                    "trail_lock_r": 0.0,
+                    "trail_gap_r": 0.0,
+                    "full_trail_armed": 0,
+                    "full_trail_peak_r": 0.0,
+                    "opened_at": now,
+                })
+                merged["direction"] = direction
+                merged["status"] = status
+                if client_order_id:
+                    merged["client_order_id"] = client_order_id
+                if float(entry_price or 0) > 0:
+                    merged["entry_price"] = float(entry_price)
+                if float(initial_sl or 0) > 0:
+                    merged["initial_sl"] = float(initial_sl)
+                if float(cur_sl or 0) > 0:
+                    merged["cur_sl"] = float(cur_sl)
+                elif not merged.get("cur_sl") and float(initial_sl or 0) > 0:
+                    merged["cur_sl"] = float(initial_sl)
+                if float(tp1 or 0) > 0:
+                    merged["tp1"] = float(tp1)
+                if float(tp2 or 0) > 0:
+                    merged["tp2"] = float(tp2)
+                if tp1_hit:
+                    merged["tp1_hit"] = 1
+                if tp1_hit_at:
+                    merged["tp1_hit_at"] = tp1_hit_at
+                if float(quantity or 0) > 0:
+                    merged["quantity"] = float(quantity)
+                if float(realized_pnl_inr or 0) != 0:
+                    merged["realized_pnl_inr"] = float(realized_pnl_inr)
+                if float(target_r or 0) > 0:
+                    merged["target_r"] = float(target_r)
+                if full_trail_mode is not None:
+                    merged["full_trail_mode"] = 1 if full_trail_mode else 0
+                if float(trail_trigger_r or 0) > 0:
+                    merged["trail_trigger_r"] = float(trail_trigger_r)
+                if float(trail_lock_r or 0) > 0:
+                    merged["trail_lock_r"] = float(trail_lock_r)
+                if float(trail_gap_r or 0) > 0:
+                    merged["trail_gap_r"] = float(trail_gap_r)
+                if full_trail_armed:
+                    merged["full_trail_armed"] = 1
+                if float(full_trail_peak_r or 0) > float(merged.get("full_trail_peak_r") or 0):
+                    merged["full_trail_peak_r"] = float(full_trail_peak_r)
+                merged["updated_at"] = now
+                cache_ttl = 300.0 if self._batch_depth > 0 else 5.0
+                self._active_trade_cache[cache_key] = (now_m + cache_ttl, merged)
+
+            params_kwargs = dict(
+                user_id=user_id,
+                account_id=aid,
+                symbol=sym,
+                direction=direction,
+                status=status,
+                client_order_id=client_order_id,
+                entry_price=entry_price,
+                initial_sl=initial_sl,
+                cur_sl=cur_sl,
+                tp1=tp1,
+                tp2=tp2,
+                tp1_hit=tp1_hit,
+                tp1_hit_at=tp1_hit_at,
+                quantity=quantity,
+                realized_pnl_inr=realized_pnl_inr,
+                target_r=target_r,
+                full_trail_mode=full_trail_mode,
+                trail_trigger_r=trail_trigger_r,
+                trail_lock_r=trail_lock_r,
+                trail_gap_r=trail_gap_r,
+                full_trail_armed=full_trail_armed,
+                full_trail_peak_r=full_trail_peak_r,
+                _now_ts=now,
+            )
+            if self._batch_depth > 0:
+                self._queued_trade_upserts.append(((), params_kwargs))
+                return
+            with self._connect() as conn:
+                self._upsert_trade_state_conn(conn, **params_kwargs)
+
+    def _upsert_trade_state_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_id: int,
+        account_id: int,
+        symbol: str,
+        direction: str,
+        status: str,
+        client_order_id: str = "",
+        entry_price: float = 0.0,
+        initial_sl: float = 0.0,
+        cur_sl: float = 0.0,
+        tp1: float = 0.0,
+        tp2: float = 0.0,
+        tp1_hit: bool = False,
+        tp1_hit_at: str = "",
+        quantity: float = 0.0,
+        realized_pnl_inr: float = 0.0,
+        target_r: float = 0.0,
+        full_trail_mode: Optional[bool] = None,
+        trail_trigger_r: float = 0.0,
+        trail_lock_r: float = 0.0,
+        trail_gap_r: float = 0.0,
+        full_trail_armed: Optional[bool] = None,
+        full_trail_peak_r: float = 0.0,
+        _now_ts: Optional[str] = None,
+    ) -> None:
+        now = _now_ts or _utc_now_iso()
         sym = str(symbol).upper()
         ft_mode_i = -1 if full_trail_mode is None else (1 if full_trail_mode else 0)
         ft_arm_i = -1 if full_trail_armed is None else (1 if full_trail_armed else 0)
-        with self._lock, self._connect() as conn:
-            existing = conn.execute(
-                "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
-                (int(account_id), sym),
-            ).fetchone()
-            closed_at = now if status in ("closed", "cancelled") else ""
-            if existing:
+        existing = conn.execute(
+            "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
+            (int(account_id), sym),
+        ).fetchone()
+        closed_at = now if status in ("closed", "cancelled") else ""
+        if existing:
                 conn.execute(
                     """
                     UPDATE user_trade_states
@@ -1323,46 +1573,46 @@ class SaaSStore:
                         existing["id"],
                     ),
                 )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO user_trade_states (
-                        user_id, account_id, symbol, direction, status, client_order_id,
-                        entry_price, initial_sl, cur_sl, tp1, tp2, tp1_hit, tp1_hit_at,
-                        quantity, realized_pnl_inr, target_r, full_trail_mode,
-                        trail_trigger_r, trail_lock_r, trail_gap_r, full_trail_armed,
-                        full_trail_peak_r, opened_at, closed_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(user_id),
-                        int(account_id),
-                        sym,
-                        direction,
-                        status,
-                        client_order_id,
-                        float(entry_price or 0),
-                        float(initial_sl or 0),
-                        float(cur_sl or initial_sl or 0),
-                        float(tp1 or 0),
-                        float(tp2 or 0),
-                        1 if tp1_hit else 0,
-                        tp1_hit_at,
-                        float(quantity or 0),
-                        float(realized_pnl_inr or 0),
-                        float(target_r or 0),
-                        1 if full_trail_mode else 0,
-                        float(trail_trigger_r or 0),
-                        float(trail_lock_r or 0),
-                        float(trail_gap_r or 0),
-                        1 if full_trail_armed else 0,
-                        float(full_trail_peak_r or 0),
-                        now,
-                        closed_at,
-                        now,
-                    ),
+        else:
+            conn.execute(
+                """
+                INSERT INTO user_trade_states (
+                    user_id, account_id, symbol, direction, status, client_order_id,
+                    entry_price, initial_sl, cur_sl, tp1, tp2, tp1_hit, tp1_hit_at,
+                    quantity, realized_pnl_inr, target_r, full_trail_mode,
+                    trail_trigger_r, trail_lock_r, trail_gap_r, full_trail_armed,
+                    full_trail_peak_r, opened_at, closed_at, updated_at
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(user_id),
+                    int(account_id),
+                    sym,
+                    direction,
+                    status,
+                    client_order_id,
+                    float(entry_price or 0),
+                    float(initial_sl or 0),
+                    float(cur_sl or initial_sl or 0),
+                    float(tp1 or 0),
+                    float(tp2 or 0),
+                    1 if tp1_hit else 0,
+                    tp1_hit_at,
+                    float(quantity or 0),
+                    float(realized_pnl_inr or 0),
+                    float(target_r or 0),
+                    1 if full_trail_mode else 0,
+                    float(trail_trigger_r or 0),
+                    float(trail_lock_r or 0),
+                    float(trail_gap_r or 0),
+                    1 if full_trail_armed else 0,
+                    float(full_trail_peak_r or 0),
+                    now,
+                    closed_at,
+                    now,
+                ),
+            )
 
     def has_open_or_resting_trades(self, account_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -1414,15 +1664,35 @@ class SaaSStore:
         return newly_expired
 
     def get_active_trade_state(self, account_id: int, symbol: str) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
-                (int(account_id), str(symbol).upper()),
-            ).fetchone()
-            return dict(row) if row else None
+        import time as _t
+        aid = int(account_id)
+        sym = str(symbol).upper()
+        cache_key = (aid, sym)
+        now_m = _t.monotonic()
+        with self._lock:
+            cached = self._active_trade_cache.get(cache_key)
+            if cached is not None and cached[0] > now_m:
+                return dict(cached[1]) if cached[1] is not None else None
+            if self._preloaded_active_accounts.get(aid, 0.0) > now_m:
+                return None
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
+                    (aid, sym),
+                ).fetchone()
+                val = dict(row) if row else None
+            self._active_trade_cache[cache_key] = (now_m + 5.0, val)
+            return dict(val) if val is not None else None
 
     def get_today_realized_loss_inr(self, user_id: int) -> float:
+        import time as _t
+        uid = int(user_id)
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ck = (uid, today_prefix)
+        now_m = _t.monotonic()
+        cached = self._daily_loss_cache.get(ck)
+        if cached is not None and cached[0] > now_m:
+            return cached[1]
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
@@ -1430,10 +1700,12 @@ class SaaSStore:
                 FROM user_trade_states
                 WHERE user_id = ? AND status = 'closed' AND closed_at LIKE ?
                 """,
-                (int(user_id), f"{today_prefix}%"),
+                (uid, f"{today_prefix}%"),
             ).fetchone()
             net_pnl = float(row["net_pnl"] or 0.0) if row else 0.0
-            return abs(net_pnl) if net_pnl < 0 else 0.0
+            res = abs(net_pnl) if net_pnl < 0 else 0.0
+        self._daily_loss_cache[ck] = (now_m + 5.0, res)
+        return res
 
     # ── Execution & Billing Audit Logs ─────────────────────────────────────────
     def log_audit(
@@ -1447,14 +1719,19 @@ class SaaSStore:
         signal: str = "",
     ) -> None:
         now = _utc_now_iso()
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO execution_audit_logs (user_id, account_id, symbol, signal, action, status, message, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (int(user_id), account_id, symbol, signal, action, status, str(message)[:1000], now),
-            )
+        row_t = (int(user_id), account_id, symbol, signal, action, status, str(message)[:1000], now)
+        with self._lock:
+            if self._batch_depth > 0:
+                self._queued_audits.append(row_t)
+                return
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO execution_audit_logs (user_id, account_id, symbol, signal, action, status, message, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row_t,
+                )
 
     def get_user_audit_logs(self, user_id: int, limit: int = 40) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:

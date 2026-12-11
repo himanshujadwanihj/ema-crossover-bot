@@ -17,7 +17,7 @@ import aiohttp
 logger = logging.getLogger("saas_worker")
 
 MAX_EXECUTION_CONCURRENCY = int(
-    os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "35" if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes") else "10")
+    os.getenv("SAAS_MAX_EXEC_CONCURRENCY", "200" if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes") else "10")
 )
 
 
@@ -26,6 +26,7 @@ class SignalFanoutWorker:
 
     def __init__(self, max_queue_size: int = 200):
         self._queue: Optional[asyncio.Queue] = None
+        self._seq: int = 0
         self._task: Optional[asyncio.Task] = None
         self._expiry_task: Optional[asyncio.Task] = None
         self._payment_task: Optional[asyncio.Task] = None
@@ -40,7 +41,7 @@ class SignalFanoutWorker:
 
     def ensure_started(self, session: aiohttp.ClientSession, enable_shield: bool = False) -> None:
         if self._queue is None:
-            self._queue = asyncio.Queue(maxsize=self._max_queue_size)
+            self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
         if not self._running or self._task is None or self._task.done():
             self._running = True
             self._task = asyncio.create_task(self._worker_loop(session))
@@ -70,7 +71,7 @@ class SignalFanoutWorker:
 
     async def _saas_shield_loop(self, session: aiohttp.ClientSession) -> None:
         """Runs SL/TP trailing, Auto-BE, bracket heal, and 30m sweeper for DB SaaS customer bots in SAAS_WEB_ONLY mode."""
-        interval = max(10, int(os.getenv("SAAS_SHIELD_INTERVAL_SECONDS", "20")))
+        interval = max(5, int(os.getenv("SAAS_SHIELD_INTERVAL_SECONDS", "12")))
         while self._running:
             try:
                 from executor import executor
@@ -130,7 +131,7 @@ class SignalFanoutWorker:
         if not candidates:
             return False
         if self._queue is None:
-            self._queue = asyncio.Queue(maxsize=self._max_queue_size)
+            self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
         if self._queue.full():
             logger.warning("SaaS signal queue full; dropping oldest item to prioritize fresh signals.")
             try:
@@ -138,11 +139,21 @@ class SignalFanoutWorker:
                 self._queue.task_done()
             except Exception:
                 pass
-        await self._queue.put({
+        job = {
             "candidates": list(candidates),
             "notify_rejection_cb": notify_rejection_cb,
             "shock_ctx": shock_ctx,
-        })
+        }
+        if isinstance(self._queue, asyncio.PriorityQueue):
+            is_express = any(
+                c.get("force_market") or c.get("is_btc_3m_scalp") or c.get("is_btc_continuation_trail")
+                for c in candidates
+            )
+            priority = 0 if is_express else 1
+            self._seq += 1
+            await self._queue.put((priority, self._seq, job))
+        else:
+            await self._queue.put(job)
         return True
 
     def get_metrics(self) -> Dict[str, Any]:
@@ -159,7 +170,12 @@ class SignalFanoutWorker:
         import time as _t
         while self._running:
             try:
-                job = await self._queue.get()
+                raw_item = await self._queue.get()
+                job = (
+                    raw_item[2]
+                    if (isinstance(raw_item, tuple) and len(raw_item) == 3 and isinstance(raw_item[2], dict))
+                    else raw_item
+                )
                 try:
                     if os.getenv("SAAS_WEB_ONLY", "false").lower() not in ("1", "true", "yes"):
                         asyncio.create_task(forward_batch_to_saas_web(job["candidates"], job.get("shock_ctx")))
@@ -632,170 +648,265 @@ async def dispatch_candidate_batch(
     _skip_remote_forward: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Executes a ranked batch of signal candidates through MultiAccountExecutor
-    with per-account concurrency bounds and audit recording.
+    Executes a ranked batch of signal candidates through MultiAccountExecutor:
+    1. Prewarms positions, open orders, and wallet margins across all accounts in 1 parallel wave.
+    2. Evaluates continuation, duplicate, shock, and per-account directional slot budgets in parallel.
+    3. Dispatches all eligible coins concurrently across all accounts in 1 network wave.
     """
-    if not _skip_remote_forward and os.getenv("SAAS_WEB_ONLY", "false").lower() not in ("1", "true", "yes"):
+    is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+    if not _skip_remote_forward and not is_saas_web:
         asyncio.create_task(forward_batch_to_saas_web(top_candidates, shock_ctx))
 
     from executor import executor, to_shark_symbol
     from state import record_shark_order_state, record_trade_activity_ts
-    from indicators import get_btc_shock_context
-    from market_cache import is_commodity_symbol, is_stock_symbol
+    from indicators import get_btc_shock_context, is_choppy_adx_regime
+    from market_cache import get_symbol_1h_adx_snapshot, is_commodity_symbol, is_stock_symbol
+    from config import is_btc_symbol
 
     executor.reload_accounts()
-    if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes") and not executor.get_all_configured_accounts():
+    configured_accs = executor.get_all_configured_accounts()
+    if is_saas_web and not configured_accs:
         logger.debug("SAAS_WEB_ONLY dispatch skipped: 0 active customer exchange accounts configured.")
         return []
-    results_summary: List[Dict[str, Any]] = []
-    batch_submitted_by_dir: Dict[str, List[str]] = {"BUY": [], "SELL": []}
-    batch_touched_shark_syms = set()
+    if not top_candidates:
+        return []
+
+    if configured_accs and hasattr(executor, "prewarm_account_snapshots"):
+        prewarm_fn = getattr(executor, "prewarm_account_snapshots")
+        if asyncio.iscoroutinefunction(prewarm_fn):
+            await prewarm_fn(session, accounts=configured_accs)
+
     shock_ctx = shock_ctx if shock_ctx is not None else get_btc_shock_context()
     is_shock_active = bool((shock_ctx or {}).get("active"))
-    shock_crypto_executed = 0
+    is_clean_cascade_cycle = bool(shock_ctx and shock_ctx.get("is_clean_cascade"))
+    shock_cycle_cap = 2 if is_clean_cascade_cycle else 1
+    all_acc_names = {a.name for a in configured_accs}
+    acc_by_name = {a.name: a for a in configured_accs}
 
+    # Deduplicate same Shark contract aliases in ranked order before fanout
+    unique_cands: List[Dict[str, Any]] = []
+    seen_shark_syms = set()
     for cand in top_candidates:
-        sym = cand["symbol"]
-        sig = cand["signal"]
-        stars = cand.get("aligned_count", 0)
-        cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
-        cand_shark_sym = to_shark_symbol(sym)
-        if cand_shark_sym in batch_touched_shark_syms:
-            logger.debug(f"Skipping same-batch alias/duplicate for {sym} ({cand_shark_sym})")
+        sh_s = to_shark_symbol(cand["symbol"])
+        if sh_s in seen_shark_syms:
+            logger.debug(f"Skipping same-batch alias/duplicate for {cand['symbol']} ({sh_s})")
             continue
-        is_cand_exempt_shock = is_commodity_symbol(sym) or is_stock_symbol(sym)
+        seen_shark_syms.add(sh_s)
+        unique_cands.append(cand)
 
-        # Continuation check across accounts; per-account trail vs fresh entry honors per-account slot cap
-        active_pos = await executor.get_open_position(session, sym)
-        is_same_dir_continuation = False
-        if active_pos:
-            pos_qty = abs(float(active_pos.get("quantity") or active_pos.get("positionAmount") or 0))
-            if pos_qty > 0:
-                pos_dir_raw = str(active_pos.get("positionType") or active_pos.get("positionSide") or active_pos.get("side") or "").upper()
-                pos_dir = "BUY" if pos_dir_raw in ("LONG", "BUY") else "SELL"
-                if pos_dir == cand_dir:
-                    is_same_dir_continuation = True
+    # Phase 1: Evaluate all candidates against prewarmed exchange snapshots (in-memory pass when accounts loaded)
+    if configured_accs and hasattr(executor, "probe_batch_candidates_from_snapshot") and callable(getattr(executor, "probe_batch_candidates_from_snapshot")):
+        probes = executor.probe_batch_candidates_from_snapshot(
+            unique_cands,
+            accounts=configured_accs,
+            is_shock_active=is_shock_active,
+        )
+    else:
+        async def _probe_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
+            sym = cand["symbol"]
+            sig = cand["signal"]
+            cand_dir = "BUY" if str(sig).upper() in ("BUY", "LONG") else "SELL"
+            is_comm_slot = is_commodity_symbol(sym)
+            slot_cap = 2 if (is_comm_slot or (is_shock_active and not (is_comm_slot or is_stock_symbol(sym))) or cand.get("is_runaway_chase")) else 5
 
-        # BTC Shock Basket Cap: max 2 crypto chases per cycle during clean cascade (matching 2-slot cap), 1 otherwise
-        if is_shock_active and not is_cand_exempt_shock and not is_same_dir_continuation:
-            is_clean_cascade_cycle = bool(shock_ctx and shock_ctx.get("is_clean_cascade"))
-            shock_cycle_cap = 2 if is_clean_cascade_cycle else 1
-            if shock_crypto_executed >= shock_cycle_cap:
+            active_pos = await executor.get_open_position(session, sym)
+            is_same_dir_cont = False
+            if active_pos:
+                pos_qty = abs(float(active_pos.get("quantity") or active_pos.get("positionAmount") or 0))
+                if pos_qty > 0:
+                    pos_dir_raw = str(active_pos.get("positionType") or active_pos.get("positionSide") or active_pos.get("side") or "").upper()
+                    pos_dir = "BUY" if pos_dir_raw in ("LONG", "BUY") else "SELL"
+                    if pos_dir == cand_dir:
+                        is_same_dir_cont = True
+
+            if is_btc_symbol(sym):
+                slot_info = {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "blocked_accounts": [], "account_at_risk_counts": {}, "reason": "OK (BTC Exempt)"}
+                has_active_all = False if is_same_dir_cont else await executor.has_active_trade_on_exchange(session, sym, signal=sig)
+            elif not is_same_dir_cont:
+                slot_info, has_active_all = await asyncio.gather(
+                    executor.get_directional_risk_slots(session, signal=sig, max_at_risk=slot_cap, batch_submitted_syms=[], symbol=sym),
+                    executor.has_active_trade_on_exchange(session, sym, signal=sig),
+                )
+            else:
+                slot_info = await executor.get_directional_risk_slots(session, signal=sig, max_at_risk=slot_cap, batch_submitted_syms=[], symbol=sym)
+                has_active_all = False
+
+            cont_acc_names = set()
+            if is_same_dir_cont and configured_accs:
+                pos_list = await asyncio.gather(
+                    *[acc.get_open_position(session, sym) for acc in configured_accs],
+                    return_exceptions=True,
+                )
+                for acc_o, p_o in zip(configured_accs, pos_list):
+                    if isinstance(p_o, dict):
+                        b_qty = abs(float(p_o.get("quantity") or p_o.get("positionAmount") or 0))
+                        if b_qty > 0:
+                            b_dir_raw = str(p_o.get("positionType") or p_o.get("positionSide") or p_o.get("side") or "").upper()
+                            b_dir = "BUY" if b_dir_raw in ("LONG", "BUY") else "SELL"
+                            if b_dir == cand_dir:
+                                cont_acc_names.add(acc_o.name)
+
+            return {
+                "cand": cand,
+                "sym": sym,
+                "sig": sig,
+                "cand_dir": cand_dir,
+                "is_comm_slot": is_comm_slot,
+                "is_exempt_shock": is_comm_slot or is_stock_symbol(sym),
+                "slot_cap": slot_cap,
+                "is_same_dir_cont": is_same_dir_cont,
+                "slot_info": slot_info or {"allowed": True, "blocked_accounts": [], "reason": "OK"},
+                "has_active_all": bool(has_active_all),
+                "cont_acc_names": cont_acc_names,
+            }
+
+        probes = await asyncio.gather(*[_probe_candidate(c) for c in unique_cands])
+
+    # Phase 2A: Allocate deterministic shock + per-account in-batch directional budgets in ranked order (<1ms)
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+    eligible_tasks_meta: List[Tuple[int, Dict[str, Any], List[str], bool]] = []
+    shock_crypto_reserved = 0
+    virtual_extra_slots: Dict[Tuple[str, str, str], int] = {}
+
+    for idx, pr in enumerate(probes):
+        cand = pr["cand"]
+        sym = pr["sym"]
+        sig = pr["sig"]
+        cand_dir = pr["cand_dir"]
+        is_same_dir_cont = pr["is_same_dir_cont"]
+        slot_info = pr["slot_info"]
+
+        if is_shock_active and not pr["is_exempt_shock"] and not is_same_dir_cont:
+            if shock_crypto_reserved >= shock_cycle_cap:
                 cap_reason = f"BTC Volatility Shock Cap: max {shock_cycle_cap} crypto chase(s) per cycle to prevent simultaneous SLs."
                 logger.info(f"Skipping {sym} — {cap_reason}")
                 if notify_rejection_cb:
                     await notify_rejection_cb(sym, sig, cap_reason, cand=cand)
-                results_summary.append({"symbol": sym, "status": "skipped", "reason": cap_reason})
+                results_by_idx[idx] = {"symbol": sym, "status": "skipped", "reason": cap_reason}
                 continue
 
-        from config import is_btc_symbol
-        if cand.get("is_btc_continuation_trail") and not is_same_dir_continuation:
+        if cand.get("is_btc_continuation_trail") and not is_same_dir_cont:
             logger.info(f"Skipping {sym} — BTC continuation trail signal skipped because open position closed.")
-            results_summary.append({"symbol": sym, "status": "skipped", "reason": "BTC continuation open position already closed"})
+            results_by_idx[idx] = {"symbol": sym, "status": "skipped", "reason": "BTC continuation open position already closed"}
             continue
-        is_comm_slot = is_commodity_symbol(sym)
-        if is_btc_symbol(sym):
-            slot_cap = 999
-            slot_info = {"allowed": True, "at_risk_count": 0, "at_risk_syms": [], "breakeven_syms": [], "reason": "OK (BTC Exempt)"}
-            blocked_acc_names = []
-        else:
-            slot_cap = 2 if (is_comm_slot or (is_shock_active and not is_cand_exempt_shock) or cand.get("is_runaway_chase")) else 5
-            slot_info = await executor.get_directional_risk_slots(
-                session,
-                signal=sig,
-                max_at_risk=slot_cap,
-                batch_submitted_syms=batch_submitted_by_dir[cand_dir],
-                symbol=sym,
-            )
-            blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
-        if is_same_dir_continuation and blocked_acc_names:
-            acc_by_name = {a.name: a for a in executor.get_all_configured_accounts()}
-            blocked_pairs = [(b_name, acc_by_name.get(b_name)) for b_name in blocked_acc_names]
-            pos_res_list = await asyncio.gather(*[
-                b_acc.get_open_position(session, sym) if b_acc else asyncio.sleep(0, result=None)
-                for _, b_acc in blocked_pairs
-            ], return_exceptions=True)
-            filtered_blocked = []
-            for (b_name, _), b_pos in zip(blocked_pairs, pos_res_list):
-                if isinstance(b_pos, Exception):
-                    filtered_blocked.append(b_name)
+
+        blocked_acc_names = list(slot_info.get("blocked_accounts") or [])
+        if is_same_dir_cont and blocked_acc_names:
+            blocked_acc_names = [b for b in blocked_acc_names if b not in pr["cont_acc_names"]]
+
+        scope_key = "comm" if pr["is_comm_slot"] else "crypto"
+        slot_cap = pr["slot_cap"]
+        acc_at_risk_map = slot_info.get("account_at_risk_counts") or {}
+        if (not is_btc_symbol(sym)) and configured_accs and acc_at_risk_map:
+            blocked_set = set(blocked_acc_names)
+            for acc_o in configured_accs:
+                aname = acc_o.name
+                if aname in blocked_set:
                     continue
-                b_qty = abs(float((b_pos or {}).get("quantity") or (b_pos or {}).get("positionAmount") or 0))
-                if b_qty <= 0:
-                    filtered_blocked.append(b_name)
-            blocked_acc_names = filtered_blocked
-        all_acc_names = {a.name for a in executor.get_all_configured_accounts()}
-        if (not is_btc_symbol(sym)) and ((not is_same_dir_continuation and not slot_info["allowed"]) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names)))):
-            basket_reason = slot_info["reason"]
+                if is_same_dir_cont and aname in pr["cont_acc_names"]:
+                    continue
+                eff_cnt = int(acc_at_risk_map.get(aname, 0) or 0) + virtual_extra_slots.get((aname, scope_key, cand_dir), 0)
+                if eff_cnt >= slot_cap:
+                    blocked_set.add(aname)
+            blocked_acc_names = [b for b in [a.name for a in configured_accs] if b in blocked_set]
+
+        if (not is_btc_symbol(sym)) and ((not is_same_dir_cont and not slot_info.get("allowed", True)) or (all_acc_names and all_acc_names.issubset(set(blocked_acc_names)))):
+            basket_reason = slot_info.get("reason", f"Directional {cand_dir} slot limit reached")
             logger.info(f"Skipping {sym} — {basket_reason}")
             if notify_rejection_cb:
                 await notify_rejection_cb(sym, sig, basket_reason, cand=cand)
-            results_summary.append({"symbol": sym, "status": "skipped", "reason": basket_reason})
+            results_by_idx[idx] = {"symbol": sym, "status": "skipped", "reason": basket_reason}
             continue
 
-        if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):
+        if not is_same_dir_cont and pr["has_active_all"]:
             dup_reason = f"Active trade or resting order already exists on Shark Exchange for {sym}."
             logger.info(f"Skipping {sym} — {dup_reason}")
             if notify_rejection_cb:
                 await notify_rejection_cb(sym, sig, dup_reason, cand=cand)
-            results_summary.append({"symbol": sym, "status": "skipped", "reason": dup_reason})
+            results_by_idx[idx] = {"symbol": sym, "status": "skipped", "reason": dup_reason}
             continue
 
-        try:
-            from indicators import is_choppy_adx_regime
-            from market_cache import get_symbol_1h_adx_snapshot
-            _a1, _ap = get_symbol_1h_adx_snapshot(sym)
-            _e_adx = _a1 if _a1 is not None else (cand.get("entry_adx_1h") or cand.get("adx"))
-            if cand.get("entry_adx_1h") is None and _e_adx is not None:
-                cand["entry_adx_1h"] = _e_adx
-            if "is_choppy_entry" not in cand:
-                cand["is_choppy_entry"] = is_choppy_adx_regime(adx1=_a1, adx1_prev=_ap, entry_adx=_e_adx)
-            shark_res = await executor.execute_signal_trade(
-                session,
-                sym,
-                sig,
-                cand["entry"],
-                cand["sl"],
-                cand["tp1"],
-                cand.get("tp2"),
-                aligned_count=stars,
-                adx=cand.get("entry_adx_1h") or cand.get("adx"),
-                force_market=bool(cand.get("force_market", False)),
-                preserve_tp=bool(cand.get("is_btc_3m_scalp")),
-                skip_accounts=blocked_acc_names,
-                is_choppy=cand.get("is_choppy_entry"),
-                target_r=float(cand.get("target_r") or 5.0),
-                full_trail_mode=bool(cand.get("full_trail_mode", True)),
-                trail_trigger_r=float(cand.get("trail_trigger_r") or 1.25),
-                trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
-                trail_gap_r=float(cand.get("trail_gap_r") or 0.0),
-            )
-        except Exception as e_exec:
-            logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
-            if notify_rejection_cb:
-                await notify_rejection_cb(sym, sig, f"Broker Exception: {e_exec}", cand=cand)
-            results_summary.append({"symbol": sym, "status": "error", "reason": str(e_exec)})
-            continue
+        if is_shock_active and not pr["is_exempt_shock"] and not is_same_dir_cont:
+            shock_crypto_reserved += 1
+        if (not is_btc_symbol(sym)) and configured_accs:
+            blocked_set_now = set(blocked_acc_names)
+            for acc_o in configured_accs:
+                aname = acc_o.name
+                if aname not in blocked_set_now and aname not in pr["cont_acc_names"]:
+                    vk = (aname, scope_key, cand_dir)
+                    virtual_extra_slots[vk] = virtual_extra_slots.get(vk, 0) + 1
 
-        results_summary.append({"symbol": sym, **(shark_res if isinstance(shark_res, dict) else {"status": "unknown"})})
+        eligible_tasks_meta.append((idx, cand, blocked_acc_names, pr["is_exempt_shock"]))
 
-        if shark_res and shark_res.get("status") in ("success", "partial_success", "trailed"):
-            batch_touched_shark_syms.add(cand_shark_sym)
-        if shark_res and shark_res.get("status") in ("success", "partial_success"):
-            if is_shock_active and not is_cand_exempt_shock:
-                shock_crypto_executed += 1
-            sh_sym = to_shark_symbol(sym)
-            if sh_sym not in batch_submitted_by_dir[cand_dir]:
-                batch_submitted_by_dir[cand_dir].append(sh_sym)
-            t_qty = shark_res.get("total_qty", 0)
+    # Phase 2B: Launch ALL eligible coins concurrently across ALL configured accounts simultaneously
+    coin_conc = max(1, int(os.getenv("SAAS_COIN_CONCURRENCY", "6") or "6"))
+    coin_sem = asyncio.Semaphore(coin_conc)
+
+    async def _exec_one_coin(idx: int, cand: Dict[str, Any], blocked_acc_names: List[str], is_exempt_shock: bool):
+        sym = cand["symbol"]
+        sig = cand["signal"]
+        stars = cand.get("aligned_count", 0)
+        _a1, _ap = get_symbol_1h_adx_snapshot(sym)
+        _e_adx = _a1 if _a1 is not None else (cand.get("entry_adx_1h") or cand.get("adx"))
+        if cand.get("entry_adx_1h") is None and _e_adx is not None:
+            cand["entry_adx_1h"] = _e_adx
+        if "is_choppy_entry" not in cand:
+            cand["is_choppy_entry"] = is_choppy_adx_regime(adx1=_a1, adx1_prev=_ap, entry_adx=_e_adx)
+
+        async with coin_sem:
             try:
-                record_shark_order_state(
+                shark_res = await executor.execute_signal_trade(
+                    session,
                     sym,
                     sig,
-                    cand,
-                    t_qty,
-                    filled_immediately=bool(shark_res.get("filled_immediately")),
+                    cand["entry"],
+                    cand["sl"],
+                    cand["tp1"],
+                    cand.get("tp2"),
+                    aligned_count=stars,
+                    adx=cand.get("entry_adx_1h") or cand.get("adx"),
+                    force_market=bool(cand.get("force_market", False)),
+                    preserve_tp=bool(cand.get("is_btc_3m_scalp")),
+                    skip_accounts=blocked_acc_names,
+                    is_choppy=cand.get("is_choppy_entry"),
+                    target_r=float(cand.get("target_r") or 5.0),
+                    full_trail_mode=bool(cand.get("full_trail_mode", True)),
+                    trail_trigger_r=float(cand.get("trail_trigger_r") or 1.25),
+                    trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
+                    trail_gap_r=float(cand.get("trail_gap_r") or 0.0),
                 )
+            except Exception as e_exec:
+                logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
+                return idx, cand, {"status": "error", "reason": str(e_exec), "__exception__": True}
+        return idx, cand, shark_res
+
+    from saas_db import get_saas_db
+    with get_saas_db().batch_writes():
+        exec_outcomes = await asyncio.gather(
+            *[_exec_one_coin(idx, c, b_accs, ex_sh) for idx, c, b_accs, ex_sh in eligible_tasks_meta]
+        )
+
+    for idx, cand, shark_res in exec_outcomes:
+        sym = cand["symbol"]
+        sig = cand["signal"]
+        if isinstance(shark_res, dict) and shark_res.get("__exception__"):
+            if notify_rejection_cb:
+                await notify_rejection_cb(sym, sig, f"Broker Exception: {shark_res.get('reason')}", cand=cand)
+            results_by_idx[idx] = {"symbol": sym, "status": "error", "reason": shark_res.get("reason")}
+            continue
+
+        results_by_idx[idx] = {"symbol": sym, **(shark_res if isinstance(shark_res, dict) else {"status": "unknown"})}
+        if shark_res and shark_res.get("status") in ("success", "partial_success"):
+            t_qty = shark_res.get("total_qty", 0)
+            try:
+                if not is_saas_web:
+                    record_shark_order_state(
+                        sym,
+                        sig,
+                        cand,
+                        t_qty,
+                        filled_immediately=bool(shark_res.get("filled_immediately")),
+                    )
                 record_trade_activity_ts()
             except Exception as e_st:
                 logger.debug(f"Non-fatal state update error for {sym}: {e_st}")
@@ -822,9 +933,7 @@ async def dispatch_candidate_batch(
             fail_reason = shark_res.get("reason", "Broker execution rejected")
             await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
 
-        await asyncio.sleep(0.15)
-
-    return results_summary
+    return [results_by_idx[i] for i in sorted(results_by_idx)]
 
 
 signal_worker = SignalFanoutWorker()

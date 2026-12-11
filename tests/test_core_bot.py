@@ -4865,5 +4865,317 @@ class TestHighScaleProxyPoolAndBottlenecks(unittest.IsolatedAsyncioTestCase):
                 sdb._saas_db_singleton = orig_singleton
 
 
+class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase):
+    async def test_signal_fanout_priority_queue_puts_btc_3m_express_first(self):
+        import saas_worker as sw
+
+        worker = sw.SignalFanoutWorker(max_queue_size=20)
+        worker._queue = asyncio.PriorityQueue(maxsize=20)
+        regular_cand = {"symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.0, "tp1": 103.0}
+        express_cand = {
+            "symbol": "BTC/USDT", "signal": "SELL", "entry": 95000.0, "sl": 95500.0, "tp1": 92500.0,
+            "force_market": True, "is_btc_3m_scalp": True,
+        }
+        await worker.enqueue_batch([regular_cand])
+        await worker.enqueue_batch([express_cand])
+
+        first_item = await worker._queue.get()
+        second_item = await worker._queue.get()
+        self.assertEqual(first_item[0], 0)
+        self.assertEqual(first_item[2]["candidates"][0]["symbol"], "BTC/USDT")
+        self.assertEqual(second_item[0], 1)
+        self.assertEqual(second_item[2]["candidates"][0]["symbol"], "SOL/USDT")
+
+    async def test_200_accounts_4_coins_parallel_entry_market_brackets_and_1r_trailing(self):
+        import tempfile
+        import time
+        from datetime import datetime, timedelta, timezone
+        import saas_db as sdb
+        import saas_worker as sw
+        import executor as ex_mod
+        import exchange_adapter as ea
+        import web_dashboard as wd
+
+        orig_singleton = sdb._saas_db_singleton
+        orig_px_cache = dict(wd._live_px_cache)
+        orig_px_inflight = dict(wd._live_px_inflight)
+        ea.reset_shark_rate_limiter_for_tests()
+
+        proxies = [
+            f"http://u:p@10.0.0.{p_idx + 1}:8000" for p_idx in range(9)
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {
+                 "SHARK_PROXY_POOL": ",".join(proxies),
+                 "SHARK_PROXY_MAX_USERS_PER_IP": "25",
+                 "SAAS_WEB_ONLY": "true",
+                 "SAAS_MAX_EXEC_CONCURRENCY": "200",
+                 "SAAS_COIN_CONCURRENCY": "6",
+             }):
+            db = sdb.SaaSStore(os.path.join(tmpdir, "scale200.db"))
+            sdb._saas_db_singleton = db
+
+            # Create 200 active paid accounts via real SaaSStore API across 9 proxies (25/IP max)
+            seeded_rows = []
+            for i in range(200):
+                u = db.create_user(f"user{i}@example.com", password=None, full_name=f"User_{i}")
+                db.set_subscription(u["id"], "autotrade_monthly", status="active", duration_days=30)
+                k = f"k_{i:04d}_1234567890"
+                s = f"s_{i:04d}_1234567890"
+                acc = db.upsert_exchange_account(u["id"], k, s, label=f"Acc_{i}")
+                seeded_rows.append((u["id"], acc["id"]))
+
+            # Pre-seed Account 0 with 4 open non-BE BUY positions so 5-slot cap allows ONLY 1 non-BTC BUY coin (+ BTC exempt)
+            account_positions = {i: [] for i in range(200)}
+            account_orders = {i: [] for i in range(200)}
+            for s_idx, sym_open in enumerate(("ETHUSDT", "AVAXUSDT", "LINKUSDT", "NEARUSDT")):
+                account_positions[0].append({
+                    "positionId": f"pre_p_{s_idx}",
+                    "symbol": sym_open,
+                    "positionType": "LONG",
+                    "entryPrice": "100.0",
+                    "quantity": "1.0",
+                })
+                account_orders[0].append({
+                    "clientOrderId": f"pre_sl_{s_idx}",
+                    "symbol": sym_open,
+                    "type": "STOP_MARKET",
+                    "placeType": "POSITION",
+                    "stopLossPrice": "97.0",
+                    "quantity": "1.0",
+                })
+
+            live_px_calls = []
+
+            async def _fake_price_fetch(session, sym):
+                live_px_calls.append(sym)
+                await asyncio.sleep(0.05)
+                wd._live_px_cache[sym.replace("/", "").replace(":", "").upper()] = (time.monotonic(), 103.5)
+                return 103.5
+
+            class _SimAdapter:
+                def __init__(self, idx, key, sec, proxy):
+                    self.idx = idx
+                    self.api_key = key
+                    self.api_secret = sec
+                    self.proxy_url = proxy
+                    self.base_url = "https://mock.shark"
+
+                def is_configured(self):
+                    return True
+
+                async def signed_get(self, session, endpoint, params=None, bypass_cache=False, _retries=3):
+                    await asyncio.sleep(0.03)
+                    if endpoint == "/v1/positions/OPEN":
+                        return 200, {"data": list(account_positions[self.idx])}
+                    if endpoint == "/v1/order/open-orders":
+                        return 200, {"data": list(account_orders[self.idx])}
+                    if endpoint == "/v1/wallet/futures-wallet/details":
+                        return 200, {"data": {"marginAsset": "INR", "marginBalance": 100000.0, "walletBalance": 100000.0}}
+                    return 200, {}
+
+                async def signed_post(self, session, endpoint, payload, _retries=3, _retry_on_exc=True):
+                    await asyncio.sleep(0.03)
+                    if endpoint == "/v1/exchange/update/leverage":
+                        return 200, {"ok": True}
+                    if endpoint == "/v1/order/place-order":
+                        sym = payload["symbol"]
+                        oid = f"ord_{self.idx}_{len(account_orders[self.idx]) + 1}"
+                        cid = f"cid_{self.idx}_{len(account_orders[self.idx]) + 1}"
+                        otype = str(payload.get("type") or "").upper()
+                        ptype = str(payload.get("placeType") or "").upper()
+                        if ptype == "ORDER_FORM" and otype == "MARKET":
+                            account_positions[self.idx].append({
+                                "positionId": f"pos_{self.idx}_{sym}",
+                                "symbol": sym,
+                                "positionType": "LONG" if payload.get("side") == "BUY" else "SHORT",
+                                "entryPrice": "95000.0" if sym == "BTCUSDT" else "100.0",
+                                "quantity": str(payload.get("quantity")),
+                                "markPrice": "95000.0" if sym == "BTCUSDT" else "100.0",
+                            })
+                            if payload.get("stopLossPrice"):
+                                account_orders[self.idx].append({
+                                    "clientOrderId": f"sl_{cid}",
+                                    "symbol": sym,
+                                    "type": "STOP_MARKET",
+                                    "placeType": "POSITION",
+                                    "stopLossPrice": str(payload["stopLossPrice"]),
+                                    "quantity": str(payload.get("quantity")),
+                                })
+                        elif ptype == "ORDER_FORM":
+                            account_orders[self.idx].append({
+                                "clientOrderId": cid,
+                                "symbol": sym,
+                                "type": otype,
+                                "placeType": "ORDER_FORM",
+                                "reduceOnly": False,
+                                "price": str(payload.get("price")),
+                                "quantity": str(payload.get("quantity")),
+                            })
+                        elif ptype == "POSITION":
+                            account_orders[self.idx].append({
+                                "clientOrderId": cid,
+                                "symbol": sym,
+                                "type": otype,
+                                "placeType": "POSITION",
+                                "reduceOnly": True,
+                                "price": str(payload.get("price") or ""),
+                                "stopLossPrice": str(payload.get("stopLossPrice") or ""),
+                                "quantity": str(payload.get("quantity")),
+                            })
+                        ea.invalidate_shark_cache(self.api_key)
+                        return 200, {"orderId": oid, "clientOrderId": cid}
+                    return 200, {}
+
+                async def signed_delete(self, session, endpoint, payload, _retries=2):
+                    await asyncio.sleep(0.02)
+                    cid = str(payload.get("clientOrderId") or "")
+                    account_orders[self.idx] = [o for o in account_orders[self.idx] if str(o.get("clientOrderId") or "") != cid]
+                    ea.invalidate_shark_cache(self.api_key)
+                    return 200, {"deleted": True}
+
+            try:
+                with patch.dict(os.environ, {
+                    "SAAS_WEB_ONLY": "true",
+                    "SAAS_MAX_EXEC_CONCURRENCY": "200",
+                    "SAAS_COIN_CONCURRENCY": "6",
+                }):
+                    m_exec = ex_mod.MultiAccountExecutor()
+                    self.assertEqual(len(m_exec.accounts), 200)
+                    self.assertEqual(m_exec._max_concurrency, 200)
+                    m_exec.reload_accounts = MagicMock()
+                    for i, acc_ex in enumerate(m_exec.accounts):
+                        acc_ex.adapter = _SimAdapter(i, acc_ex.adapter.api_key, acc_ex.adapter.api_secret, acc_ex.adapter.proxy_url)
+
+                    candidates = [
+                        {
+                            "symbol": "BTC/USDT", "signal": "BUY", "entry": 95000.0, "sl": 94500.0, "tp1": 97500.0,
+                            "aligned_count": 4, "force_market": True, "is_btc_3m_scalp": True,
+                            "target_r": 5.0, "full_trail_mode": True, "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                        },
+                        {
+                            "symbol": "SOL/USDT", "signal": "BUY", "entry": 100.0, "sl": 98.0, "tp1": 110.0,
+                            "aligned_count": 3, "target_r": 5.0, "full_trail_mode": True,
+                            "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                        },
+                        {
+                            "symbol": "XRP/USDT", "signal": "BUY", "entry": 2.0, "sl": 1.96, "tp1": 2.20,
+                            "aligned_count": 3, "target_r": 5.0, "full_trail_mode": True,
+                            "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                        },
+                        {
+                            "symbol": "DOGE/USDT", "signal": "BUY", "entry": 0.20, "sl": 0.196, "tp1": 0.22,
+                            "aligned_count": 3, "target_r": 5.0, "full_trail_mode": True,
+                            "trail_trigger_r": 1.25, "trail_lock_r": 1.02,
+                        },
+                    ]
+
+                    with patch.object(ex_mod, "executor", m_exec), \
+                         patch("indicators.get_btc_shock_context", return_value={"active": False}), \
+                         patch("config.is_night_maintenance_window", return_value=False), \
+                         patch("config.is_weekend_trading_blocked", return_value=False), \
+                         patch("state.is_trading_paused", return_value=(False, 0.0, "")), \
+                         patch("state.record_shark_order_state") as m_global_rec, \
+                         patch("state.record_trade_activity_ts"):
+
+                        loop_cur = asyncio.get_running_loop()
+                        orig_debug = loop_cur.get_debug()
+                        loop_cur.set_debug(False)
+                        try:
+                            t_start = time.monotonic()
+                            summary = await sw.dispatch_candidate_batch(MagicMock(), candidates)
+                            dispatch_elapsed = time.monotonic() - t_start
+
+                            self.assertEqual(len(summary), 4)
+                            self.assertLess(dispatch_elapsed, 8.0)
+                            m_global_rec.assert_not_called()
+
+                            # Account 0: had 4/5 slots -> got BTC (exempt) + SOL (5th slot), skipped XRP & DOGE!
+                            acc0_syms = {o["symbol"] for o in account_orders[0]}
+                            self.assertIn("BTCUSDT", acc0_syms)
+                            self.assertIn("SOLUSDT", acc0_syms)
+                            self.assertNotIn("XRPUSDT", acc0_syms)
+                            self.assertNotIn("DOGEUSDT", acc0_syms)
+
+                            # Accounts 1..199: got ALL 4 coins concurrently + immediate BTC market SL+TP brackets
+                            for i in range(1, 200):
+                                syms_i = {o["symbol"] for o in account_orders[i]}
+                                self.assertEqual(syms_i, {"BTCUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"})
+                                btc_pos_orders = [o for o in account_orders[i] if o["symbol"] == "BTCUSDT" and o["placeType"] == "POSITION"]
+                                self.assertTrue(any(o["type"] == "STOP_MARKET" for o in btc_pos_orders))
+                                self.assertTrue(any(o["type"] == "LIMIT" for o in btc_pos_orders))
+
+                            # Stage B+C: Simulate all 200 SOLUSDT limits filled and price surging to 103.5 (+1.75R)
+                            with db.batch_writes():
+                                for i in range(200):
+                                    account_positions[i] = [
+                                        {"positionId": f"sol_p_{i}", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "103.5"}
+                                    ]
+                                    account_orders[i] = [
+                                        {"clientOrderId": f"sol_sl_{i}", "symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0", "quantity": "2.0"},
+                                        {"clientOrderId": f"sol_tp_{i}", "symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "110.0", "side": "SELL", "quantity": "2.0"},
+                                    ]
+                                    db.upsert_trade_state(
+                                        user_id=seeded_rows[i][0],
+                                        account_id=seeded_rows[i][1],
+                                        symbol="SOLUSDT",
+                                        direction="BUY",
+                                        status="open",
+                                        entry_price=100.0,
+                                        initial_sl=98.0,
+                                        cur_sl=98.0,
+                                        tp1=110.0,
+                                        tp2=110.0,
+                                        quantity=2.0,
+                                        target_r=5.0,
+                                        full_trail_mode=True,
+                                        trail_trigger_r=1.25,
+                                        trail_lock_r=1.02,
+                                    )
+
+                            wd._live_px_cache.clear()
+                            wd._live_px_inflight.clear()
+                            live_px_calls.clear()
+                            with patch("web_dashboard._fetch_live_market_price_uncached", side_effect=_fake_price_fetch), \
+                                 patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+                                t_trail = time.monotonic()
+                                await m_exec.sync_and_manage_live_orders(MagicMock())
+                                trail_elapsed = time.monotonic() - t_trail
+
+                            self.assertLess(trail_elapsed, 4.5)
+                            # Single-flight price cache: ALL 200 accounts shared ONE external price fetch!
+                            self.assertEqual(len(live_px_calls), 1)
+                            # ALL 200 accounts armed +1.25R trailing SL (102.50 >= +1.02R min 1:1 floor) simultaneously!
+                            for i in range(200):
+                                sl_ords_i = [o for o in account_orders[i] if o["symbol"] == "SOLUSDT" and o["type"] == "STOP_MARKET"]
+                                self.assertEqual(len(sl_ords_i), 1)
+                                self.assertAlmostEqual(float(sl_ords_i[0]["stopLossPrice"]), 102.50, delta=0.05)
+
+                            # Simultaneous SL update across all 200 accounts in 1 wave
+                            t_mod = time.monotonic()
+                            ok_mod = await m_exec.modify_stop_loss(MagicMock(), "SOLUSDT", "BUY", 103.00, 2.0, is_trailed=True)
+                            mod_elapsed = time.monotonic() - t_mod
+                            self.assertTrue(ok_mod)
+                            self.assertLess(mod_elapsed, 3.0)
+                            for i in range(200):
+                                sl_ords_i = [o for o in account_orders[i] if o["symbol"] == "SOLUSDT" and o["type"] == "STOP_MARKET"]
+                                self.assertAlmostEqual(float(sl_ords_i[0]["stopLossPrice"]), 103.00, delta=0.02)
+                            print(
+                                f"\n[200-ACC BENCHMARK] 4-coin entry+brackets={dispatch_elapsed:.3f}s | "
+                                f"200-acc 1:1+ trail={trail_elapsed:.3f}s (price_fetches={len(live_px_calls)}) | "
+                                f"200-acc SL modify={mod_elapsed:.3f}s"
+                            )
+                        finally:
+                            loop_cur.set_debug(orig_debug)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+                wd._live_px_cache.clear()
+                wd._live_px_cache.update(orig_px_cache)
+                wd._live_px_inflight.clear()
+                wd._live_px_inflight.update(orig_px_inflight)
+                ea.reset_shark_rate_limiter_for_tests()
+
+
 if __name__ == "__main__":
     unittest.main()

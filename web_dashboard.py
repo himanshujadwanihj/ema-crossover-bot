@@ -207,12 +207,14 @@ def get_live_performance_payload() -> dict:
     }
 
 
+import asyncio
 import time
 import hmac
 
 _last_real_stats_cache = {}
 _last_real_stats_time = 0
 _live_px_cache = {}
+_live_px_inflight = {}
 _closed_pagination_cache = {}
 _worker_proxy_cache = {}
 
@@ -846,12 +848,37 @@ def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_r
     return formatted_closed, round(recent_wins_inr - recent_losses_inr + recent_be_inr, 2)
 
 async def fetch_live_market_price(session, symbol: str) -> float:
-    """Fetches real-time market price across multiple exchanges (Bybit, Binance Vision, Gate, MEXC) with 3s cache."""
+    """Fetches real-time market price across exchanges with 3s cache and single-flight dedup across 200+ accounts."""
     clean = symbol.replace("/", "").replace(":", "").upper()
     now_mono = time.monotonic()
     cached = _live_px_cache.get(clean)
     if cached and (now_mono - cached[0]) < 3.0 and cached[1] > 0:
         return cached[1]
+
+    inflight = _live_px_inflight.get(clean)
+    if inflight is not None and not inflight.done():
+        try:
+            return float(await inflight)
+        except Exception:
+            pass
+
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _live_px_inflight[clean] = fut
+    try:
+        px = await _fetch_live_market_price_uncached(session, clean)
+        if not fut.done():
+            fut.set_result(px)
+        return px
+    finally:
+        if not fut.done():
+            fut.set_result(0.0)
+        if _live_px_inflight.get(clean) is fut:
+            _live_px_inflight.pop(clean, None)
+
+
+async def _fetch_live_market_price_uncached(session, clean: str) -> float:
+    now_mono = time.monotonic()
     scale_factor = 1.0
     bybit_symbol = clean
     binance_symbol = clean
