@@ -673,7 +673,7 @@ class SharkExchangeExecutor:
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
         self._last_placed_sl.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -3783,6 +3783,67 @@ class SharkExchangeExecutor:
                                     logger.info(f"🌙 NIGHT BE SHIELD (+0.50R): {sym} [{direction}] Mark={mark_p} -> SL locked at BE {live_sl_order_p}")
                     except Exception as e_nbe:
                         logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
+
+                # Pre-TP Dead-Trade Stagnation Tightener (12-16 bars without +0.35R & weak/fading 1H ADX):
+                # Tightens SL from -1.0R up to -0.35R (or +0.05R scratch) before sudden reversals hit full SL.
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
+                    try:
+                        prog_st_cur = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                        if prog_st_cur > self._full_trail_peak_cache.get(sym, 0.0):
+                            self._full_trail_peak_cache[sym] = prog_st_cur
+                        peak_st = max(
+                            float(self._full_trail_peak_cache.get(sym, 0.0)),
+                            float((state_entry or {}).get("full_trail_peak_r") or 0.0),
+                        )
+                        is_tp1_st = bool(state_entry and state_entry.get("tp1_hit"))
+                        if (
+                            not is_tp1_st
+                            and not self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
+                            and not self._tp_sl_heal_lock.get(sym + "_stagnation_done")
+                        ):
+                            from indicators import compute_pre_tp_stagnation_sl, infer_tf_label_from_state
+                            from market_cache import get_symbol_1h_adx_snapshot
+                            age_mins_st = max(0.0, (now_utc - pos_time).total_seconds() / 60.0)
+                            adx1_st_cur, adx1_st_prev = get_symbol_1h_adx_snapshot(sym)
+                            cand_stag_sl = compute_pre_tp_stagnation_sl(
+                                direction=direction,
+                                entry_price=entry_price,
+                                risk_step=be_risk_step,
+                                mark_price=mark_p,
+                                current_sl=live_sl_order_p,
+                                age_minutes=age_mins_st,
+                                peak_r=peak_st,
+                                tf_label=infer_tf_label_from_state(state_entry),
+                                adx1=adx1_st_cur,
+                                adx1_prev=adx1_st_prev,
+                                entry_adx=(state_entry or {}).get("entry_adx"),
+                                is_choppy_entry=(state_entry or {}).get("is_choppy_entry"),
+                            )
+                            if cand_stag_sl is not None:
+                                clean_stag_sl = round_price(sym, cand_stag_sl)
+                                is_stag_be = (
+                                    (direction == "BUY" and clean_stag_sl >= entry_price)
+                                    or (direction == "SELL" and clean_stag_sl <= entry_price)
+                                )
+                                if await self.modify_stop_loss(session, sym, direction, clean_stag_sl, pos_qty_abs, is_trailed=is_stag_be):
+                                    actual_stag_sl = float(self._last_placed_sl.get(sym) or clean_stag_sl)
+                                    self._tp_sl_heal_lock[sym + "_stagnation_done"] = time.time()
+                                    live_sl_order_p = actual_stag_sl
+                                    if self._can_mutate_global_state():
+                                        from state import update_latest_shark_state
+                                        update_latest_shark_state(sym, {"cur_sl": actual_stag_sl})
+                                    if state_entry is not None:
+                                        state_entry["cur_sl"] = actual_stag_sl
+                                    sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_stag_sl, "quantity": pos_qty_abs}]
+                                    logger.info(f"⏳ PRE-TP STAGNATION SHIELD: {sym} [{direction}] Age={age_mins_st:.0f}m Peak=+{peak_st:.2f}R -> SL tightened to {actual_stag_sl}")
+                                    await self.send_alert(
+                                        f"⏳ <b>PRE-TP STAGNATION SHIELD (DEAD-TRADE TIGHTEN)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                        f"<b>Asset:</b> {sym} [{direction}]\n"
+                                        f"<b>Open Age:</b> {age_mins_st / 60.0:.1f}h | <b>Peak:</b> +{peak_st:.2f}R (&lt; +0.35R)\n"
+                                        f"<b>SL Tightened:</b> <code>{format_price(actual_stag_sl)}</code> (-0.35R Capital Guard)"
+                                    )
+                    except Exception as e_stag:
+                        logger.warning(f"Pre-TP stagnation check error for {sym}: {e_stag}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0 and not full_trail_locked_this_tick:
