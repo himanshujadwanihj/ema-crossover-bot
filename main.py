@@ -1760,10 +1760,8 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         # - BTC, ETH, Commodities, US Stock Tokens: BLOCKED on weekends
         # - All Binance Futures Altcoins: Fresh Crossovers
         # - Top Altcoins & Watchlist Coins: Fresh Crossovers AND Retests!
-        import zoneinfo
-        tz = zoneinfo.ZoneInfo(TIMEZONE)
-        now_ist = datetime.now(timezone.utc).astimezone(tz)
-        is_weekend = now_ist.weekday() >= 5
+        from config import _is_sat_or_sun_utc_or_ist
+        is_weekend = _is_sat_or_sun_utc_or_ist()
 
         from pullback_tracker import WATCHLIST, TOP_COINS, TOP_25_ALTS, ADDITIONAL_ALTS, check_symbol_pullbacks
         retest_allowed_coins = set(TOP_COINS + TOP_25_ALTS + ADDITIONAL_ALTS + WATCHLIST)
@@ -2354,7 +2352,8 @@ async def main_loop():
                         # WEEKEND TRADING RULE:
                         # Commodities (Gold, Silver, Oil, Natgas) & US Equities are CLOSED on Sat & Sun.
                         # Strictly zero commodity or stock scanning/signals on weekends!
-                        is_weekend = now_ist.weekday() >= 5
+                        from config import _is_sat_or_sun_utc_or_ist
+                        is_weekend = _is_sat_or_sun_utc_or_ist()
 
                         from config import US_STOCK_TOKENS
                         stock_symbols_set = {f"{tok}/USDT" for tok in US_STOCK_TOKENS}
