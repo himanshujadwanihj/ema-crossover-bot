@@ -998,34 +998,51 @@ async def check_btc_volatility_shock(session: aiohttp.ClientSession, semaphore: 
         if df_btc is None or len(df_btc) < 2:
             return False, 0.0
 
-        row = df_btc.iloc[-2]  # Check ONLY the latest completed 15M candle to prevent continuous pause loops
+        row = df_btc.iloc[-2]  # Latest completed 15M candle
+        live_row = df_btc.iloc[-1]  # Live forming 15M candle (catches flash spikes mid-bar)
         o = float(row['open'])
         h = float(row['high'])
         l = float(row['low'])
         c = float(row['close'])
+        lo = float(live_row['open'])
+        lh = float(live_row['high'])
+        ll = float(live_row['low'])
+        lc = float(live_row['close'])
 
         if o > 0 and l > 0:
             candle_range_pct = ((h - l) / o) * 100.0
             body_move_pct = (abs(c - o) / o) * 100.0
             body_ratio = abs(c - o) / max(h - l, 1e-8)
 
+            live_range_pct = ((lh - ll) / lo) * 100.0 if (lo > 0 and ll > 0) else 0.0
+            live_body_pct = (abs(lc - lo) / lo) * 100.0 if lo > 0 else 0.0
+            live_body_ratio = abs(lc - lo) / max(lh - ll, 1e-8) if lo > 0 else 0.0
+
             # Rolling 1H (4x15m) & 2H (8x15m) directional velocity catches steady squeezes without a single giant 15m bar
             ret_1h = ((c - float(df_btc.iloc[-6]['open'])) / float(df_btc.iloc[-6]['open'])) * 100.0 if len(df_btc) >= 6 and float(df_btc.iloc[-6]['open']) > 0 else 0.0
             ret_2h = ((c - float(df_btc.iloc[-10]['open'])) / float(df_btc.iloc[-10]['open'])) * 100.0 if len(df_btc) >= 10 and float(df_btc.iloc[-10]['open']) > 0 else 0.0
 
-            single_bar_shock = (body_move_pct >= 1.5 or candle_range_pct >= 2.2)
-            rolling_shock = (abs(ret_1h) >= 2.2 or abs(ret_2h) >= 3.0)
+            closed_bar_shock = (body_move_pct >= 1.15 or candle_range_pct >= 1.75)
+            forming_bar_shock = (live_body_pct >= 1.25 or live_range_pct >= 1.85)
+            single_bar_shock = closed_bar_shock or forming_bar_shock
+            rolling_shock = (abs(ret_1h) >= 1.75 or abs(ret_2h) >= 2.50)
 
             if single_bar_shock or rolling_shock:
                 new_until = now_utc + timedelta(minutes=30)
-                dom_ret = ret_1h if abs(ret_1h) >= 2.2 else ret_2h
-                bar_dir = "BUY" if c > o else "SELL"
+                dom_ret = ret_1h if abs(ret_1h) >= 1.75 else ret_2h
+                if forming_bar_shock and not closed_bar_shock:
+                    bar_dir = "BUY" if lc > lo else "SELL"
+                    body_move_pct = live_body_pct
+                    candle_range_pct = live_range_pct
+                    body_ratio = live_body_ratio
+                else:
+                    bar_dir = "BUY" if c > o else "SELL"
                 rolling_dir = "BUY" if dom_ret > 0 else "SELL"
                 if (
                     single_bar_shock
                     and rolling_shock
                     and bar_dir != rolling_dir
-                    and abs(dom_ret) >= 2.2
+                    and abs(dom_ret) >= 1.75
                     and body_move_pct < abs(dom_ret)
                 ):
                     # Counter-trend bounce/snapback smaller than rolling shock is two-sided whipsaw, never clean cascade
