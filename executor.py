@@ -1561,6 +1561,7 @@ class SharkExchangeExecutor:
                     "price": clean_new_tp
                 }
                 st_tp, res_tp = await self.shark_post(session, "/v1/order/place-order", tp_payload)
+                self._orders_cache = (0.0, None)
                 if st_tp in (200, 201):
                     tp_updated = True
                     logger.info(f"Placed trailed 100% TP for {clean_sym} at {clean_new_tp} qty={pos_qty}")
@@ -3054,7 +3055,11 @@ class SharkExchangeExecutor:
                 for c_sym_done in just_closed:
                     self._reset_symbol_locks(c_sym_done)
                     self._recent_closed_ts[c_sym_done] = time.time()
-                st_cl, closed_list = await self.shark_get(session, "/v1/positions/CLOSED")
+                st_cl, closed_raw = await self.shark_get(session, "/v1/positions/CLOSED")
+                closed_list = (
+                    closed_raw if isinstance(closed_raw, list)
+                    else (closed_raw.get("data") or closed_raw.get("positions") or [] if isinstance(closed_raw, dict) else [])
+                )
                 if st_cl == 200 and isinstance(closed_list, list):
                     for c_sym in just_closed:
                         matched = next((cp for cp in closed_list if clean_contract_symbol(self.clean_sym(cp)) == c_sym), None)
@@ -3072,6 +3077,7 @@ class SharkExchangeExecutor:
                             tp2_was_hit = bool(st_sym and st_sym.get("tp2_hit"))
                             be_shield_hit = bool(st_sym and (st_sym.get("be_hit_time_shield") or st_sym.get("be_hit")))
                             is_trailed_tp = bool(st_sym and st_sym.get("continuation_trailed"))
+                            is_any_trailed_close = bool(is_trailed_tp or (st_sym and st_sym.get("full_trail_armed")))
                             trail_suffix = " (TRAILED TARGET)" if is_trailed_tp else ""
 
                             pnl_note = ""
@@ -3086,7 +3092,7 @@ class SharkExchangeExecutor:
                                 tp1_hit=tp1_was_hit,
                                 tp2_hit=tp2_was_hit,
                                 is_chop_cash_locked=is_chop_cash_locked,
-                                is_continuation_trailed=is_trailed_tp,
+                                is_continuation_trailed=is_any_trailed_close,
                             )
                             bucket = risk_cls["bucket"]
                             closed_outcome_tag = risk_cls["outcome_tag"]
