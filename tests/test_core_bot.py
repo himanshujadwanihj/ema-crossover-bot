@@ -4732,6 +4732,51 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(mem[k1]["target_r"], 1.45, places=2)
                 self.assertAlmostEqual(mem[k2]["target_r"], ind.FULL_TRAIL_DEFAULT_TARGET_R, places=2)
 
+        # 5. MultiAccountExecutor.place_tp_limits forwards target_r and tf_label to child accounts
+        from executor import MultiAccountExecutor
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        child_acc = MagicMock()
+        child_acc.is_configured.return_value = True
+        child_acc.get_open_position = AsyncMock(return_value={"positionId": "p_m", "symbol": "XAUUSDT", "quantity": "0.1"})
+        child_acc.place_tp_limits = AsyncMock(return_value=True)
+        multi.accounts = [child_acc]
+        ok_multi = await multi.place_tp_limits(
+            MagicMock(), "XAUUSDT", "BUY", 3600.0, 3654.0, 3654.0,
+            initial_sl=3569.4, target_r=1.8, tf_label="1H",
+        )
+        self.assertTrue(ok_multi)
+        self.assertEqual(child_acc.place_tp_limits.call_args.kwargs["target_r"], 1.8)
+        self.assertEqual(child_acc.place_tp_limits.call_args.kwargs["tf_label"], "1H")
+
+        # 6. Cold-cache sync uses state is_choppy_entry fallback when live ADX snapshot is None
+        ex_ch = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_ch.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+            {"symbol": "SOLUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+        ])
+        ex_ch.get_open_positions = AsyncMock(return_value=[
+            {"positionId": "p_ch", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "101.60", "quantity": "1.0"}
+        ])
+        ex_ch.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        ex_ch.modify_stop_loss = AsyncMock(return_value=True)
+        ex_ch.send_alert = AsyncMock()
+        st_ch = {
+            "entry": 100.0, "initial_sl": 98.0, "cur_sl": 98.0, "tp1": 103.6,
+            "direction": "BUY", "target_r": 1.8, "full_trail_mode": True,
+            "trail_trigger_r": 1.25, "trail_lock_r": 1.02, "is_choppy_entry": True,
+        }
+        with patch("state.get_latest_symbol_state", return_value=st_ch), \
+             patch("state.update_latest_shark_state"), \
+             patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=101.60)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(None, None)), \
+             patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+             patch("market_cache.is_commodity_symbol", return_value=False), \
+             patch("market_cache.is_stock_symbol", return_value=False):
+            await ex_ch.sync_and_manage_live_orders(MagicMock())
+        # +0.80R arms CHOP CASH-LOCK (0.75R -> 100.22) ONLY when cold ADX cache falls back to is_choppy_entry=True
+        self.assertTrue(ex_ch.modify_stop_loss.called)
+        self.assertGreaterEqual(float(ex_ch.modify_stop_loss.call_args.args[3]), 100.20)
+
 
 if __name__ == "__main__":
     unittest.main()

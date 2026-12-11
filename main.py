@@ -2959,6 +2959,8 @@ async def main_loop():
                                             trail_lock_r=cand.get("trail_lock_r"),
                                             trail_gap_r=cand.get("trail_gap_r"),
                                             auto_be_r=cand.get("auto_be_r"),
+                                            tf_label=str(cand.get("tf_label") or ""),
+                                            unique_key=str(cand.get("unique_key") or ""),
                                         )
                                     except Exception as e_exec:
                                         logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
