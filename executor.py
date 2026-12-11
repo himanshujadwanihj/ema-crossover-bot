@@ -707,7 +707,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_full_trail"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -1603,6 +1603,7 @@ class SharkExchangeExecutor:
                     "price": clean_new_tp
                 }
                 st_tp, res_tp = await self.shark_post(session, "/v1/order/place-order", tp_payload)
+                self._orders_cache = (0.0, None)
                 if st_tp in (200, 201):
                     tp_updated = True
                     logger.info(f"Placed trailed 100% TP for {clean_sym} at {clean_new_tp} qty={pos_qty}")
@@ -1630,6 +1631,7 @@ class SharkExchangeExecutor:
                             "continuation_trailed": True,
                             "continuation_entry_sl": deferred_cont_sl,
                         })
+                    self._tp_sl_heal_lock[clean_sym + "_deferred_cont_entry_sl"] = deferred_cont_sl
                     cont_target_saved = True
 
             if sl_updated or tp_updated:
@@ -3105,6 +3107,14 @@ class SharkExchangeExecutor:
                                 self._pending_entry_orders.pop(sym, None)
                                 self._session_active_symbols.pop(sym, None)
                                 self._sweep_first_seen.pop(track_key, None)
+                                if self.account_id is not None and st_exp and not st_exp.get("tp1_hit"):
+                                    cancel_dir = str(o.get("side") or st_exp.get("direction") or "BUY").upper()
+                                    if cancel_dir in ("LONG", "BUY"):
+                                        cancel_dir = "BUY"
+                                    elif cancel_dir in ("SHORT", "SELL"):
+                                        cancel_dir = "SELL"
+                                    self._persist_account_trade_state(sym, cancel_dir, "cancelled")
+                                    self._audit("cancel", "cancelled", cancel_reason, symbol=sym, signal=cancel_dir)
                                 if self._can_mutate_global_state():
                                     try:
                                         from state import release_unfilled_cooldowns, update_latest_shark_state
@@ -3290,11 +3300,20 @@ class SharkExchangeExecutor:
                 for c_sym_done in just_closed:
                     self._reset_symbol_locks(c_sym_done)
                     self._recent_closed_ts[c_sym_done] = time.time()
-                st_cl, closed_list = await self.shark_get(session, "/v1/positions/CLOSED")
+                st_cl, closed_raw = await self.shark_get(session, "/v1/positions/CLOSED")
+                closed_list = (
+                    closed_raw if isinstance(closed_raw, list)
+                    else (closed_raw.get("data") or closed_raw.get("positions") or [] if isinstance(closed_raw, dict) else [])
+                )
                 if st_cl == 200 and isinstance(closed_list, list):
                     for c_sym in just_closed:
                         matched = next((cp for cp in closed_list if clean_contract_symbol(self.clean_sym(cp)) == c_sym), None)
                         pos_id = str(matched.get("positionId") or matched.get("id") or "") if matched else ""
+                        if not matched and self.account_id is not None:
+                            st_fb = self._load_account_symbol_state(c_sym)
+                            if st_fb:
+                                fb_dir = str(st_fb.get("direction") or st_fb.get("signal") or "BUY").upper()
+                                self._persist_account_trade_state(c_sym, fb_dir, "closed")
                         if matched and pos_id not in self._notified_closed_ids:
                             self._notified_closed_ids.add(pos_id)
                             pnl_inr = float(matched.get("realizedProfitInMarginAsset") or 0.0)
@@ -3322,6 +3341,7 @@ class SharkExchangeExecutor:
                                 signal=pos_dir,
                             )
                             is_trailed_tp = bool(st_sym and st_sym.get("continuation_trailed"))
+                            is_any_trailed_close = bool(is_trailed_tp or (st_sym and st_sym.get("full_trail_armed")))
                             trail_suffix = " (TRAILED TARGET)" if is_trailed_tp else ""
 
                             pnl_note = ""
@@ -3336,7 +3356,7 @@ class SharkExchangeExecutor:
                                 tp1_hit=tp1_was_hit,
                                 tp2_hit=tp2_was_hit,
                                 is_chop_cash_locked=is_chop_cash_locked,
-                                is_continuation_trailed=is_trailed_tp,
+                                is_continuation_trailed=is_any_trailed_close,
                             )
                             bucket = risk_cls["bucket"]
                             closed_outcome_tag = risk_cls["outcome_tag"]
@@ -3827,12 +3847,16 @@ class SharkExchangeExecutor:
                         logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
 
                 # Continuation Entry-SL Ratchet (0.50% safety cushion): promotes live SL to new-signal entry once mark_p clears cushion
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and state_entry and not full_trail_locked_this_tick:
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and not full_trail_locked_this_tick:
                     try:
-                        cont_entry_sl = float(state_entry.get("continuation_entry_sl") or 0.0)
-                        st_sig_ce = str(state_entry.get("direction") or state_entry.get("signal") or "").upper()
+                        cont_entry_sl = float(
+                            (state_entry or {}).get("continuation_entry_sl")
+                            or self._tp_sl_heal_lock.get(sym + "_deferred_cont_entry_sl")
+                            or 0.0
+                        )
+                        st_sig_ce = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
                         st_dir_ce = (not st_sig_ce) or ((st_sig_ce in ("BUY", "LONG")) == (direction == "BUY"))
-                        st_pending_ce = str(state_entry.get("outcome") or "PENDING").upper() == "PENDING"
+                        st_pending_ce = (not state_entry) or str(state_entry.get("outcome") or "PENDING").upper() == "PENDING"
                         if cont_entry_sl > 0 and st_dir_ce and st_pending_ce:
                             is_buy_ce = (direction == "BUY")
                             cushion_ok = (mark_p >= cont_entry_sl * 1.005) if is_buy_ce else (mark_p <= cont_entry_sl * 0.995)

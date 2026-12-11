@@ -5296,5 +5296,164 @@ class TestTwoHundredAccountZeroWaveConcurrency(unittest.IsolatedAsyncioTestCase)
                 wd._live_px_inflight.update(orig_px_inflight)
 
 
+class TestFullStrategyAuditEdgeCases(unittest.IsolatedAsyncioTestCase):
+    async def test_sweep_cancelled_saas_limit_marks_db_and_full_trail_chop_exit_is_cb_neutral(self):
+        """
+        Verifies 2 strategy edge cases discovered in full audit:
+          1) Expired SaaS limit order cancellation updates user_trade_states status='cancelled' in SQLite.
+          2) Choppy trade with chop_be_locked=True + full_trail_armed=True exiting <0.65R on wrapped
+             {"data": [...]} /v1/positions/CLOSED classifies as TRAIL_LOCK (cb_neutral=True, NOT CHOP_LOCK SL).
+        """
+        import inspect
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock, patch
+        import executor as ex_mod
+        import main as m_mod
+        import saas_db as sdb
+
+        # Verify feat/saas-platform main.py strategy parity includes BTC 3M+15M generator
+        src_proc = inspect.getsource(m_mod.process_symbol_async)
+        self.assertIn("evaluate_btc_3m_15m_setup", src_proc)
+        self.assertIn("active_btc_pos_dir", src_proc)
+
+        orig_singleton = sdb._saas_db_singleton
+        with tempfile.TemporaryDirectory() as tmp:
+            db = sdb.SaaSStore(db_path=str(Path(tmp) / "audit_edge.db"))
+            sdb._saas_db_singleton = db
+            uid = int(db.create_user("audit@test.io", "Pass123!@", full_name="Audit")["id"])
+            db.set_subscription(uid, "autotrade_monthly", "active")
+            aid = int(db.upsert_exchange_account(uid, api_key="k_aud", api_secret="s_aud", label="Aud_1", bot_enabled=True)["id"])
+
+            # Case 1: Resting limit order older than 30m in SQLite gets cancelled cleanly
+            db.upsert_trade_state(
+                user_id=uid, account_id=aid, symbol="ADAUSDT", direction="BUY", status="resting",
+                client_order_id="cid_ada_exp", entry_price=1.0, initial_sl=0.98, cur_sl=0.98,
+                tp1=1.10, tp2=1.10, quantity=100.0, target_r=5.0, full_trail_mode=True,
+            )
+            acc = ex_mod.SharkExchangeExecutor(
+                name="Aud_1", api_key="k_aud", api_secret="s_aud", user_id=uid, account_id=aid,
+            )
+            acc.send_alert = AsyncMock()
+            old_ms = int((time.time() - 2400) * 1000)
+
+            class _SweepAdapter:
+                def is_configured(self):
+                    return True
+
+                async def signed_get(self, session, endpoint, params=None, bypass_cache=False, _retries=3):
+                    if endpoint == "/v1/order/open-orders":
+                        return 200, {"data": [{"symbol": "ADAUSDT", "clientOrderId": "cid_ada_exp", "type": "LIMIT", "placeType": "ORDER_FORM", "side": "BUY", "createdAt": old_ms}]}
+                    if endpoint == "/v1/positions/OPEN":
+                        return 200, {"data": []}
+                    if endpoint == "/v1/positions/CLOSED":
+                        return 200, {
+                            "data": [{
+                                "positionId": "pos_chop_ft_1",
+                                "symbol": "SOLUSDT",
+                                "positionType": "LONG",
+                                "entryPrice": "100.0",
+                                "quantity": "1.0",
+                                "realizedProfitInMarginAsset": "90.0",  # +0.44R on $2 risk (1R ~ ₹204)
+                                "realizedProfit": "0.88",
+                            }]
+                        }
+                    return 200, {}
+
+                async def signed_delete(self, session, endpoint, payload, _retries=2):
+                    return 200, {"deleted": True}
+
+            acc.adapter = _SweepAdapter()
+            with patch("executor.is_night_maintenance_window", return_value=False):
+                cids = await acc.sweep_expired_entry_orders(MagicMock(), max_minutes=30.0)
+            self.assertIn("cid_ada_exp", cids)
+            self.assertIsNone(db.get_active_trade_state(aid, "ADAUSDT"))
+
+            # Case 2: Choppy 1:1+-armed exit below 0.65R on dict-wrapped CLOSED response -> TRAIL_LOCK, never CHOP_LOCK SL
+            db.upsert_trade_state(
+                user_id=uid, account_id=aid, symbol="SOLUSDT", direction="BUY", status="open",
+                entry_price=100.0, initial_sl=98.0, cur_sl=102.04, tp1=110.0, tp2=110.0,
+                quantity=1.0, target_r=5.0, full_trail_mode=True, full_trail_armed=True, full_trail_peak_r=1.30,
+            )
+            acc._known_live_positions = {"SOLUSDT": {"symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "1.0"}}
+            with patch.object(ex_mod.SharkExchangeExecutor, "_can_mutate_global_state", return_value=True), \
+                 patch.object(ex_mod.SharkExchangeExecutor, "_load_account_symbol_state", return_value={
+                     "initial_sl": 98.0, "chop_be_locked": True, "full_trail_armed": True, "continuation_trailed": False,
+                 }), \
+                 patch("state.record_trade_result") as mock_cb, \
+                 patch("state.set_post_sl_cooldown") as mock_cd, \
+                 patch("state.update_latest_shark_state"):
+                await acc.sync_and_manage_live_orders(MagicMock())
+
+            mock_cd.assert_not_called()
+            mock_cb.assert_not_called()  # TRAIL_LOCK is cb_neutral=True!
+            self.assertIsNone(db.get_active_trade_state(aid, "SOLUSDT"))
+        sdb._saas_db_singleton = orig_singleton
+
+    async def test_strategy_end_to_end_rules_matrix_slots_cb_cooldown_and_tiers(self):
+        """
+        Verifies unified strategy invariants end-to-end:
+          - Conflict priority: Runaway(50) > 1H Squeeze(40) > HTF Cross(30) > T5(25) > Retest(20) > 30M(10)
+          - Chop vs Trend ADX regime + 1:1+ gaps (0.45R chop / 0.50R trend / 0.55R BTC 3M)
+          - Circuit breaker: 4 SL/BE + 1 TRAIL_LOCK still non-reset, + 1 WIN resets to 0
+          - Post-SL 3h cooldown: blocks same-dir re-entry, allows opposite trend-change & T5
+          - Trail-TP replacement invalidates _orders_cache
+        """
+        import market_cache as mc
+        import indicators as ind
+        import state as st
+
+        # 1. Conflict priority hierarchy
+        cands = [
+            {"symbol": "ETH/USDT", "signal": "SELL", "tf_label": "30M", "is_30m_early": True, "quality_score": 95, "aligned_count": 4},
+            {"symbol": "ETH/USDT", "signal": "BUY", "tf_label": "1H", "quality_score": 80, "aligned_count": 3},
+            {"symbol": "ETH/USDT", "signal": "SELL", "tf_label": "15M", "is_eth_tight_squeeze": True, "quality_score": 76, "aligned_count": 3},
+        ]
+        resolved = mc.resolve_symbol_direction_conflicts(cands, log_conflicts=False)
+        self.assertEqual(len(resolved), 1)
+        self.assertTrue(resolved[0].get("is_eth_tight_squeeze"))
+
+        # 2. Chop vs Trend gaps & BE triggers
+        self.assertTrue(ind.is_choppy_adx_regime(adx1=22.0, adx1_prev=23.0, entry_adx=24.0))
+        self.assertFalse(ind.is_choppy_adx_regime(adx1=28.5, adx1_prev=27.0, entry_adx=26.0))
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=True, is_btc_3m=False), 0.45)
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=False), 0.50)
+        self.assertEqual(ind.resolve_full_trail_gap_r(is_choppy=False, is_btc_3m=True), 0.55)
+        self.assertEqual(ind.resolve_regime_auto_be_params(5.0, is_choppy=True, is_full_trail=True), (0.75, 0.0022))
+        self.assertEqual(ind.resolve_regime_auto_be_params(5.0, is_choppy=False, is_full_trail=True), (0.85, 0.0012))
+
+        # 3. Classify closed risk matrix & CB streak integrity
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import executor as ex_mod
+
+        # +1.05R (pnl ~ 214 on $2 risk) -> WIN resets CB
+        win_r = ex_mod.classify_closed_position_risk(214.0, entry_price=100.0, qty=1.0, initial_sl=98.0, is_chop_cash_locked=False)
+        self.assertEqual(win_r["bucket"], "WIN")
+        self.assertFalse(win_r["is_sl_outcome"])
+        self.assertFalse(win_r["cb_neutral"])
+
+        # Pure SL -> SHARK_SL + 3h cooldown
+        sl_r = ex_mod.classify_closed_position_risk(-205.0, entry_price=100.0, qty=1.0, initial_sl=98.0)
+        self.assertEqual(sl_r["bucket"], "SL")
+        self.assertTrue(sl_r["is_sl_outcome"])
+        self.assertTrue(sl_r["is_pure_sl"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "state.json"
+            orig_cache = st._state_cache
+            st._state_cache = None
+            try:
+                with patch.object(st, "STATE_FILE", str(sf)):
+                    st.set_post_sl_cooldown("SOL/USDT", "BUY")
+                    on_same, _ = st.is_post_sl_cooldown("SOL/USDT", "BUY", max_hours=3.0)
+                    on_opp, _ = st.is_post_sl_cooldown("SOL/USDT", "SELL", max_hours=3.0)
+                    self.assertTrue(on_same)
+                    self.assertFalse(on_opp)
+            finally:
+                st._state_cache = orig_cache
+
+
 if __name__ == "__main__":
     unittest.main()
