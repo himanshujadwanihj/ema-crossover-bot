@@ -537,8 +537,8 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 else:
                                     from indicators import build_full_trail_runner_fields, clamp_sl_to_asset_bounds, get_min_sl_percent
                                     entry_t5 = round_price(symbol, t5_res["entry"])
-                                    sl_t5 = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry_t5, t5_res["raw_sl"], "BUY"))
-                                    _ft_t5 = build_full_trail_runner_fields(entry_t5, sl_t5, "BUY", symbol, setup_kind="breakout", tf_data=tf_data)
+                                    sl_t5 = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry_t5, t5_res["raw_sl"], "BUY", tf_label="1H"))
+                                    _ft_t5 = build_full_trail_runner_fields(entry_t5, sl_t5, "BUY", symbol, setup_kind="breakout", tf_data=tf_data, df=df_1h)
                                     target_r_t5 = _ft_t5["target_r"]
                                     tp1_t5 = _ft_t5["tp1"]
                                     tp2_t5 = _ft_t5["tp2"]
@@ -774,7 +774,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         if raw_risk > (candle_close * 0.025):
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bear trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY"))
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY", tf_label="1H"))
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
                                         tp1 = round_price(symbol, entry + (target_r * risk))
                                         tp2 = tp1
@@ -786,7 +786,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         if raw_risk > (candle_close * 0.025):
                                             logger.info(f"FILTERED REVERSAL: {symbol} Bull trap risk {raw_risk/candle_close:.1%} > 2.5% (Wick too long).")
                                             sq_signal = None
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL", tf_label="1H"))
                                         risk = abs(entry - sl) if (entry and sl and entry != sl) else (candle_close * get_min_sl_percent(symbol))
                                         tp1 = round_price(symbol, entry - (target_r * risk))
                                         tp2 = tp1
@@ -841,7 +841,11 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                 if sq_signal:
                                     from indicators import build_full_trail_runner_fields
                                     dyn_sl = sl
-                                    _ft_sq = build_full_trail_runner_fields(entry, dyn_sl, sq_signal, symbol, setup_kind="breakout", tf_data=tf_data)
+                                    _ft_sq = build_full_trail_runner_fields(
+                                        entry, dyn_sl, sq_signal, symbol,
+                                        setup_kind="standard" if is_trap_reversal else "breakout",
+                                        tf_data=tf_data, df=df_1h,
+                                    )
                                     tp1, tp2 = _ft_sq["tp1"], _ft_sq["tp2"]
                                     target_r = _ft_sq["target_r"]
                                     rr1, rr2 = _ft_sq["rr1"], _ft_sq["rr2"]
@@ -1086,7 +1090,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     symbol=symbol, tf_data=tf_data, atr_override=atr_1h_rc,
                                 ),
                             )
-                            _ft_rc = build_full_trail_runner_fields(entry, sl, rc_signal, symbol, setup_kind="breakout", tf_data=tf_data)
+                            _ft_rc = build_full_trail_runner_fields(entry, sl, rc_signal, symbol, setup_kind="breakout", tf_data=tf_data, df=df_15m_rc)
                             tp1, tp2 = _ft_rc["tp1"], _ft_rc["tp2"]
                             target_r = _ft_rc["target_r"]
 
@@ -1299,14 +1303,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                     from indicators import build_full_trail_runner_fields, clamp_sl_to_asset_bounds
                                     if eth_sq_sig == "BUY":
                                         raw_sl = min(float(df_15m_rc['low'].iloc[-6:-1].min()) - 0.3 * atr_15_sq, box_mid)
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY"))
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "BUY", tf_label="1H"))
                                         cross_type_eth_sq = "🚀 ETH 15M Tight 12H Squeeze Breakout (Pullback Limit + CVD ✅)"
                                     else:
                                         raw_sl = max(float(df_15m_rc['high'].iloc[-6:-1].max()) + 0.3 * atr_15_sq, box_mid)
-                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL"))
+                                        sl = round_price(symbol, clamp_sl_to_asset_bounds(symbol, entry, raw_sl, "SELL", tf_label="1H"))
                                         cross_type_eth_sq = "🩸 ETH 15M Tight 12H Squeeze Breakdown (Pullback Limit + CVD ✅)"
 
-                                    _ft_eth = build_full_trail_runner_fields(entry, sl, eth_sq_sig, symbol, setup_kind="breakout", tf_data=tf_data)
+                                    _ft_eth = build_full_trail_runner_fields(entry, sl, eth_sq_sig, symbol, setup_kind="breakout", tf_data=tf_data, df=df_15m_rc)
                                     tp1, tp2 = _ft_eth["tp1"], _ft_eth["tp2"]
                                     target_r = _ft_eth["target_r"]
                                     from telegram_bot import queue_alert

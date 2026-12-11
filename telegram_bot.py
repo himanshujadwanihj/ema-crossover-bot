@@ -1001,7 +1001,7 @@ def _build_single_coin_block(data, index=None):
     except (TypeError, ValueError):
         calc_tp_rr = None
     tp_rr_disp = calc_tp_rr if (calc_tp_rr is not None and calc_tp_rr > 0 and abs(calc_tp_rr - f_rr2) >= 0.15) else (f_rr2 if f_rr2 > 0 else (calc_tp_rr or FULL_TRAIL_DEFAULT_TARGET_R))
-    is_trail_alert = bool(is_btc_3m_sq or data.get("full_trail_mode") or tp_rr_disp >= 1.9)
+    is_trail_alert = bool(is_btc_3m_sq or data.get("full_trail_mode") or tp_rr_disp >= 1.35)
     block += f"🎯 <b>TARGET ({tp_rr_disp:.1f}R — 100% Full Exit):</b> {format_price(target_tp, symbol)} (1:{tp_rr_disp:.1f} R:R)\n"
     if is_trail_alert:
         block += (

@@ -221,9 +221,34 @@ def update_btc_pulse(tf_data: dict) -> None:
         btc_1h_range_pct = _max_recent_candle_range_pct(df_1h)
         btc_4h_range_pct = _max_recent_candle_range_pct(df_4h)
 
+        # BTC 15M Liquidity-Sweep Reversal Detector:
+        # Flags sharp V-reversal liquidity sweeps on BTC 15M (breaks recent 12-bar swing low/high and
+        # reclaims back inside with >=40% rejection wick) so open profitable crypto trades lock gains tightly.
+        sweep_rev_up = False
+        sweep_rev_down = False
+        if df_15m is not None and len(df_15m) >= 14:
+            sw_hist = df_15m.iloc[-14:-2]
+            sw_low_12 = float(sw_hist["low"].astype(float).min())
+            sw_high_12 = float(sw_hist["high"].astype(float).max())
+            for bar_idx in (-2, -1):
+                b = df_15m.iloc[bar_idx]
+                b_o = float(b["open"])
+                b_h = float(b["high"])
+                b_l = float(b["low"])
+                b_c = float(b["close"])
+                b_rng = max(b_h - b_l, 1e-9)
+                low_wick_r = (b_c - b_l) / b_rng
+                high_wick_r = (b_h - b_c) / b_rng
+                if b_l < sw_low_12 and b_c >= sw_low_12 * 0.9995 and low_wick_r >= 0.40 and (b_c >= b_o or low_wick_r >= 0.55):
+                    sweep_rev_up = True
+                if b_h > sw_high_12 and b_c <= sw_high_12 * 1.0005 and high_wick_r >= 0.40 and (b_c <= b_o or high_wick_r >= 0.55):
+                    sweep_rev_down = True
+
         _BTC_PULSE = {
             "btc_15m_dumping": dumping_15m,
             "btc_15m_pumping": pumping_15m,
+            "btc_15m_sweep_reversal_up": sweep_rev_up,
+            "btc_15m_sweep_reversal_down": sweep_rev_down,
             "btc_1h_bullish": btc_1h_bullish,
             "btc_1h_bearish": btc_1h_bearish,
             "btc_1h_reclaimed_bull": btc_1h_reclaimed_bull,
@@ -238,6 +263,14 @@ def update_btc_pulse(tf_data: dict) -> None:
         }
     except Exception:
         pass
+
+
+def get_btc_sweep_reversal_context() -> dict:
+    """Returns latest BTC 15M liquidity-sweep V-reversal flags to shield open crypto profits."""
+    return {
+        "sweep_up": bool(_BTC_PULSE.get("btc_15m_sweep_reversal_up", False)),
+        "sweep_down": bool(_BTC_PULSE.get("btc_15m_sweep_reversal_down", False)),
+    }
 
 
 def is_btc_weekend_wild_move() -> bool:

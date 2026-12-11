@@ -437,7 +437,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
 
                 forming_wick = [float(row["low"] if sig_type == "BUY" else row["high"])]
                 sl, (tp1, tp2), (rr1, rr2), (lbl1, lbl2) = find_liquidity_pool_targets(
-                    df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data, extra_levels=forming_wick
+                    df, sig_type, retest_price, def_sl, symbol=symbol, tf_data=tf_data, extra_levels=forming_wick, tf_label=tf_label
                 )
                 from indicators import build_full_trail_runner_fields
                 _ft_pb = build_full_trail_runner_fields(
