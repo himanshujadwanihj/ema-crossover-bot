@@ -5454,6 +5454,23 @@ class TestFullStrategyAuditEdgeCases(unittest.IsolatedAsyncioTestCase):
             finally:
                 st._state_cache = orig_cache
 
+            # 4. Continuation Entry-SL & trailed state persist cleanly across DB restarts
+            import saas_db as sdb
+            db_p = str(Path(tmp) / "cont_restart.db")
+            db1 = sdb.SaaSStore(db_path=db_p)
+            u_c = int(db1.create_user("cont@test.io", "Pass123!@", full_name="Cont")["id"])
+            a_c = int(db1.upsert_exchange_account(u_c, api_key="kc", api_secret="sc", label="ContAcc")["id"])
+            db1.upsert_trade_state(
+                user_id=u_c, account_id=a_c, symbol="BTCUSDT", direction="BUY", status="open",
+                entry_price=95000.0, initial_sl=94000.0, cur_sl=94500.0, tp1=100000.0, tp2=100000.0,
+                quantity=0.01, target_r=5.0, full_trail_mode=True,
+                continuation_trailed=True, continuation_entry_sl=95800.0,
+            )
+            db2 = sdb.SaaSStore(db_path=db_p)
+            reloaded = db2.get_active_trade_state(a_c, "BTCUSDT")
+            self.assertEqual(reloaded["continuation_trailed"], 1)
+            self.assertAlmostEqual(float(reloaded["continuation_entry_sl"]), 95800.0, delta=0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

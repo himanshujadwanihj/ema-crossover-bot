@@ -775,6 +775,8 @@ class SharkExchangeExecutor:
                         "trail_gap_r": float(row.get("trail_gap_r") or 0.0),
                         "full_trail_armed": bool(row.get("full_trail_armed")),
                         "full_trail_peak_r": float(row.get("full_trail_peak_r") or 0.0),
+                        "continuation_trailed": bool(row.get("continuation_trailed")),
+                        "continuation_entry_sl": float(row.get("continuation_entry_sl") or 0.0),
                         "shark_order_placed": True,
                         "limit_placed_at": row.get("opened_at") or "",
                     }
@@ -1646,6 +1648,8 @@ class SharkExchangeExecutor:
                         cur_sl=clean_new_sl if sl_updated else 0.0,
                         tp1=clean_new_tp if tp_updated else 0.0,
                         quantity=pos_qty,
+                        continuation_trailed=True,
+                        continuation_entry_sl=deferred_cont_sl if cont_target_saved else 0.0,
                     )
                     self._audit(
                         "trail",
@@ -1686,6 +1690,15 @@ class SharkExchangeExecutor:
             else:
                 if cont_target_saved:
                     self._tp_sl_heal_lock[clean_sym + "_continuation_trail"] = time.time()
+                    if self.account_id is not None:
+                        self._persist_account_trade_state(
+                            clean_sym,
+                            sig_dir,
+                            "open",
+                            quantity=pos_qty,
+                            continuation_trailed=True,
+                            continuation_entry_sl=deferred_cont_sl,
+                        )
                     logger.info(f"Continuation signal for {clean_sym}: armed deferred Entry-SL {deferred_cont_sl} (waiting for 0.50% cushion).")
                     return True
                 logger.info(f"Continuation signal for {clean_sym} evaluated: current SL ({current_sl}) and TP ({current_tp}) are already optimal.")
@@ -3876,12 +3889,17 @@ class SharkExchangeExecutor:
                                     self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
                                     live_sl_order_p = clean_cont_sl
                                     if self.account_id is not None:
-                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=clean_cont_sl, quantity=pos_qty_abs)
+                                        self._persist_account_trade_state(
+                                            sym, direction, "open",
+                                            cur_sl=clean_cont_sl, quantity=pos_qty_abs,
+                                            continuation_trailed=True,
+                                        )
                                     if self._can_mutate_global_state():
                                         from state import update_latest_shark_state
                                         update_latest_shark_state(sym, {"cur_sl": clean_cont_sl, "continuation_trailed": True})
-                                    state_entry["cur_sl"] = clean_cont_sl
-                                    state_entry["continuation_trailed"] = True
+                                    if state_entry is not None:
+                                        state_entry["cur_sl"] = clean_cont_sl
+                                        state_entry["continuation_trailed"] = True
                                     sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": clean_cont_sl, "quantity": pos_qty_abs}]
                                     await self.send_alert(
                                         f"🔄 <b>CONTINUATION ENTRY-SL LOCKED (0.50% SAFE CUSHION)</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
