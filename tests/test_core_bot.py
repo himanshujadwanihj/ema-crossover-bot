@@ -6308,6 +6308,49 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ex_ch.modify_stop_loss.called)
             self.assertGreaterEqual(float(ex_ch.modify_stop_loss.call_args.args[3]), 100.20)
 
+    async def test_pre_tp_dead_trade_stagnation_shield(self):
+        from datetime import datetime, timedelta, timezone
+        from executor import SharkExchangeExecutor
+        from indicators import compute_pre_tp_stagnation_sl
+
+        # 1. Fresh 1H trade (< 12 bars = 720m) or strong rising ADX or peak >= +0.35R -> None
+        self.assertIsNone(compute_pre_tp_stagnation_sl("BUY", 100.0, 2.0, 100.0, 98.0, age_minutes=300, peak_r=0.1, tf_label="1H", adx1=20.0))
+        self.assertIsNone(compute_pre_tp_stagnation_sl("BUY", 100.0, 2.0, 100.0, 98.0, age_minutes=780, peak_r=0.1, tf_label="1H", adx1=29.0, adx1_prev=28.0, entry_adx=27.0))
+        self.assertIsNone(compute_pre_tp_stagnation_sl("BUY", 100.0, 2.0, 100.0, 98.0, age_minutes=780, peak_r=0.40, tf_label="1H", adx1=21.0))
+
+        # 2. Stagnant 1H BUY (13h, peak +0.15R < +0.35R, ADX 21 < 25) -> tightens SL to -0.35R (99.30)
+        sl_buy = compute_pre_tp_stagnation_sl("BUY", 100.0, 2.0, 100.0, 98.0, age_minutes=780, peak_r=0.15, tf_label="1H", adx1=21.0)
+        self.assertAlmostEqual(sl_buy, 99.30, places=2)
+
+        # 3. Stagnant 15M SELL (4h = 16 bars, mark=+0.20R) -> tightens SL to +0.05R (99.90)
+        sl_sell = compute_pre_tp_stagnation_sl("SELL", 100.0, 2.0, 99.60, 102.0, age_minutes=240, peak_r=0.20, tf_label="15M", adx1=27.0, adx1_prev=28.0)
+        self.assertAlmostEqual(sl_sell, 99.90, places=2)
+
+        # 4. Live sync_and_manage_live_orders applies stagnation shield cleanly once
+        opened_13h = (datetime.now(timezone.utc) - timedelta(hours=13)).isoformat()
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "SOLUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+            {"symbol": "SOLUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+        ])
+        ex.get_open_positions = AsyncMock(return_value=[
+            {"positionId": "p_st", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": "100.0", "quantity": "1.0", "createdAt": opened_13h}
+        ])
+        ex.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        ex.modify_stop_loss = AsyncMock(return_value=True)
+        ex.send_alert = AsyncMock()
+        st_dead = {"entry": 100.0, "initial_sl": 98.0, "cur_sl": 98.0, "tp1": 103.6, "direction": "BUY", "target_r": 1.8, "tf_label": "1H"}
+        with patch("state.get_latest_symbol_state", return_value=st_dead), \
+             patch("state.update_latest_shark_state"), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(22.0, 24.0)), \
+             patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+             patch("market_cache.is_commodity_symbol", return_value=False), \
+             patch("market_cache.is_stock_symbol", return_value=False):
+            await ex.sync_and_manage_live_orders(MagicMock())
+        self.assertTrue(ex.modify_stop_loss.called)
+        self.assertAlmostEqual(float(ex.modify_stop_loss.call_args.args[3]), 99.30, places=2)
+        self.assertIn("SOLUSDT_stagnation_done", ex._tp_sl_heal_lock)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1599,3 +1599,83 @@ def compute_mid_profit_lock_sl(
     if current_sl > 0 and cand_sl >= current_sl * 0.9998:
         return None
     return cand_sl
+
+
+def compute_pre_tp_stagnation_sl(
+    direction: str,
+    entry_price: float,
+    risk_step: float,
+    mark_price: float,
+    current_sl: float,
+    age_minutes: float,
+    peak_r: float = 0.0,
+    *,
+    tf_label: str = "",
+    adx1: float | None = None,
+    adx1_prev: float | None = None,
+    entry_adx: float | None = None,
+    is_choppy_entry: bool | None = None,
+    min_mark_gap_pct: float = 0.0020,
+) -> float | None:
+    """
+    Pre-TP Dead-Trade Stagnation Tightener:
+    After 12-16 closed bars on the entry timeframe, if the position never crossed +0.35R
+    and 1H ADX is weak (<25) or fading, tightens SL from -1.0R up to -0.35R (or +0.05R scratch
+    if live mark >= +0.15R), keeping min_mark_gap_pct behind mark_price to prevent 3011 errors.
+    """
+    if entry_price <= 0 or risk_step <= 0 or mark_price <= 0 or age_minutes <= 0:
+        return None
+
+    tf_u = str(tf_label or "").upper().replace("MIN", "M").strip()
+    bar_mins_map = {
+        "3M": 48.0,    # 16 bars
+        "5M": 80.0,    # 16 bars
+        "15M": 210.0,  # 14 bars
+        "30M": 360.0,  # 12 bars
+    }
+    min_age_mins = bar_mins_map.get(tf_u, 720.0)  # 12 bars on 1H / 4H / default
+    if float(age_minutes) < min_age_mins:
+        return None
+
+    is_buy = str(direction or "").upper() in ("BUY", "LONG")
+    prog_r = ((mark_price - entry_price) / risk_step) if is_buy else ((entry_price - mark_price) / risk_step)
+    eff_peak_r = max(float(peak_r or 0.0), prog_r)
+    if eff_peak_r >= 0.35:
+        return None
+
+    def _valid(v):
+        try:
+            fv = float(v)
+            if fv == fv and fv > 0.0:
+                return fv
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    c_adx = _valid(adx1)
+    p_adx = _valid(adx1_prev)
+    e_adx = _valid(entry_adx)
+    if c_adx is not None:
+        fading_or_weak = (
+            c_adx < 25.0
+            or (p_adx is not None and c_adx < p_adx - 0.5)
+            or (e_adx is not None and c_adx < e_adx - 1.0)
+        )
+    else:
+        fading_or_weak = bool(is_choppy_entry)
+    if not fading_or_weak:
+        return None
+
+    desired_r = 0.05 if prog_r >= 0.15 else -0.35
+    if is_buy:
+        raw_sl = entry_price + desired_r * risk_step
+        cand_sl = min(raw_sl, mark_price * (1.0 - float(min_mark_gap_pct)))
+        if current_sl > 0 and cand_sl <= current_sl * 1.0010:
+            return None
+        return cand_sl
+
+    raw_sl = entry_price - desired_r * risk_step
+    cand_sl = max(raw_sl, mark_price * (1.0 + float(min_mark_gap_pct)))
+    if current_sl > 0 and cand_sl >= current_sl * 0.9990:
+        return None
+    return cand_sl
