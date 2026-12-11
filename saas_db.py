@@ -398,6 +398,11 @@ class SaaSStore:
                         full_trail_peak_r REAL DEFAULT 0.0,
                         continuation_trailed INTEGER NOT NULL DEFAULT 0,
                         continuation_entry_sl REAL DEFAULT 0.0,
+                        entry_adx REAL DEFAULT 0.0,
+                        is_choppy_entry INTEGER NOT NULL DEFAULT -1,
+                        auto_be_r REAL DEFAULT -1.0,
+                        be_hit INTEGER NOT NULL DEFAULT 0,
+                        chop_be_locked INTEGER NOT NULL DEFAULT 0,
                         opened_at TEXT NOT NULL,
                         closed_at TEXT DEFAULT '',
                         updated_at TEXT NOT NULL
@@ -537,6 +542,11 @@ class SaaSStore:
                     "ALTER TABLE user_trade_states ADD COLUMN full_trail_peak_r REAL DEFAULT 0.0",
                     "ALTER TABLE user_trade_states ADD COLUMN continuation_trailed INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE user_trade_states ADD COLUMN continuation_entry_sl REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN entry_adx REAL DEFAULT 0.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN is_choppy_entry INTEGER NOT NULL DEFAULT -1",
+                    "ALTER TABLE user_trade_states ADD COLUMN auto_be_r REAL DEFAULT -1.0",
+                    "ALTER TABLE user_trade_states ADD COLUMN be_hit INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE user_trade_states ADD COLUMN chop_be_locked INTEGER NOT NULL DEFAULT 0",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
                 ):
                     try:
@@ -1371,6 +1381,11 @@ class SaaSStore:
         full_trail_peak_r: float = 0.0,
         continuation_trailed: Optional[bool] = None,
         continuation_entry_sl: float = 0.0,
+        entry_adx: float = 0.0,
+        is_choppy_entry: Optional[bool] = None,
+        auto_be_r: Optional[float] = None,
+        be_hit: Optional[bool] = None,
+        chop_be_locked: Optional[bool] = None,
     ) -> None:
         import time as _t
         now = _utc_now_iso()
@@ -1409,6 +1424,11 @@ class SaaSStore:
                     "full_trail_peak_r": 0.0,
                     "continuation_trailed": 0,
                     "continuation_entry_sl": 0.0,
+                    "entry_adx": 0.0,
+                    "is_choppy_entry": -1,
+                    "auto_be_r": -1.0,
+                    "be_hit": 0,
+                    "chop_be_locked": 0,
                     "opened_at": now,
                 })
                 merged["direction"] = direction
@@ -1453,6 +1473,16 @@ class SaaSStore:
                     merged["continuation_trailed"] = 1
                 if float(continuation_entry_sl or 0) > 0:
                     merged["continuation_entry_sl"] = float(continuation_entry_sl)
+                if float(entry_adx or 0) > 0:
+                    merged["entry_adx"] = float(entry_adx)
+                if is_choppy_entry is not None:
+                    merged["is_choppy_entry"] = 1 if is_choppy_entry else 0
+                if auto_be_r is not None and float(auto_be_r) >= 0.0:
+                    merged["auto_be_r"] = float(auto_be_r)
+                if be_hit is not None:
+                    merged["be_hit"] = 1 if be_hit else 0
+                if chop_be_locked is not None:
+                    merged["chop_be_locked"] = 1 if chop_be_locked else 0
                 merged["updated_at"] = now
                 cache_ttl = 300.0 if self._batch_depth > 0 else 5.0
                 self._active_trade_cache[cache_key] = (now_m + cache_ttl, merged)
@@ -1482,6 +1512,11 @@ class SaaSStore:
                 full_trail_peak_r=full_trail_peak_r,
                 continuation_trailed=continuation_trailed,
                 continuation_entry_sl=continuation_entry_sl,
+                entry_adx=entry_adx,
+                is_choppy_entry=is_choppy_entry,
+                auto_be_r=auto_be_r,
+                be_hit=be_hit,
+                chop_be_locked=chop_be_locked,
                 _now_ts=now,
             )
             if self._batch_depth > 0:
@@ -1517,6 +1552,11 @@ class SaaSStore:
         full_trail_peak_r: float = 0.0,
         continuation_trailed: Optional[bool] = None,
         continuation_entry_sl: float = 0.0,
+        entry_adx: float = 0.0,
+        is_choppy_entry: Optional[bool] = None,
+        auto_be_r: Optional[float] = None,
+        be_hit: Optional[bool] = None,
+        chop_be_locked: Optional[bool] = None,
         _now_ts: Optional[str] = None,
     ) -> None:
         now = _now_ts or _utc_now_iso()
@@ -1524,6 +1564,10 @@ class SaaSStore:
         ft_mode_i = -1 if full_trail_mode is None else (1 if full_trail_mode else 0)
         ft_arm_i = -1 if full_trail_armed is None else (1 if full_trail_armed else 0)
         cont_tr_i = 1 if continuation_trailed else 0
+        chop_i = -1 if is_choppy_entry is None else (1 if is_choppy_entry else 0)
+        auto_be_f = -1.0 if auto_be_r is None else float(auto_be_r)
+        be_hit_i = -1 if be_hit is None else (1 if be_hit else 0)
+        chop_lock_i = -1 if chop_be_locked is None else (1 if chop_be_locked else 0)
         existing = conn.execute(
             "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
             (int(account_id), sym),
@@ -1553,6 +1597,11 @@ class SaaSStore:
                         full_trail_peak_r = CASE WHEN ? > full_trail_peak_r THEN ? ELSE full_trail_peak_r END,
                         continuation_trailed = CASE WHEN ? = 1 THEN 1 ELSE continuation_trailed END,
                         continuation_entry_sl = CASE WHEN ? > 0 THEN ? ELSE continuation_entry_sl END,
+                        entry_adx = CASE WHEN ? > 0 THEN ? ELSE entry_adx END,
+                        is_choppy_entry = CASE WHEN ? >= 0 THEN ? ELSE is_choppy_entry END,
+                        auto_be_r = CASE WHEN ? >= 0.0 THEN ? ELSE auto_be_r END,
+                        be_hit = CASE WHEN ? >= 0 THEN ? ELSE be_hit END,
+                        chop_be_locked = CASE WHEN ? >= 0 THEN ? ELSE chop_be_locked END,
                         closed_at = CASE WHEN ? != '' THEN ? ELSE closed_at END,
                         updated_at = ?
                     WHERE id = ?
@@ -1595,6 +1644,16 @@ class SaaSStore:
                         cont_tr_i,
                         float(continuation_entry_sl or 0),
                         float(continuation_entry_sl or 0),
+                        float(entry_adx or 0),
+                        float(entry_adx or 0),
+                        chop_i,
+                        chop_i,
+                        auto_be_f,
+                        auto_be_f,
+                        be_hit_i,
+                        be_hit_i,
+                        chop_lock_i,
+                        chop_lock_i,
                         closed_at,
                         closed_at,
                         now,
@@ -1610,9 +1669,10 @@ class SaaSStore:
                     quantity, realized_pnl_inr, target_r, full_trail_mode,
                     trail_trigger_r, trail_lock_r, trail_gap_r, full_trail_armed,
                     full_trail_peak_r, continuation_trailed, continuation_entry_sl,
+                    entry_adx, is_choppy_entry, auto_be_r, be_hit, chop_be_locked,
                     opened_at, closed_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(user_id),
@@ -1639,6 +1699,11 @@ class SaaSStore:
                     float(full_trail_peak_r or 0),
                     cont_tr_i,
                     float(continuation_entry_sl or 0),
+                    float(entry_adx or 0),
+                    chop_i,
+                    auto_be_f,
+                    1 if be_hit else 0,
+                    1 if chop_be_locked else 0,
                     now,
                     closed_at,
                     now,

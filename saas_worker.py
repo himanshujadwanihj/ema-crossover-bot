@@ -71,7 +71,7 @@ class SignalFanoutWorker:
 
     async def _saas_shield_loop(self, session: aiohttp.ClientSession) -> None:
         """Runs SL/TP trailing, Auto-BE, bracket heal, and 30m sweeper for DB SaaS customer bots in SAAS_WEB_ONLY mode."""
-        interval = max(5, int(os.getenv("SAAS_SHIELD_INTERVAL_SECONDS", "12")))
+        interval = max(5, int(os.getenv("SAAS_SHIELD_INTERVAL_SECONDS", "6")))
         while self._running:
             try:
                 from executor import executor
@@ -878,6 +878,7 @@ async def dispatch_candidate_batch(
                     trail_trigger_r=float(cand.get("trail_trigger_r") or 1.25),
                     trail_lock_r=float(cand.get("trail_lock_r") or 1.02),
                     trail_gap_r=float(cand.get("trail_gap_r") or 0.0),
+                    auto_be_r=cand.get("auto_be_r"),
                 )
             except Exception as e_exec:
                 logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)

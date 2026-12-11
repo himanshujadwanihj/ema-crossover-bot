@@ -656,6 +656,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
         self._full_trail_peak_cache = {}
+        self._last_placed_sl = {}
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
         self._session_active_symbols = {}  # symbol -> added_timestamp (strict in-memory active slot shield)
         self._pending_entry_orders = {}  # symbol -> {clientOrderId, placed_at, orderId, price, side, qty}
@@ -707,6 +708,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
+        self._last_placed_sl.pop(clean_sym, None)
         for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
@@ -756,7 +758,7 @@ class SharkExchangeExecutor:
                     imp_r = round(abs(tp1_px - e_px) / r_u, 2) if (r_u > 0 and tp1_px > 0) else 0.0
                     stored_tr = float(row.get("target_r") or 0.0)
                     eff_tr = stored_tr if stored_tr > 0 else (imp_r if imp_r > 0 else 5.0)
-                    return {
+                    st_entry_dict = {
                         "entry": e_px,
                         "entry_price": e_px,
                         "initial_sl": isl_px,
@@ -777,9 +779,18 @@ class SharkExchangeExecutor:
                         "full_trail_peak_r": float(row.get("full_trail_peak_r") or 0.0),
                         "continuation_trailed": bool(row.get("continuation_trailed")),
                         "continuation_entry_sl": float(row.get("continuation_entry_sl") or 0.0),
+                        "be_hit": bool(row.get("be_hit")),
+                        "chop_be_locked": bool(row.get("chop_be_locked")),
                         "shark_order_placed": True,
                         "limit_placed_at": row.get("opened_at") or "",
                     }
+                    if float(row.get("entry_adx") or 0.0) > 0:
+                        st_entry_dict["entry_adx"] = float(row.get("entry_adx"))
+                    if row.get("is_choppy_entry") in (0, 1):
+                        st_entry_dict["is_choppy_entry"] = bool(int(row.get("is_choppy_entry")))
+                    if row.get("auto_be_r") is not None and float(row.get("auto_be_r")) >= 0.0:
+                        st_entry_dict["auto_be_r"] = float(row.get("auto_be_r"))
+                    return st_entry_dict
             except Exception as e:
                 logger.debug(f"Tenant state read error for {clean_sym}: {e}")
         # Only fall back to legacy global state file for unlinked/primary account
@@ -1768,6 +1779,7 @@ class SharkExchangeExecutor:
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
+        auto_be_r: float = None,
     ) -> dict:
         if not hasattr(self, "_exec_lock") or self._exec_lock is None:
             self._exec_lock = asyncio.Lock()
@@ -1784,6 +1796,7 @@ class SharkExchangeExecutor:
                 trail_trigger_r=trail_trigger_r,
                 trail_lock_r=trail_lock_r,
                 trail_gap_r=trail_gap_r,
+                auto_be_r=auto_be_r,
             )
             return res
 
@@ -1808,6 +1821,7 @@ class SharkExchangeExecutor:
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
+        auto_be_r: float = None,
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -2090,6 +2104,9 @@ class SharkExchangeExecutor:
                 trail_trigger_r=float(trail_trigger_r or 1.25),
                 trail_lock_r=float(trail_lock_r or 1.02),
                 trail_gap_r=float(trail_gap_r or 0.0),
+                entry_adx=float(adx or 0.0),
+                is_choppy_entry=is_choppy,
+                auto_be_r=float(auto_be_r) if auto_be_r is not None else None,
             )
             self._audit(
                 "entry",
@@ -2581,6 +2598,7 @@ class SharkExchangeExecutor:
         if not self.is_configured() or not session:
             return False
 
+        self._last_placed_sl.pop(clean_sym, None)
         try:
             # 1 & 2. Fetch open orders and open position concurrently in 1 RTT
             open_orders, pos = await asyncio.gather(
@@ -2659,6 +2677,7 @@ class SharkExchangeExecutor:
 
             if status in (200, 201):
                 self._orders_cache = (0.0, None)
+                self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                 logger.info(f"Placed trailed SL for {clean_sym} at {sl_payload['stopLossPrice']}.")
                 return True
 
@@ -2675,6 +2694,7 @@ class SharkExchangeExecutor:
                 )
                 if status2 in (200, 201):
                     self._orders_cache = (0.0, None)
+                    self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                     logger.info(f"Placed fallback SL for {clean_sym} at {sl_payload['stopLossPrice']} (0.3% buffer).")
                     return True
                 else:
@@ -2729,6 +2749,7 @@ class SharkExchangeExecutor:
         if not self.is_configured() or not session:
             return False
 
+        self._last_placed_sl.pop(clean_sym, None)
         try:
             # 1. Fetch current open orders to locate existing TP order(s)
             open_orders = await self.get_open_orders(session, symbol=clean_sym)
@@ -3230,7 +3251,13 @@ class SharkExchangeExecutor:
         updates = dict(state_updates)
         updates["cur_sl"] = be_sl
         if self.account_id is not None:
-            self._persist_account_trade_state(sym, direction, "open", cur_sl=be_sl, quantity=pos_qty_abs)
+            self._persist_account_trade_state(
+                sym, direction, "open",
+                cur_sl=be_sl,
+                quantity=pos_qty_abs,
+                be_hit=True,
+                chop_be_locked=bool(updates.get("chop_be_locked")),
+            )
         if self._can_mutate_global_state():
             from state import update_latest_shark_state
             update_latest_shark_state(sym, updates)
@@ -3589,6 +3616,16 @@ class SharkExchangeExecutor:
                         tp1 = state_entry.get("tp1")
                         tp2 = state_entry.get("tp2")
                         tp3 = state_entry.get("tp3")
+                if not tp1 and tp_orders and entry_price > 0:
+                    tp_cands = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
+                    if direction == "BUY":
+                        tp_dir_cands = [p for p in tp_cands if p > entry_price]
+                        if tp_dir_cands:
+                            tp1 = tp2 = tp3 = min(tp_dir_cands)
+                    else:
+                        tp_dir_cands = [p for p in tp_cands if p < entry_price]
+                        if tp_dir_cands:
+                            tp1 = tp2 = tp3 = max(tp_dir_cands)
 
                 live_sl_order_p = _order_sl_price(sl_orders[0]) if sl_orders else 0
                 orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
@@ -3653,10 +3690,14 @@ class SharkExchangeExecutor:
                         )
                         from market_cache import get_symbol_1h_adx_snapshot
                         adx1_ft_cur, adx1_ft_prev = get_symbol_1h_adx_snapshot(sym)
-                        chop_ft = is_choppy_adx_regime(
-                            adx1=adx1_ft_cur,
-                            adx1_prev=adx1_ft_prev,
-                            entry_adx=(state_entry or {}).get("entry_adx"),
+                        chop_ft = (
+                            bool(state_entry["is_choppy_entry"])
+                            if (adx1_ft_cur is None and state_entry and state_entry.get("is_choppy_entry") is not None)
+                            else is_choppy_adx_regime(
+                                adx1=adx1_ft_cur,
+                                adx1_prev=adx1_ft_prev,
+                                entry_adx=(state_entry or {}).get("entry_adx"),
+                            )
                         )
                         trig_r_ft = float((state_entry or {}).get("trail_trigger_r") or FULL_TRAIL_DEFAULT_TRIGGER_R)
                         lock_r_ft = float((state_entry or {}).get("trail_lock_r") or FULL_TRAIL_DEFAULT_LOCK_R)
@@ -3695,7 +3736,7 @@ class SharkExchangeExecutor:
                         )
                         if new_peak_ft > self._full_trail_peak_cache.get(sym, 0.0):
                             self._full_trail_peak_cache[sym] = new_peak_ft
-                        if armed_now_ft and (not was_armed_ft or new_peak_ft >= prev_peak_ft + 0.15):
+                        if was_armed_ft and new_peak_ft >= prev_peak_ft + 0.15:
                             if self.account_id is not None:
                                 self._persist_account_trade_state(
                                     sym, direction, "open",
@@ -3710,54 +3751,56 @@ class SharkExchangeExecutor:
                                     "full_trail_peak_r": round(new_peak_ft, 3),
                                 })
                             if state_entry is not None and st_dir_ft:
-                                state_entry["full_trail_armed"] = True
                                 state_entry["full_trail_peak_r"] = round(new_peak_ft, 3)
 
                         if cand_ft_sl is not None and (time.time() - self._tp_sl_heal_lock.get(sym + "_full_trail", 0) >= 12):
                             clean_ft_sl = round_price(sym, cand_ft_sl)
                             if await self.modify_stop_loss(session, sym, direction, clean_ft_sl, pos_qty_abs, is_trailed=True):
+                                actual_ft_sl = float(self._last_placed_sl.get(sym) or clean_ft_sl)
                                 full_trail_locked_this_tick = True
                                 self._tp_sl_heal_lock[sym + "_full_trail"] = time.time()
                                 self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
-                                live_sl_order_p = clean_ft_sl
+                                live_sl_order_p = actual_ft_sl
                                 if self.account_id is not None:
                                     self._persist_account_trade_state(
                                         sym, direction, "open",
-                                        cur_sl=clean_ft_sl,
+                                        cur_sl=actual_ft_sl,
                                         quantity=pos_qty_abs,
                                         full_trail_mode=True,
                                         full_trail_armed=True,
                                         full_trail_peak_r=round(new_peak_ft, 3),
+                                        be_hit=True,
                                     )
                                 if self._can_mutate_global_state():
                                     from state import update_latest_shark_state
                                     update_latest_shark_state(sym, {
-                                        "cur_sl": clean_ft_sl,
+                                        "cur_sl": actual_ft_sl,
                                         "be_hit": True,
                                         "be_hit_time_shield": True,
                                         "full_trail_armed": True,
                                         "full_trail_peak_r": round(new_peak_ft, 3),
                                     })
                                 if state_entry is not None and st_dir_ft:
-                                    state_entry["cur_sl"] = clean_ft_sl
+                                    state_entry["cur_sl"] = actual_ft_sl
                                     state_entry["be_hit"] = True
                                     state_entry["full_trail_armed"] = True
-                                sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": clean_ft_sl, "quantity": pos_qty_abs}]
-                                locked_r_now = ((clean_ft_sl - entry_price) if direction == "BUY" else (entry_price - clean_ft_sl)) / be_risk_step
+                                    state_entry["full_trail_peak_r"] = round(new_peak_ft, 3)
+                                sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_ft_sl, "quantity": pos_qty_abs}]
+                                locked_r_now = ((actual_ft_sl - entry_price) if direction == "BUY" else (entry_price - actual_ft_sl)) / be_risk_step
                                 ft_title = (
                                     f"🎯 <b>1:1+ TRAIL ARMED (+{locked_r_now:.2f}R BOOKED)</b>"
                                     if not was_armed_ft
                                     else f"📈 <b>1:1+ RUNNER SL TRAILED (+{locked_r_now:.2f}R LOCKED)</b>"
                                 )
-                                logger.info(f"📈 {sym} [{direction}] 1:1+ Trail SL -> {clean_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R, Gap=-{gap_r_ft:g}R)")
+                                logger.info(f"📈 {sym} [{direction}] 1:1+ Trail SL -> {actual_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R, Gap=-{gap_r_ft:g}R)")
                                 if (not was_armed_ft) or (new_peak_ft >= prev_peak_ft + 0.25):
                                     await self.send_alert(
                                         f"{ft_title}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                         f"<b>Asset:</b> {sym} [{direction}]\n"
                                         f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Peak:</b> +{new_peak_ft:.2f}R\n"
-                                        f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
+                                        f"<b>SL Locked At:</b> <code>{format_price(actual_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
                                     )
-                        elif armed_now_ft and self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                        elif was_armed_ft and self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
                             full_trail_locked_this_tick = True
                     except Exception as e_ft:
                         logger.warning(f"Full-trail step SL error for {sym}: {e_ft}")
@@ -3777,7 +3820,11 @@ class SharkExchangeExecutor:
                         target_r_be = _resolve_target_r(state_entry)
                         adx1_cur, adx1_prev = get_symbol_1h_adx_snapshot(sym)
                         entry_adx_val = (state_entry or {}).get("entry_adx")
-                        choppy_regime = is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=entry_adx_val)
+                        choppy_regime = (
+                            bool(state_entry["is_choppy_entry"])
+                            if (adx1_cur is None and state_entry and state_entry.get("is_choppy_entry") is not None)
+                            else is_choppy_adx_regime(adx1=adx1_cur, adx1_prev=adx1_prev, entry_adx=entry_adx_val)
+                        )
                         auto_be_r, be_buf_pct = resolve_regime_auto_be_params(
                             target_r=target_r_be,
                             is_choppy=choppy_regime,
@@ -3912,6 +3959,8 @@ class SharkExchangeExecutor:
 
                 # Active Trade TP1 Target Resolution (2.2R for Squeeze/Runaway/RangeBreak, 1.5R standard — 100% Unified Exit)
                 target_r = _resolve_target_r(state_entry)
+                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not state_entry or not float(state_entry.get("target_r") or 0.0)):
+                    target_r = round(implied_tp_r_ft, 2)
                 if not tp1:
                     if direction == "BUY":
                         tp1 = round_price(sym, entry_price + target_r * risk_step)
@@ -4170,6 +4219,8 @@ class SharkExchangeExecutor:
                 target_r = 1.5
                 if st_heal:
                     target_r = _resolve_target_r(st_heal)
+                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
+                    target_r = round(implied_tp_r_ft, 2)
 
                 if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
                     valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
@@ -5117,6 +5168,7 @@ class MultiAccountExecutor:
         trail_trigger_r: float = None,
         trail_lock_r: float = None,
         trail_gap_r: float = None,
+        auto_be_r: float = None,
     ) -> dict:
         """
         Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
@@ -5161,6 +5213,7 @@ class MultiAccountExecutor:
                     trail_trigger_r=trail_trigger_r,
                     trail_lock_r=trail_lock_r,
                     trail_gap_r=trail_gap_r,
+                    auto_be_r=auto_be_r,
                 )
 
         tasks = [_run_acc(acc) for acc in configured_accs]

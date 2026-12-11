@@ -5720,13 +5720,186 @@ class TestBillingReceiptsAndDelivery(unittest.IsolatedAsyncioTestCase):
                     mock_pw_tx.assert_awaited_once()
 
                 portal_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "portal.html")
-                portal_html = open(portal_path, "r", encoding="utf-8").read()
+                with open(portal_path, "r", encoding="utf-8") as pf:
+                    portal_html = pf.read()
                 self.assertIn("/api/billing/receipts", portal_html)
                 self.assertIn("openReceiptByRef", portal_html)
                 self.assertIn("printCurrentReceipt", portal_html)
                 self.assertIn("@media print", portal_html)
             finally:
                 sdb._saas_db_singleton = orig_singleton
+
+
+class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
+    """Regression suite for the 4 1:1+ trailing and SaaS state fixes."""
+
+    async def test_full_trail_arming_regime_persistence_missing_state_tp_and_3011_fallback(self):
+        import tempfile
+        from unittest.mock import AsyncMock, patch
+        import executor as ex_mod
+        import market_cache as mc
+        import saas_db as sdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = sdb.SaaSStore(db_path=os.path.join(tmp, "trail_fixes.db"))
+            orig_singleton = sdb._saas_db_singleton
+            sdb._saas_db_singleton = store
+            orig_mc = mc.MARKET_CACHE
+            try:
+                user = store.create_user("trail@test.io", "Pass123!@", full_name="Trail User", default_plan="autotrade_monthly", trial_days=30)
+                acc = store.upsert_exchange_account(user["id"], api_key="k_trail_123456", api_secret="s_trail_123456", label="TrailAcc")
+                ex = ex_mod.SharkExchangeExecutor(
+                    name="TrailAcc",
+                    api_key="k_trail_123456",
+                    api_secret="s_trail_123456",
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                )
+                sess = AsyncMock()
+                ex.send_alert = AsyncMock()
+
+                # Fix #1: Failed modify_stop_loss must NEVER mark full_trail_armed=True
+                store.upsert_trade_state(
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                    symbol="SOLUSDT",
+                    direction="BUY",
+                    status="open",
+                    entry_price=100.0,
+                    initial_sl=98.0,
+                    cur_sl=98.0,
+                    tp1=110.0,
+                    tp2=110.0,
+                    quantity=2.0,
+                    target_r=5.0,
+                    full_trail_mode=True,
+                    trail_trigger_r=1.25,
+                    trail_lock_r=1.02,
+                    entry_adx=29.0,
+                    is_choppy_entry=False,
+                )
+
+                pos_sol = [{"symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": 100.0, "quantity": 2.0, "markPrice": 102.6, "positionId": "pos_sol_1"}]
+                ord_sol = [
+                    {"symbol": "SOLUSDT", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 2.0, "curMarketPrice": 102.6, "orderId": "sl1"},
+                    {"symbol": "SOLUSDT", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "SELL", "price": 110.0, "quantity": 2.0, "orderId": "tp1"},
+                ]
+                with patch.object(mc, "MARKET_CACHE", {}), \
+                     patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.6)), \
+                     patch.object(ex, "get_open_positions", AsyncMock(return_value=pos_sol)), \
+                     patch.object(ex, "get_open_orders", AsyncMock(return_value=ord_sol)), \
+                     patch.object(ex, "modify_stop_loss", AsyncMock(return_value=False)) as mock_fail_mod:
+                    await ex.sync_and_manage_live_orders(sess)
+                    self.assertGreaterEqual(mock_fail_mod.await_count, 1)
+                    self.assertGreaterEqual(float(mock_fail_mod.await_args_list[0].args[3]), 102.04)
+
+                st_after_fail = store.get_active_trade_state(acc["id"], "SOLUSDT")
+                self.assertEqual(st_after_fail["full_trail_armed"], 0)
+                self.assertAlmostEqual(float(st_after_fail["cur_sl"]), 98.0, delta=0.01)
+
+                # Fix #4: Error 3011 fallback SL records actual placed fallback_sl into cur_sl
+                ex2 = ex_mod.SharkExchangeExecutor(
+                    name="TrailAcc",
+                    api_key="k_trail_123456",
+                    api_secret="s_trail_123456",
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                )
+                ex2.send_alert = AsyncMock()
+                calls_3011 = {"n": 0}
+
+                async def _mock_post_3011(s, sym, payload, raw_sl=0.0, raw_qty=0.0, **kw):
+                    calls_3011["n"] += 1
+                    if calls_3011["n"] == 1:
+                        return 400, {"error": "3011", "message": "activated instantly"}, False, {}
+                    return 200, {"orderId": "sl_fb_3011"}, True, {"orderId": "sl_fb_3011"}
+
+                with patch.object(mc, "MARKET_CACHE", {}), \
+                     patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.8)), \
+                     patch.object(ex2, "get_open_positions", AsyncMock(return_value=pos_sol)), \
+                     patch.object(ex2, "get_open_orders", AsyncMock(return_value=ord_sol)), \
+                     patch.object(ex2, "get_open_position", AsyncMock(return_value=pos_sol[0])), \
+                     patch.object(ex2, "shark_delete", AsyncMock(return_value=(200, {}))), \
+                     patch.object(ex2, "_post_order_with_precision_heal", side_effect=_mock_post_3011):
+                    await ex2.sync_and_manage_live_orders(sess)
+
+                st_after_fb = store.get_active_trade_state(acc["id"], "SOLUSDT")
+                self.assertEqual(st_after_fb["full_trail_armed"], 1)
+                expected_fb = ex_mod.round_price("SOLUSDT", ex_mod.round_price("SOLUSDT", 102.04) * 0.997)
+                self.assertAlmostEqual(float(st_after_fb["cur_sl"]), float(expected_fb), delta=0.05)
+
+                # Fix #2: Choppy regime persisted in SaaS DB works with empty MARKET_CACHE (+0.75R triggers Cash-Lock, Trending +0.85R would not!)
+                store.upsert_trade_state(
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                    symbol="AVAXUSDT",
+                    direction="BUY",
+                    status="open",
+                    entry_price=100.0,
+                    initial_sl=98.0,
+                    cur_sl=98.0,
+                    tp1=110.0,
+                    tp2=110.0,
+                    quantity=2.0,
+                    target_r=5.0,
+                    full_trail_mode=True,
+                    entry_adx=20.5,
+                    is_choppy_entry=True,
+                )
+                ex3 = ex_mod.SharkExchangeExecutor(
+                    name="TrailAcc",
+                    api_key="k_trail_123456",
+                    api_secret="s_trail_123456",
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                )
+                ex3.send_alert = AsyncMock()
+                pos_avax = [{"symbol": "AVAXUSDT", "positionType": "LONG", "entryPrice": 100.0, "quantity": 2.0, "markPrice": 101.56, "positionId": "pos_avax_1"}]
+                ord_avax = [
+                    {"symbol": "AVAXUSDT", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 2.0, "curMarketPrice": 101.56, "orderId": "sl_avax"},
+                    {"symbol": "AVAXUSDT", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "SELL", "price": 110.0, "quantity": 2.0, "orderId": "tp_avax"},
+                ]
+                with patch.object(mc, "MARKET_CACHE", {}), \
+                     patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=101.56)), \
+                     patch.object(ex3, "get_open_positions", AsyncMock(return_value=pos_avax)), \
+                     patch.object(ex3, "get_open_orders", AsyncMock(return_value=ord_avax)), \
+                     patch.object(ex3, "modify_stop_loss", AsyncMock(return_value=True)) as mock_be_chop:
+                    await ex3.sync_and_manage_live_orders(sess)
+                    mock_be_chop.assert_awaited_once()
+                    # Chop Cash-Lock locks +0.22% (100.22)
+                    self.assertAlmostEqual(float(mock_be_chop.call_args.args[3]), 100.22, delta=0.01)
+
+                st_avax = store.get_active_trade_state(acc["id"], "AVAXUSDT")
+                self.assertEqual(st_avax["be_hit"], 1)
+                self.assertEqual(st_avax["chop_be_locked"], 1)
+
+                # Fix #3: Missing state row on exchange 5.0R trade does NOT downgrade TP to 1.5R and still trails 1:1+
+                ex_empty = ex_mod.SharkExchangeExecutor(
+                    name="TrailAcc",
+                    api_key="k_trail_123456",
+                    api_secret="s_trail_123456",
+                    user_id=user["id"],
+                    account_id=acc["id"],
+                )
+                ex_empty.send_alert = AsyncMock()
+                pos_link = [{"symbol": "LINKUSDT", "positionType": "LONG", "entryPrice": 100.0, "quantity": 2.0, "markPrice": 102.7, "positionId": "pos_link_1"}]
+                ord_link = [
+                    {"symbol": "LINKUSDT", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 2.0, "curMarketPrice": 102.7, "orderId": "sl_link"},
+                    {"symbol": "LINKUSDT", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "SELL", "price": 110.0, "quantity": 2.0, "orderId": "tp_link"},
+                ]
+                with patch.object(mc, "MARKET_CACHE", {}), \
+                     patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.7)), \
+                     patch.object(ex_empty, "get_open_positions", AsyncMock(return_value=pos_link)), \
+                     patch.object(ex_empty, "get_open_orders", AsyncMock(return_value=ord_link)), \
+                     patch.object(ex_empty, "place_tp_limits", AsyncMock()) as mock_realign_never, \
+                     patch.object(ex_empty, "modify_stop_loss", AsyncMock(return_value=True)) as mock_ft_missing_st:
+                    await ex_empty.sync_and_manage_live_orders(sess)
+                    mock_realign_never.assert_not_awaited()
+                    mock_ft_missing_st.assert_awaited_once()
+                    self.assertGreaterEqual(float(mock_ft_missing_st.call_args.args[3]), 102.04)
+            finally:
+                sdb._saas_db_singleton = orig_singleton
+                mc.MARKET_CACHE = orig_mc
 
 
 if __name__ == "__main__":
