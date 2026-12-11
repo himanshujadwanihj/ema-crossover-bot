@@ -1569,6 +1569,7 @@ def compute_mid_profit_lock_sl(
     trigger_r: float = MID_PROFIT_LOCK_TRIGGER_R,
     lock_r: float = MID_PROFIT_LOCK_R,
     min_mark_gap_pct: float = 0.0015,
+    allow_below_entry: bool = False,
 ) -> float | None:
     """
     Smooth Step 2 Profit-Lock (+1.05R -> +0.55R) bridging Auto-BE and +1.25R 1:1+ Runner Arming.
@@ -1586,7 +1587,7 @@ def compute_mid_profit_lock_sl(
     if is_buy:
         raw_sl = entry_price + float(lock_r) * risk_step
         cand_sl = min(raw_sl, mark_price * (1.0 - float(min_mark_gap_pct)))
-        if cand_sl <= entry_price:
+        if (not allow_below_entry) and cand_sl <= entry_price:
             return None
         if current_sl > 0 and cand_sl <= current_sl * 1.0002:
             return None
@@ -1594,7 +1595,7 @@ def compute_mid_profit_lock_sl(
 
     raw_sl = entry_price - float(lock_r) * risk_step
     cand_sl = max(raw_sl, mark_price * (1.0 + float(min_mark_gap_pct)))
-    if cand_sl >= entry_price:
+    if (not allow_below_entry) and cand_sl >= entry_price:
         return None
     if current_sl > 0 and cand_sl >= current_sl * 0.9998:
         return None
@@ -1675,6 +1676,55 @@ def compute_pre_tp_stagnation_sl(
         return cand_sl
 
     raw_sl = entry_price - desired_r * risk_step
+    cand_sl = max(raw_sl, mark_price * (1.0 + float(min_mark_gap_pct)))
+    if current_sl > 0 and cand_sl >= current_sl * 0.9990:
+        return None
+    return cand_sl
+
+
+def compute_failed_breakout_early_cut_sl(
+    direction: str,
+    entry_price: float,
+    risk_step: float,
+    mark_price: float,
+    current_sl: float,
+    age_minutes: float,
+    *,
+    tf_label: str = "",
+    two_bar_below_ema26: bool = False,
+    two_bar_above_ema26: bool = False,
+    min_mark_gap_pct: float = 0.0020,
+) -> float | None:
+    """
+    Failed-Breakout Early Cut:
+    Once >= 2 entry-timeframe bars have elapsed since position open, if 2 consecutive
+    closed candles reclaim the wrong side of EMA26 while the trade is losing (-0.15R to -0.92R),
+    tightens SL from -1.0R up to -0.45R (staying min_mark_gap_pct behind mark_price).
+    """
+    if entry_price <= 0 or risk_step <= 0 or mark_price <= 0 or age_minutes <= 0:
+        return None
+    tf_u = str(tf_label or "").upper().replace("MIN", "M").strip()
+    bar_mins = {"3M": 3.0, "5M": 5.0, "15M": 15.0, "30M": 30.0, "1H": 60.0, "4H": 240.0, "1D": 1440.0}.get(tf_u, 60.0)
+    if float(age_minutes) < (2.0 * bar_mins):
+        return None
+
+    is_buy = str(direction or "").upper() in ("BUY", "LONG")
+    reclaimed_wrong = two_bar_below_ema26 if is_buy else two_bar_above_ema26
+    if not reclaimed_wrong:
+        return None
+
+    prog_r = ((mark_price - entry_price) / risk_step) if is_buy else ((entry_price - mark_price) / risk_step)
+    if prog_r >= -0.15 or prog_r <= -0.92:
+        return None
+
+    if is_buy:
+        raw_sl = entry_price - 0.45 * risk_step
+        cand_sl = min(raw_sl, mark_price * (1.0 - float(min_mark_gap_pct)))
+        if current_sl > 0 and cand_sl <= current_sl * 1.0010:
+            return None
+        return cand_sl
+
+    raw_sl = entry_price + 0.45 * risk_step
     cand_sl = max(raw_sl, mark_price * (1.0 + float(min_mark_gap_pct)))
     if current_sl > 0 and cand_sl >= current_sl * 0.9990:
         return None
