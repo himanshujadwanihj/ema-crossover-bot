@@ -4336,6 +4336,89 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             ex.modify_stop_loss.assert_awaited()
             self.assertAlmostEqual(ex.modify_stop_loss.call_args[0][3], 102.625, delta=0.02)
 
+    async def test_1r_trail_arming_guard_missing_state_tp_preservation_and_3011_fallback(self):
+        """Verifies failed SL updates never arm full_trail_armed, 5R TP survives missing state, and 3011 fallback SL syncs."""
+        from executor import round_price
+        import market_cache as mc
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex.send_alert = AsyncMock()
+        ex.close_position_market = AsyncMock(return_value=True)
+        ex.place_tp_limits = AsyncMock(return_value=True)
+
+        mem_st = {
+            "SOL/USDT|1H_EMA_CROSS_BUY|t_fail": {
+                "shark_order_placed": True,
+                "outcome": "PENDING",
+                "direction": "BUY",
+                "initial_sl": 98.0,
+                "cur_sl": 98.0,
+                "tp1": 110.0,
+                "tp2": 110.0,
+                "tp3": 110.0,
+                "target_r": 5.0,
+                "full_trail_mode": True,
+                "entry_adx": 28.0,
+            }
+        }
+        pos_open = [{"positionId": "pos_f1", "symbol": "SOLUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "102.6"}]
+        ords_open = [
+            {"symbol": "SOLUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0"},
+            {"symbol": "SOLUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "110.0", "side": "SELL", "quantity": "2.0"},
+        ]
+        ex.get_open_positions = AsyncMock(return_value=pos_open)
+        ex.get_open_orders = AsyncMock(return_value=ords_open)
+        ex.modify_stop_loss = AsyncMock(return_value=False)
+
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.6)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+            await ex.sync_and_manage_live_orders(session=MagicMock())
+            self.assertFalse(bool(mem_st["SOL/USDT|1H_EMA_CROSS_BUY|t_fail"].get("full_trail_armed")))
+
+        # 3011 fallback updates cur_sl with actual placed fallback_sl
+        ex2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex2.send_alert = AsyncMock()
+        ex2.get_open_positions = AsyncMock(return_value=pos_open)
+        ex2.get_open_orders = AsyncMock(return_value=ords_open)
+        ex2.get_open_position = AsyncMock(return_value=pos_open[0])
+        ex2.shark_delete = AsyncMock(return_value=(200, {}))
+        c3011 = {"n": 0}
+
+        async def _post_3011(s, sym, payload, raw_sl=0.0, raw_qty=0.0, **kw):
+            c3011["n"] += 1
+            if c3011["n"] == 1:
+                return 400, {"error": "3011", "message": "activated instantly"}, False, {}
+            return 200, {"orderId": "sl_fb"}, True, {"orderId": "sl_fb"}
+
+        ex2._post_order_with_precision_heal = _post_3011
+        with patch("state._load", side_effect=lambda: mem_st), \
+             patch("state._save", side_effect=lambda d: mem_st.update(d)), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.6)), \
+             patch("market_cache.get_symbol_1h_adx_snapshot", return_value=(28.5, 28.0)):
+            await ex2.sync_and_manage_live_orders(session=MagicMock())
+            expected_fb = round_price("SOLUSDT", round_price("SOLUSDT", 102.04) * 0.997)
+            self.assertAlmostEqual(float(mem_st["SOL/USDT|1H_EMA_CROSS_BUY|t_fail"]["cur_sl"]), float(expected_fb), delta=0.05)
+
+        # Missing state row preserves live 5.0R TP and keeps 1:1+ trail active
+        ex3 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex3.send_alert = AsyncMock()
+        ex3.place_tp_limits = AsyncMock()
+        ex3.modify_stop_loss = AsyncMock(return_value=True)
+        ex3.get_open_positions = AsyncMock(return_value=[{"positionId": "pos_m1", "symbol": "LINKUSDT", "positionType": "LONG", "entryPrice": "100.0", "quantity": "2.0", "markPrice": "102.7"}])
+        ex3.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "LINKUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "stopLossPrice": "98.0"},
+            {"symbol": "LINKUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "110.0", "side": "SELL", "quantity": "2.0"},
+        ])
+        with patch("state._load", return_value={}), \
+             patch("state._save"), \
+             patch.object(mc, "MARKET_CACHE", {}), \
+             patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=102.7)):
+            await ex3.sync_and_manage_live_orders(session=MagicMock())
+            ex3.place_tp_limits.assert_not_awaited()
+            ex3.modify_stop_loss.assert_awaited_once()
+            self.assertGreaterEqual(float(ex3.modify_stop_loss.call_args.args[3]), 102.04)
+
 
 if __name__ == "__main__":
     unittest.main()

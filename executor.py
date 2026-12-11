@@ -629,6 +629,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
         self._full_trail_peak_cache = {}  # symbol -> peak R reached under 1.5R Full-Trail mode
+        self._last_placed_sl = {}
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
         self._session_active_symbols = {}  # symbol -> added_timestamp (strict in-memory active slot shield)
         self._pending_entry_orders = {}  # symbol -> {clientOrderId, placed_at, orderId, price, side, qty}
@@ -670,6 +671,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache.pop(clean_sym, None)
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
+        self._last_placed_sl.pop(clean_sym, None)
         for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_continuation_trail", "_cont_entry_sl", "_full_trail"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
@@ -2329,6 +2331,7 @@ class SharkExchangeExecutor:
         if not self.is_configured() or not session:
             return False
 
+        self._last_placed_sl.pop(clean_sym, None)
         try:
             # 1. Fetch current open orders to locate existing SL order(s)
             open_orders = await self.get_open_orders(session, symbol=clean_sym)
@@ -2408,6 +2411,7 @@ class SharkExchangeExecutor:
 
             if status in (200, 201):
                 self._orders_cache = (0.0, None)
+                self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                 logger.info(f"Placed trailed SL for {clean_sym} at {sl_payload['stopLossPrice']}.")
                 return True
 
@@ -2424,6 +2428,7 @@ class SharkExchangeExecutor:
                 )
                 if status2 in (200, 201):
                     self._orders_cache = (0.0, None)
+                    self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                     logger.info(f"Placed fallback SL for {clean_sym} at {sl_payload['stopLossPrice']} (0.3% buffer).")
                     return True
                 else:
@@ -2478,6 +2483,7 @@ class SharkExchangeExecutor:
         if not self.is_configured() or not session:
             return False
 
+        self._last_placed_sl.pop(clean_sym, None)
         try:
             # 1. Fetch current open orders to locate existing TP order(s)
             open_orders = await self.get_open_orders(session, symbol=clean_sym)
@@ -3312,6 +3318,16 @@ class SharkExchangeExecutor:
                         tp1 = state_entry.get("tp1")
                         tp2 = state_entry.get("tp2")
                         tp3 = state_entry.get("tp3")
+                if not tp1 and tp_orders and entry_price > 0:
+                    tp_cands = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
+                    if direction == "BUY":
+                        tp_dir_cands = [p for p in tp_cands if p > entry_price]
+                        if tp_dir_cands:
+                            tp1 = tp2 = tp3 = min(tp_dir_cands)
+                    else:
+                        tp_dir_cands = [p for p in tp_cands if p < entry_price]
+                        if tp_dir_cands:
+                            tp1 = tp2 = tp3 = max(tp_dir_cands)
 
                 live_sl_order_p = _order_sl_price(sl_orders[0]) if sl_orders else 0
                 orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
@@ -3418,52 +3434,53 @@ class SharkExchangeExecutor:
                         )
                         if new_peak_ft > self._full_trail_peak_cache.get(sym, 0.0):
                             self._full_trail_peak_cache[sym] = new_peak_ft
-                        if armed_now_ft and (not was_armed_ft or new_peak_ft >= prev_peak_ft + 0.15) and self._can_mutate_global_state():
+                        if was_armed_ft and new_peak_ft >= prev_peak_ft + 0.15 and self._can_mutate_global_state():
                             from state import update_latest_shark_state
                             update_latest_shark_state(sym, {
                                 "full_trail_armed": True,
                                 "full_trail_peak_r": round(new_peak_ft, 3),
                             })
                             if state_entry is not None and st_dir_ft:
-                                state_entry["full_trail_armed"] = True
                                 state_entry["full_trail_peak_r"] = round(new_peak_ft, 3)
 
                         if cand_ft_sl is not None and (time.time() - self._tp_sl_heal_lock.get(sym + "_full_trail", 0) >= 12):
                             clean_ft_sl = round_price(sym, cand_ft_sl)
                             if await self.modify_stop_loss(session, sym, direction, clean_ft_sl, pos_qty_abs, is_trailed=True):
+                                actual_ft_sl = float(self._last_placed_sl.get(sym) or clean_ft_sl)
                                 full_trail_locked_this_tick = True
                                 self._tp_sl_heal_lock[sym + "_full_trail"] = time.time()
                                 self._tp_sl_heal_lock[sym + "_continuation_trail"] = time.time()
-                                live_sl_order_p = clean_ft_sl
+                                live_sl_order_p = actual_ft_sl
                                 if self._can_mutate_global_state():
                                     from state import update_latest_shark_state
                                     update_latest_shark_state(sym, {
-                                        "cur_sl": clean_ft_sl,
+                                        "cur_sl": actual_ft_sl,
                                         "be_hit": True,
                                         "be_hit_time_shield": True,
                                         "full_trail_armed": True,
                                         "full_trail_peak_r": round(new_peak_ft, 3),
                                     })
                                 if state_entry is not None and st_dir_ft:
-                                    state_entry["cur_sl"] = clean_ft_sl
+                                    state_entry["cur_sl"] = actual_ft_sl
                                     state_entry["be_hit"] = True
                                     state_entry["full_trail_armed"] = True
-                                sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": clean_ft_sl, "quantity": pos_qty_abs}]
-                                locked_r_now = ((clean_ft_sl - entry_price) if direction == "BUY" else (entry_price - clean_ft_sl)) / be_risk_step
+                                    state_entry["full_trail_peak_r"] = round(new_peak_ft, 3)
+                                sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_ft_sl, "quantity": pos_qty_abs}]
+                                locked_r_now = ((actual_ft_sl - entry_price) if direction == "BUY" else (entry_price - actual_ft_sl)) / be_risk_step
                                 ft_title = (
                                     f"🎯 <b>1:1+ TRAIL ARMED (+{locked_r_now:.2f}R BOOKED)</b>"
                                     if not was_armed_ft
                                     else f"📈 <b>1:1+ RUNNER SL TRAILED (+{locked_r_now:.2f}R LOCKED)</b>"
                                 )
-                                logger.info(f"📈 {sym} [{direction}] 1:1+ Trail SL -> {clean_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R, Gap=-{gap_r_ft:g}R)")
+                                logger.info(f"📈 {sym} [{direction}] 1:1+ Trail SL -> {actual_ft_sl} (Peak=+{new_peak_ft:.2f}R, Locked=+{locked_r_now:.2f}R, Gap=-{gap_r_ft:g}R)")
                                 if (not was_armed_ft) or (new_peak_ft >= prev_peak_ft + 0.25):
                                     await self.send_alert(
                                         f"{ft_title}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                         f"<b>Asset:</b> {sym} [{direction}]\n"
                                         f"<b>Mark Price:</b> {format_price(mark_p)} | <b>Peak:</b> +{new_peak_ft:.2f}R\n"
-                                        f"<b>SL Locked At:</b> <code>{format_price(clean_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
+                                        f"<b>SL Locked At:</b> <code>{format_price(actual_ft_sl)}</code> (-{gap_r_ft:g}R Breathing Space)"
                                     )
-                        elif armed_now_ft and self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
+                        elif was_armed_ft and self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price):
                             full_trail_locked_this_tick = True
                     except Exception as e_ft:
                         logger.warning(f"Full-trail step SL error for {sym}: {e_ft}")
@@ -3607,6 +3624,8 @@ class SharkExchangeExecutor:
 
                 # Active Trade TP1 Target Resolution (2.2R for Squeeze/Runaway/RangeBreak, 1.5R standard — 100% Unified Exit)
                 target_r = _resolve_target_r(state_entry)
+                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not state_entry or not float(state_entry.get("target_r") or 0.0)):
+                    target_r = round(implied_tp_r_ft, 2)
                 if not tp1:
                     if direction == "BUY":
                         tp1 = round_price(sym, entry_price + target_r * risk_step)
@@ -3863,6 +3882,8 @@ class SharkExchangeExecutor:
                 target_r = 1.5
                 if st_heal:
                     target_r = _resolve_target_r(st_heal)
+                if implied_tp_r_ft >= 4.0 and target_r < 4.0 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
+                    target_r = round(implied_tp_r_ft, 2)
 
                 if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
                     valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
