@@ -149,13 +149,6 @@ def get_crossover_context(df, trend):
             return (len(df) - 2) - i, row['close'], cross_time_ist
     return -1, None, None
 
-def get_full_watchlist():
-    try:
-        top_vol = get_top_pairs_by_volume(80)
-        return list(dict.fromkeys(SPECIAL_LIST + WATCHLIST + top_vol))
-    except Exception:
-        return list(dict.fromkeys(SPECIAL_LIST + WATCHLIST))
-
 async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, active_btc_pos_dir: str = None) -> bool:
     if not tf_data: return False
 

@@ -275,37 +275,6 @@ def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
     return False
 
 
-def has_active_opposite_trade(symbol: str, signal: str) -> bool:
-    """
-    Returns True ONLY if there is an OPEN (PENDING = not yet hit TP or SL) trade
-    in the OPPOSITE direction for the same coin.
-    
-    Logic:
-    - LONG is ACTIVE → block SHORT for same coin
-    - LONG hit SL    → allow SHORT (trade is closed, fair game)
-    - LONG hit TP    → allow SHORT (trade is closed, fair game)
-    """
-    state = _load()
-    opposite_signal = "SELL" if signal == "BUY" else "BUY"
-    
-    for key, val in state.items():
-        if not isinstance(val, dict):
-            continue
-        parts = key.split("|")
-        if len(parts) < 3:
-            continue
-        key_symbol = parts[0]
-        key_signal = parts[2]
-        outcome = val.get("outcome", "PENDING")
-        
-        if key_symbol != symbol:
-            continue
-        
-        # Only block if the OPPOSITE trade is still actively PENDING (not closed)
-        if key_signal == opposite_signal and outcome == "PENDING":
-            return True
-    
-    return False
 def _symbol_matches_key(key: str, clean_sym: str, shark_sym: str) -> bool:
     raw_coin = key.split("|")[0]
     return to_shark_symbol(raw_coin) == shark_sym or clean_contract_symbol(raw_coin) == clean_sym
@@ -547,12 +516,6 @@ def clear_all_pending_backlogs() -> int:
         logger.info(f"🧹 STATE CLEANUP: Purged {count} old paper backlogs. Preserved {preserved} live Shark trade(s).")
     return count
 
-def get_scoreboard() -> tuple:
-    return 0, 0, 0
-
-def get_scoreboard_str() -> str:
-    return ""
-
 
 def _parse_iso_dt(dt_str: str):
     if not dt_str or not isinstance(dt_str, str): return None
@@ -565,10 +528,6 @@ def _parse_iso_dt(dt_str: str):
     except Exception:
         return None
 
-def purge_stale_pending_trades(max_hours: float = 24.0) -> int:
-    """Never force expire pending trades automatically; preserved until TP or SL hit."""
-    return 0
-
 def clear_all_cooldowns() -> int:
     state = _load()
     keys_to_del = [k for k in state.keys() if k.startswith("COOLDOWN|")]
@@ -578,14 +537,6 @@ def clear_all_cooldowns() -> int:
         _save(state)
         logger.info(f"Cleared {len(keys_to_del)} per-coin cooldown entries for a fresh scan.")
     return len(keys_to_del)
-
-def purge_all_state_fresh() -> None:
-    logger.info("STATE RESET BLOCKED: Historical trades and win/loss records are permanently protected.")
-
-def purge_old_entries(days: int = 3650) -> None:
-    """Permanent preservation: never delete historical entries so win/loss stats are never lost."""
-    return
-
 
 
 def get_all_signals() -> list:
@@ -613,34 +564,6 @@ def get_all_signals() -> list:
             pass
     signals.sort(key=lambda x: x["sent_at"], reverse=True)
     return signals
-
-
-
-# ─── PENDING RETEST TRACKER (58% WIN RATE CONFIRMATION ENGINE) ─────────────
-
-def set_pending_retest(symbol: str, data: dict) -> None:
-    state = _load()
-    if "_pending_retests" not in state:
-        state["_pending_retests"] = {}
-    state["_pending_retests"][symbol] = data
-    _save(state)
-
-def get_pending_retest(symbol: str) -> dict:
-    state = _load()
-    pending = state.get("_pending_retests", {})
-    return pending.get(symbol)
-
-def remove_pending_retest(symbol: str) -> None:
-    state = _load()
-    pending = state.get("_pending_retests", {})
-    if symbol in pending:
-        del pending[symbol]
-        state["_pending_retests"] = pending
-        _save(state)
-
-def get_all_pending_retests() -> dict:
-    state = _load()
-    return state.get("_pending_retests", {})
 
 
 # ── PRE-SQUEEZE RADAR STATE TRACKER ──
@@ -763,17 +686,6 @@ def mark_radar_triggered(symbol: str) -> None:
     if sym in radars:
         radars[sym]["status"] = "TRIGGERED"
         radars[sym]["triggered_at"] = datetime.now(timezone.utc).isoformat()
-        _save(state)
-
-def mark_radar_failed(symbol: str, reason: str) -> None:
-    """Marks an active radar as FAILED when a breakout attempt fails, rejects, or wicks back."""
-    state = _load()
-    radars = state.get("ACTIVE_RADARS", {})
-    sym = symbol.upper()
-    if sym in radars:
-        radars[sym]["status"] = "FAILED"
-        radars[sym]["failed_at"] = datetime.now(timezone.utc).isoformat()
-        radars[sym]["fail_reason"] = reason
         _save(state)
 
 def mark_radar_invalidated(symbol: str, reason: str) -> None:
@@ -1081,16 +993,4 @@ def set_last_inactivity_notice_ts(ts: float = None) -> None:
     """Persists timestamp of last market inactivity broadcast across restarts."""
     state = _load()
     state["_LAST_INACTIVITY_NOTICE_TS"] = float(ts if ts is not None else time.time())
-    _save(state)
-
-
-def resume_trading_manually() -> None:
-    """Manually unpauses circuit breaker if desired."""
-    state = _load()
-    cb = get_circuit_breaker_status()
-    cb["paused_until"] = 0.0
-    cb["pause_reason"] = "Manual Resume"
-    cb["consecutive_sl_count"] = 0
-    cb["daily_sl_offset"] = int(cb.get("total_sl_today", 0) or 0)
-    state["_CIRCUIT_BREAKER_STATE"] = cb
     _save(state)
