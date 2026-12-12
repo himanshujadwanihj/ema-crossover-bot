@@ -195,22 +195,6 @@ def is_us_stock_token(symbol: str) -> bool:
     return False
 
 
-def get_stop_limit_execution_price(symbol: str, side: str, stop_price: float) -> float:
-    """
-    Calculates guaranteed execution price with slippage buffer for STOP_LIMIT orders:
-    - LONG (SELL exit): limit price is 0.20% BELOW trigger price so SELL order fills instantly on market dip.
-    - SHORT (BUY exit): limit price is 0.20% ABOVE trigger price so BUY order fills instantly on market pump.
-    Ensures STRICT LIMIT ORDER execution (NEVER submits MARKET or STOP_MARKET orders).
-    """
-    clean_sym = clean_contract_symbol(symbol)
-    buffer_pct = 0.0035  # Upgraded to 0.35% execution buffer for guaranteed fill on fast altcoin wicks
-    if side.upper() in ["SELL", "LONG"]:
-        limit_price = stop_price * (1.0 - buffer_pct)
-    else:
-        limit_price = stop_price * (1.0 + buffer_pct)
-    return round_price(clean_sym, limit_price)
-
-
 def sanitize_payload(obj):
     """
     Normalizes floats for Node.js HMAC parity:
@@ -3368,18 +3352,12 @@ class SharkExchangeExecutor:
                     prev_tp_count = current_tp_count
                     logger.info(f"TP Monitor [INIT]: {sym} seeded cleanly at {current_tp_count} TPs live.")
 
-                    # SL Protection on reboot/startup: ensure SL is moved ONLY if state explicitly recorded a TP hit
-                    if pos_qty_abs > 0 and state_entry:
-                        if state_entry.get("tp2_hit") and state_entry.get("tp1"):
-                            target_sl = float(state_entry.get("tp1"))
-                            if (direction == "BUY" and target_sl < entry_price) or (direction == "SELL" and target_sl > entry_price):
-                                logger.info(f"TP Monitor [INIT]: {sym} TP2 hit in state. Ensuring SL is at TP1 ({target_sl}) on exchange.")
-                                await self.modify_stop_loss(session, sym, direction, target_sl, pos_qty_abs, is_trailed=True)
-                        elif state_entry.get("tp1_hit"):
-                            target_sl = float(state_entry.get("initial_sl") or entry_price)
-                            if (direction == "BUY" and target_sl <= entry_price) or (direction == "SELL" and target_sl >= entry_price):
-                                logger.info(f"TP Monitor [INIT]: {sym} TP1 hit in state. Ensuring SL is at CTC ({target_sl}) on exchange.")
-                                await self.modify_stop_loss(session, sym, direction, target_sl, pos_qty_abs, is_trailed=True)
+                    # SL Protection on reboot/startup: ensure SL is moved ONLY if state explicitly recorded TP1 hit
+                    if pos_qty_abs > 0 and state_entry and state_entry.get("tp1_hit"):
+                        target_sl = float(state_entry.get("initial_sl") or entry_price)
+                        if (direction == "BUY" and target_sl <= entry_price) or (direction == "SELL" and target_sl >= entry_price):
+                            logger.info(f"TP Monitor [INIT]: {sym} TP1 hit in state. Ensuring SL is at CTC ({target_sl}) on exchange.")
+                            await self.modify_stop_loss(session, sym, direction, target_sl, pos_qty_abs, is_trailed=True)
                 else:
                     prev_tp_count = self._tp_order_count_cache[sym]
 
