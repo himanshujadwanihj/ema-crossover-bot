@@ -3190,7 +3190,7 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             "SHARK_ACC6_API_KEY": "key_6_1234567890",
             "SHARK_ACC6_API_SECRET": "sec_6_1234567890",
             "SHARK_ACC6_CHAT_ID": "6060606060",
-            "SHARK_NEW_ACCS_PROXY_URL": "http://u:p@198.23.243.226:6361",
+            "SHARK_NEW_ACCS_PROXY_URL": "http://u:p@198.51.100.10:8080",
         }
         with patch.object(cfg, "SHARK_ACC1_API_KEY", ""), patch.object(cfg, "SHARK_ACC1_API_SECRET", ""), \
              patch.object(cfg, "SHARK_ACC2_API_KEY", ""), patch.object(cfg, "SHARK_ACC2_API_SECRET", ""), \
@@ -3204,11 +3204,11 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             self.assertIsNone(accs[0]["proxy_url"])
             self.assertIsNone(accs[1]["proxy_url"])
             for idx_p in range(2, 6):
-                self.assertEqual(accs[idx_p]["proxy_url"], "http://u:p@198.23.243.226:6361")
+                self.assertEqual(accs[idx_p]["proxy_url"], "http://u:p@198.51.100.10:8080")
 
         # Verify SharkExchangeExecutor passes proxy= ONLY when proxy_url is set
         acc_direct = SharkExchangeExecutor(name="Acc1", api_key="k1_1234567890", api_secret="s1_1234567890", proxy_url=None)
-        acc_proxy = SharkExchangeExecutor(name="Acc3", api_key="k3_1234567890", api_secret="s3_1234567890", proxy_url="http://u:p@198.23.243.226:6361")
+        acc_proxy = SharkExchangeExecutor(name="Acc3", api_key="k3_1234567890", api_secret="s3_1234567890", proxy_url="http://u:p@198.51.100.10:8080")
         fake_resp = MagicMock(status=200, json=AsyncMock(return_value={}), text=AsyncMock(return_value="{}"))
         fake_cm = MagicMock(__aenter__=AsyncMock(return_value=fake_resp), __aexit__=AsyncMock(return_value=False))
         mock_sess = MagicMock(get=MagicMock(return_value=fake_cm))
@@ -3216,7 +3216,7 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
         self.assertNotIn("proxy", mock_sess.get.call_args.kwargs)
         mock_sess.get.reset_mock()
         asyncio.run(acc_proxy.shark_get(mock_sess, "/v1/positions/OPEN"))
-        self.assertEqual(mock_sess.get.call_args.kwargs.get("proxy"), "http://u:p@198.23.243.226:6361")
+        self.assertEqual(mock_sess.get.call_args.kwargs.get("proxy"), "http://u:p@198.51.100.10:8080")
 
         # Verify Telegram user context & header isolation for Account 3..6
         orig_accounts = list(executor.accounts)
