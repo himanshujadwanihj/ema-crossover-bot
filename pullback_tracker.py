@@ -506,25 +506,19 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
 
                 # Strict RSI Retest Filter (ensures healthy pullbacks, rejects falling knives)
                 if cur_rsi is not None:
-                    r_min, r_max = get_healthy_rsi_bounds(sig_type, tf_label)
-                    rsi_out = not (r_min <= cur_rsi <= r_max)
-
-                    if rsi_out:
-                        # USER DIRECTIVE: If 3★/4★ (or Option B 2★ 1H+4H Bull Long) with AI score > 77, bypass RSI filter!
-                        bypass_retest_rsi = False
-                        if (al_cnt >= 3 or is_2s_bull) and isinstance(pb_ai, dict):
-                            rsi_within_extreme_bounds = (
-                                (sig_type == "BUY" and cur_rsi <= 70.0) or
-                                (sig_type == "SELL" and cur_rsi >= 24.0)
-                            )
-                            if pb_ai.get("score", 0) > 77 and rsi_within_extreme_bounds:
-                                bypass_retest_rsi = True
-                                logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {pb_ai.get('score')}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
-                            elif pb_ai.get("score", 0) > 77 and not rsi_within_extreme_bounds:
-                                logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {pb_ai.get('score')}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
-                        if not bypass_retest_rsi:
-                            logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77 (or capped).")
-                            continue
+                    from market_cache import evaluate_rsi_and_ai_gate
+                    ai_sc = pb_ai.get("score", 0) if isinstance(pb_ai, dict) else 0
+                    rsi_ok, used_override, _rsi_reason = evaluate_rsi_and_ai_gate(
+                        sig_type, tf_label, cur_rsi, ai_score=ai_sc,
+                        allow_ai_override=bool((al_cnt >= 3 or is_2s_bull) and isinstance(pb_ai, dict)),
+                    )
+                    if not rsi_ok:
+                        if ai_sc > 77 and (al_cnt >= 3 or is_2s_bull):
+                            logger.info(f"FILTERED RETEST: {symbol} [{sig_type}] AI {ai_sc}/100 > 77 blocked by hard RSI exhaustion cap (RSI {cur_rsi:.1f}).")
+                        logger.info(f"FILTERED RETEST: {symbol} {sig_type} rejected — RSI {cur_rsi:.1f} outside healthy zone and AI score not > 77 (or capped).")
+                        continue
+                    if used_override:
+                        logger.info(f"🚀 RETEST AI OVERRIDE for {symbol} [{sig_type}]: Score {ai_sc}/100 > 77 with {al_cnt}★ (RSI {cur_rsi:.1f}). Bypassing RSI filter.")
 
                 is_special = symbol in SPECIAL_LIST
                 from config import is_btc_symbol
