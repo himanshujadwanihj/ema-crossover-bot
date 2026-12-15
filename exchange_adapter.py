@@ -209,7 +209,7 @@ def get_proxy_pool_max_per_ip() -> int:
 def get_configured_proxy_pool() -> List[Dict[str, str]]:
     """
     Parses ordered static proxy pool from SHARK_PROXY_POOL (plus primary SHARK_PROXY_URL).
-    Returns [{"ip": "198.23.243.226", "url": "http://user:pass@198.23.243.226:6361"}, ...]
+    Returns [{"ip": "198.51.100.10", "url": "http://user:pass@198.51.100.10:8080"}, ...]
     deduplicated by IP in deterministic cohort order.
     """
     raw_pool = (os.getenv("SHARK_PROXY_POOL") or "").strip()

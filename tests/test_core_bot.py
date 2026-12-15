@@ -3226,7 +3226,7 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             "SHARK_ACC6_API_KEY": "key_6_1234567890",
             "SHARK_ACC6_API_SECRET": "sec_6_1234567890",
             "SHARK_ACC6_CHAT_ID": "6060606060",
-            "SHARK_NEW_ACCS_PROXY_URL": "http://u:p@198.23.243.226:6361",
+            "SHARK_NEW_ACCS_PROXY_URL": "http://u:p@198.51.100.10:8080",
         }
         with patch.object(cfg, "SHARK_ACC1_API_KEY", ""), patch.object(cfg, "SHARK_ACC1_API_SECRET", ""), \
              patch.object(cfg, "SHARK_ACC2_API_KEY", ""), patch.object(cfg, "SHARK_ACC2_API_SECRET", ""), \
@@ -3239,7 +3239,7 @@ class TestMultiAccountWorkerSupport(unittest.TestCase):
             self.assertIsNone(accs[0]["proxy_url"])
             self.assertIsNone(accs[1]["proxy_url"])
             for idx_p in range(2, 6):
-                self.assertEqual(accs[idx_p]["proxy_url"], "http://u:p@198.23.243.226:6361")
+                self.assertEqual(accs[idx_p]["proxy_url"], "http://u:p@198.51.100.10:8080")
 
         orig_accounts = list(executor.accounts)
         try:
@@ -4709,14 +4709,14 @@ class TestRazorpayStandardCheckout(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(env_secret, portal_html)
 
                 # Verify Razorpay Orders SDK routes through configured static egress proxy
-                with patch.dict(os.environ, {"SHARK_PROXY_URL": "http://u:p@198.23.243.226:6361", "RAZORPAY_PROXY_URL": ""}), \
+                with patch.dict(os.environ, {"SHARK_PROXY_URL": "http://u:p@198.51.100.10:8080", "RAZORPAY_PROXY_URL": ""}), \
                      patch("razorpay.Client") as mock_rzp_cls:
                     mock_rzp_cls.return_value.order.create.return_value = {"id": "order_prx_1", "amount": 1000, "currency": "INR"}
                     out_prx = billing._sdk_create_order_sync(fake_key_id, fake_secret, {"amount": 1000, "currency": "INR"})
                     self.assertEqual(out_prx["id"], "order_prx_1")
                     sess_arg = mock_rzp_cls.call_args.kwargs.get("session")
                     self.assertIsNotNone(sess_arg)
-                    self.assertEqual(sess_arg.proxies.get("https"), "http://u:p@198.23.243.226:6361")
+                    self.assertEqual(sess_arg.proxies.get("https"), "http://u:p@198.51.100.10:8080")
             finally:
                 sdb._saas_db_singleton = orig_singleton
 
