@@ -2652,41 +2652,23 @@ async def main_loop():
                                 c["quality_score"] = quality_score
                                 c["analysis"] = analysis
 
-                                # Check RSI zone (canonical bounds shared with pullback_tracker & queue_alert)
-                                is_rsi_valid = True
-                                rsi_fail_reason = ""
-                                if f_rsi_val is None:
-                                    is_rsi_valid = False
-                                    rsi_fail_reason = "RSI indicator value not available"
-                                else:
-                                    from market_cache import get_healthy_rsi_bounds
-                                    r_min, r_max = get_healthy_rsi_bounds(sig, c.get("tf_label", "1H"))
-                                    if not (r_min <= f_rsi_val <= r_max):
-                                        is_rsi_valid = False
-                                        rsi_fail_reason = f"RSI {f_rsi_val:.1f} is outside healthy {sig} zone [{r_min:.1f} - {r_max:.1f}]"
-
+                                # Check RSI zone + AI>77 override (canonical gate shared with pullback_tracker)
+                                from market_cache import evaluate_rsi_and_ai_gate
+                                rsi_ok, used_ai_override, rsi_fail_reason = evaluate_rsi_and_ai_gate(
+                                    sig, c.get("tf_label", "1H"), f_rsi_val,
+                                    ai_score=quality_score, allow_ai_override=True,
+                                )
                                 is_retest = c.get("is_retest", False) or "retest" in str(c.get("cross_type", "")).lower()
-
-                                # USER DIRECTIVE:
-                                # "If AI score above 77 and RSI sign not there, still execute the trade!
-                                # 3-Star or 4-Star trade RSI sign not there but score above 77 -> execute the trade!"
-                                # Hard RSI Exhaustion Guardrails even on AI Score > 77 bypass:
-                                # Never chase overbought tops (BUY RSI > 70) or short capitulation bottoms (SELL RSI < 24).
                                 is_commodity_sym = any(x in sym_clean for x in ["XAU", "GOLD", "XAUT", "XAG", "CL", "OIL", "NATGAS"])
                                 is_strict_2star = (stars < 3 and is_2star_bull_long)
 
-                                if not is_rsi_valid:
-                                    rsi_within_extreme_bounds = (
-                                        f_rsi_val is not None
-                                        and ((sig == "BUY" and f_rsi_val <= 70.0) or (sig == "SELL" and f_rsi_val >= 24.0))
+                                if not rsi_ok:
+                                    return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 or extreme RSI exhaustion)."
+                                if used_ai_override:
+                                    logger.info(
+                                        f"🚀 AI QUALITY OVERRIDE for {sym} [{sig}]: Score {quality_score}/100 > 77 with {stars}★ Confluence! "
+                                        f"Executing trade despite RSI ({rsi_fail_reason}) per user directive."
                                     )
-                                    if quality_score > 77 and rsi_within_extreme_bounds:
-                                        logger.info(
-                                            f"🚀 AI QUALITY OVERRIDE for {sym} [{sig}]: Score {quality_score}/100 > 77 with {stars}★ Confluence! "
-                                            f"Executing trade despite RSI ({rsi_fail_reason}) per user directive."
-                                        )
-                                    else:
-                                        return False, f"{rsi_fail_reason} (AI Quality Score {quality_score}/100 or extreme RSI exhaustion)."
                                 else:
                                     # RSI is healthy!
                                     # - 2-Star (1H+4H Bull Long): strict >= 72 AI floor (+ ADX/Volume/MACD checks below)
@@ -2733,7 +2715,7 @@ async def main_loop():
                                     except Exception as e_fr:
                                         logger.debug(f"Funding rate check bypassed for {sym}: {e_fr}")
 
-                                rsi_status_lbl = "AI Score > 77 Override" if not is_rsi_valid else "RSI Healthy"
+                                rsi_status_lbl = "AI Score > 77 Override" if used_ai_override else "RSI Healthy"
                                 return True, f"Eligible ({stars}★ Confluence, {rsi_status_lbl}, Score: {quality_score}/100, Funding Clean)"
 
                             async def _eval_elig_safe(cand_item):

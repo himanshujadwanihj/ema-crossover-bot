@@ -711,6 +711,34 @@ def get_healthy_rsi_bounds(signal: str, tf_label: str = "1H", setup_kind: str = 
     return (35.0, 60.0) if is_scalp_tf else (34.0, 58.0)
 
 
+def evaluate_rsi_and_ai_gate(
+    signal: str,
+    tf_label: str,
+    rsi_val: float | None,
+    ai_score: int = 0,
+    allow_ai_override: bool = True,
+    setup_kind: str = "standard",
+) -> tuple[bool, bool, str]:
+    """
+    Canonical RSI health + AI>77 override check shared by pullback_tracker & main eligibility.
+    Returns (passed, used_ai_override, fail_reason).
+    """
+    if rsi_val is None:
+        return False, False, "RSI indicator value not available"
+    r_min, r_max = get_healthy_rsi_bounds(signal, tf_label, setup_kind=setup_kind)
+    if r_min <= rsi_val <= r_max:
+        return True, False, ""
+    sig_u = str(signal or "").upper()
+    rsi_fail_reason = f"RSI {rsi_val:.1f} is outside healthy {sig_u} zone [{r_min:.1f} - {r_max:.1f}]"
+    rsi_within_extreme = (
+        (sig_u in ("BUY", "LONG") and rsi_val <= 70.0)
+        or (sig_u in ("SELL", "SHORT") and rsi_val >= 24.0)
+    )
+    if allow_ai_override and int(ai_score or 0) > 77 and rsi_within_extreme:
+        return True, True, rsi_fail_reason
+    return False, False, rsi_fail_reason
+
+
 def normalize_timeframe_tokens(tokens: list) -> list:
     """Takes any user input list like ['1h', '1d', '4H'] and normalizes to unique valid TFs in order."""
     normalized = []
