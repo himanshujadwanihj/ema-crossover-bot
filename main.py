@@ -1192,6 +1192,7 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
                                         "is_30m_early": False,
                                         "is_special": (symbol in SPECIAL_LIST),
                                         "is_runaway_chase": True,
+                                        "force_market": True,
                                         "unique_key": unique_rc_key,
                                         "candle_ts": candle_15_ts,
                                         "rsi": rsi_15_rc,

@@ -6405,8 +6405,30 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(float(ex.modify_stop_loss.call_args.args[3]), 99.10, places=2)
             self.assertIn("SOLUSDT_failed_reclaim_done", ex._tp_sl_heal_lock)
 
-            # 3. Pre-BE BTC Sweep Tightener: +0.40R (100.80) locks -0.25R (99.50); +0.60R (101.20) locks +0.05R BE (100.10)
-            for mark_px, exp_sl in ((100.80, 99.50), (101.20, 100.10)):
+            # 3. BTC 15M Sweep Shield starts at >= +0.75R (+0.40R / +0.60R stay open with breathing room)
+            for mark_px in (100.80, 101.20):
+                ex_hold = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+                ex_hold.get_open_orders = AsyncMock(return_value=[
+                    {"symbol": "ETHUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
+                    {"symbol": "ETHUSDT", "orderId": "tp1", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 103.6, "quantity": 1.0},
+                ])
+                ex_hold.get_open_positions = AsyncMock(return_value=[
+                    {"positionId": "p_sw", "symbol": "ETHUSDT", "positionType": "LONG", "entryPrice": "100.0", "markPrice": str(mark_px), "quantity": "1.0"}
+                ])
+                ex_hold.sweep_expired_entry_orders = AsyncMock(return_value=None)
+                ex_hold.modify_stop_loss = AsyncMock(return_value=True)
+                ex_hold.send_alert = AsyncMock()
+                st_hold = {"entry": 100.0, "initial_sl": 98.0, "cur_sl": 98.0, "tp1": 103.6, "direction": "BUY", "target_r": 1.8, "full_trail_mode": True}
+                with patch("state.get_latest_symbol_state", return_value=st_hold), \
+                     patch("state.update_latest_shark_state"), \
+                     patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=mark_px)), \
+                     patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_down": True, "sweep_up": False}), \
+                     patch("market_cache.is_commodity_symbol", return_value=False), \
+                     patch("market_cache.is_stock_symbol", return_value=False):
+                    await ex_hold.sync_and_manage_live_orders(MagicMock())
+                self.assertFalse(ex_hold.modify_stop_loss.called)
+
+            for mark_px, exp_sl in ((101.56, 100.70), (101.90, 101.10)):
                 ex_sw = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
                 ex_sw.get_open_orders = AsyncMock(return_value=[
                     {"symbol": "ETHUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
@@ -6428,6 +6450,23 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
                     await ex_sw.sync_and_manage_live_orders(MagicMock())
                 self.assertTrue(ex_sw.modify_stop_loss.called)
                 self.assertAlmostEqual(float(ex_sw.modify_stop_loss.call_args.args[3]), exp_sl, places=2)
+
+            # 4. Silent exchange auto-cancel detector marks CANCELLED_EXCHANGE and clears slot
+            import time
+            ex_c = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex_c._pending_entry_orders["HYPEUSDT"] = {"orderId": "ord_hyp", "placed_at": time.time() - 40.0, "price": 64.16, "side": "BUY"}
+            ex_c._session_active_symbols["HYPEUSDT"] = time.time() - 40.0
+            ex_c.get_open_positions = AsyncMock(return_value=[])
+            ex_c.get_open_orders = AsyncMock(return_value=[])
+            ex_c.send_alert = AsyncMock()
+            with patch("state.get_latest_symbol_state", return_value={"outcome": "PENDING", "limit_filled": False}), \
+                 patch("state.update_latest_shark_state") as mock_upd, \
+                 patch("state.release_unfilled_cooldowns") as mock_rel:
+                await ex_c.sync_and_manage_live_orders(MagicMock())
+            self.assertNotIn("HYPEUSDT", ex_c._pending_entry_orders)
+            mock_upd.assert_called_with("HYPEUSDT", {"outcome": "CANCELLED_EXCHANGE"})
+            mock_rel.assert_called_with("HYPEUSDT")
+            self.assertTrue(ex_c.send_alert.called)
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
