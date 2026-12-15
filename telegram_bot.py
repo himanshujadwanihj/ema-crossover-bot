@@ -119,32 +119,12 @@ async def send_text_to_chat(chat_id: str, message: str, disable_notification: bo
 
 import os
 
-def get_target_chat_id() -> str:
-    """HARDCODED: Returns the personal DM chat ID for Shark Updates."""
-    return TELEGRAM_CHAT_ID
-
 async def send_text_alert(message: str):
     """Broadcasts a text alert strictly to Personal DM (771305593)."""
     target = TELEGRAM_CHAT_ID or "771305593"
     await send_text_to_chat(target, message)
 
-async def send_trading_update(message: str):
-    """Sends detailed execution updates strictly to Personal DM (771305593)."""
-    target = TELEGRAM_CHAT_ID or "771305593"
-    await send_text_to_chat(target, message)
-
 TF_ORDER = ["1H", "4H", "1D", "1W"]
-
-def get_htf_macro(tf_label):
-    if tf_label not in TF_ORDER: return None, None
-    idx = TF_ORDER.index(tf_label)
-    htf = TF_ORDER[idx+1] if idx+1 < len(TF_ORDER) else tf_label
-    
-    macro = "1D"
-    if tf_label in ["1D", "1W"]: macro = "1W"
-    elif tf_label == "4H": macro = "1D"
-    
-    return htf, macro
 
 SYMBOL_NAME_MAP = {
     "龙虾": "LOBSTER (LONGXIA)",
@@ -1924,7 +1904,7 @@ async def _get_reconciled_telegram_summary(acc, session, floating_pnl_inr: float
     )
     w_info = await _fetch_wallet_and_funding_async(acc, session)
     st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(acc, session)
-    formatted_closed, _ = _format_closed_trades_from_raw(acc, st_cl, closed_raw, executor.usd_inr_rate)
+    formatted_closed, _, _ = _format_closed_trades_from_raw(acc, st_cl, closed_raw, executor.usd_inr_rate)
     ledger_acc_id = _resolve_ledger_account_id(acc, executor)
     summary = _reconcile_shark_account_state(
         ledger_acc_id=ledger_acc_id,
@@ -3215,19 +3195,6 @@ async def send_circuit_breaker_alert(paused_until_ts: float, streak_count: int, 
         await send_text_alert(msg)
     except Exception as e:
         logger.error(f"Failed to send circuit breaker alert: {e}")
-
-
-async def send_circuit_breaker_resumed_alert() -> None:
-    """Sends notification when circuit breaker 2-hour cooldown completes."""
-    msg = (
-        f"✅ <b>CIRCUIT BREAKER COOLDOWN COMPLETE</b>\n\n"
-        f"▶️ <b>Trading and scanning have officially RESUMED.</b>\n"
-        f"🔍 Scanner is active 24/7 across all monitored pairs."
-    )
-    try:
-        await send_text_alert(msg)
-    except Exception as e:
-        logger.error(f"Failed to send circuit breaker resumed alert: {e}")
 
 
 def build_market_inactivity_message(diag: dict = None) -> str:

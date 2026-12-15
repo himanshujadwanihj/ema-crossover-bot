@@ -1848,11 +1848,6 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
 #   5. SL check: if SL missing after TP1 hit, places it at CTC immediately
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def shark_native_tp_sl_monitor(session):
-    """Delegates exchange sync and order management to executor.sync_and_manage_live_orders."""
-    from executor import executor
-    await executor.sync_and_manage_live_orders(session)
-
 _rejection_notified_cache = {}
 INACTIVITY_NOTICE_INTERVAL_SECS = 9000  # 2.5 hours (2-3h quiet-market threshold)
 
