@@ -1497,8 +1497,8 @@ def compute_pre_tp_stagnation_sl(
     tf_u = str(tf_label or "").upper().replace("MIN", "M").strip()
     bar_mins_map = {
         "3M": 48.0,    # 16 bars
-        "5M": 80.0,    # 16 bars
-        "15M": 210.0,  # 14 bars
+        "5M": 120.0,   # 24 bars (give 5M setups 2h before stagnation cap)
+        "15M": 240.0,  # 16 bars
         "30M": 360.0,  # 12 bars
     }
     min_age_mins = bar_mins_map.get(tf_u, 720.0)  # 12 bars on 1H / 4H / default

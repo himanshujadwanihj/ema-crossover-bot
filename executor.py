@@ -3108,6 +3108,35 @@ class SharkExchangeExecutor:
                 if s_local not in live_syms and s_local not in entry_syms and (now_ts - ts_val >= 120.0):
                     self._session_active_symbols.pop(s_local, None)
 
+            # Detect entry LIMIT orders silently cancelled/rejected by Shark Exchange matching engine
+            for s_pend, p_meta in list(self._pending_entry_orders.items()):
+                placed_at = float((p_meta or {}).get("placed_at") or 0.0)
+                if (
+                    placed_at > 0
+                    and (now_ts - placed_at) >= 20.0
+                    and s_pend not in live_syms
+                    and s_pend not in entry_syms
+                    and s_pend not in self._known_live_positions
+                ):
+                    self._pending_entry_orders.pop(s_pend, None)
+                    self._session_active_symbols.pop(s_pend, None)
+                    if self._can_mutate_global_state():
+                        try:
+                            from state import release_unfilled_cooldowns, update_latest_shark_state
+                            st_pend = get_latest_symbol_state(s_pend)
+                            if st_pend and str(st_pend.get("outcome") or "PENDING").upper() == "PENDING" and not st_pend.get("limit_filled") and not st_pend.get("tp1_hit"):
+                                update_latest_shark_state(s_pend, {"outcome": "CANCELLED_EXCHANGE"})
+                            release_unfilled_cooldowns(s_pend)
+                        except Exception:
+                            pass
+                    logger.warning(f"⚠️ EXCHANGE AUTO-CANCEL DETECTED: {s_pend} entry order {p_meta.get('orderId')} disappeared unfilled from Shark.")
+                    await self.send_alert(
+                        f"⚠️ <b>SHARK ORDER CANCELLED BY EXCHANGE</b>\n\n"
+                        f"<b>Asset:</b> {s_pend} [{p_meta.get('side', '?')}]\n"
+                        f"<b>Order ID:</b> <code>{p_meta.get('orderId', '?')}</code> | <b>Price:</b> {p_meta.get('price', '?')}\n"
+                        f"<i>Order was cancelled/rejected on Shark before filling; slot released.</i>"
+                    )
+
             if not positions and not all_orders and not self._known_live_positions:
                 return
 
@@ -3506,10 +3535,10 @@ class SharkExchangeExecutor:
                         )
                         if new_peak_ft > self._full_trail_peak_cache.get(sym, 0.0):
                             self._full_trail_peak_cache[sym] = new_peak_ft
-                        if was_armed_ft and new_peak_ft >= prev_peak_ft + 0.15 and self._can_mutate_global_state():
+                        if (was_armed_ft or new_peak_ft >= 0.35) and new_peak_ft >= prev_peak_ft + 0.15 and self._can_mutate_global_state():
                             from state import update_latest_shark_state
                             update_latest_shark_state(sym, {
-                                "full_trail_armed": True,
+                                "full_trail_armed": bool(was_armed_ft),
                                 "full_trail_peak_r": round(new_peak_ft, 3),
                             })
                             if state_entry is not None and st_dir_ft:
@@ -3570,7 +3599,7 @@ class SharkExchangeExecutor:
                         if not is_commodity_symbol(sym) and not is_stock_symbol(sym):
                             sw_ctx = get_btc_sweep_reversal_context()
                             sw_opp = bool((direction == "BUY" and sw_ctx.get("sweep_down")) or (direction == "SELL" and sw_ctx.get("sweep_up")))
-                        if (prog_mid_r >= 0.70 or (sw_opp and prog_mid_r >= 0.30)) and not is_commodity_symbol(sym):
+                        if (prog_mid_r >= 0.70) and not is_commodity_symbol(sym):
                             try:
                                 from web_dashboard import fetch_live_market_price
                                 live_px_mid = float(await fetch_live_market_price(session, sym) or 0.0)
@@ -3591,27 +3620,21 @@ class SharkExchangeExecutor:
                                 or not (state_entry and float(state_entry.get("target_r") or 0.0) > 0.0)
                             )
                         )
-                        if sw_opp and prog_mid_r >= 0.35:
+                        if sw_opp and prog_mid_r >= 0.75:
                             if prog_mid_r >= 0.90:
                                 sw_lock_r = MID_PROFIT_LOCK_R
                                 sw_trig_r = 0.75
-                            elif prog_mid_r >= 0.75:
+                            else:
                                 sw_lock_r = 0.35
                                 sw_trig_r = 0.75
-                            elif prog_mid_r >= 0.55:
-                                sw_lock_r = 0.05
-                                sw_trig_r = 0.55
-                            else:
-                                sw_lock_r = -0.25
-                                sw_trig_r = 0.35
-                            step_is_be = sw_lock_r > 0
+                            step_is_be = True
                             cand_step_sl = compute_mid_profit_lock_sl(
                                 direction=direction, entry_price=entry_price, risk_step=be_risk_step,
                                 mark_price=mark_p, current_sl=live_sl_order_p,
                                 trigger_r=sw_trig_r, lock_r=sw_lock_r,
-                                allow_below_entry=(not step_is_be),
+                                allow_below_entry=False,
                             )
-                            step_lock_tag = "_btc_sweep_lock" if step_is_be else "_btc_sweep_pre"
+                            step_lock_tag = "_btc_sweep_lock"
                             step_lock_desc = f"BTC 15M LIQUIDITY-SWEEP SHIELD ({sw_lock_r:+.2f}R LOCKED)"
                         elif is_mid_lock_eligible and prog_mid_r >= MID_PROFIT_LOCK_TRIGGER_R:
                             cand_step_sl = compute_mid_profit_lock_sl(
@@ -3776,9 +3799,9 @@ class SharkExchangeExecutor:
                     except Exception as e_nbe:
                         logger.warning(f"Night BE shield check error for {sym}: {e_nbe}")
 
-                # Pre-TP Dead-Trade Stagnation Tightener (12-16 bars without +0.35R & weak/fading 1H ADX):
+                # Pre-TP Dead-Trade Stagnation Tightener (12-24 bars without +0.35R & weak/fading 1H ADX; BTC 3M exempt):
                 # Tightens SL from -1.0R up to -0.35R (or +0.05R scratch) before sudden reversals hit full SL.
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and ("3M_BTC_SCALP" not in uk_ft) and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
                     try:
                         prog_st_cur = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
                         if prog_st_cur > self._full_trail_peak_cache.get(sym, 0.0):
@@ -3837,9 +3860,9 @@ class SharkExchangeExecutor:
                     except Exception as e_stag:
                         logger.warning(f"Pre-TP stagnation check error for {sym}: {e_stag}")
 
-                # Failed-Breakout Early Cut (2 consecutive closed candles reclaiming wrong side of EMA26):
+                # Failed-Breakout Early Cut (2 consecutive closed candles reclaiming wrong side of EMA26; BTC 3M exempt):
                 # Cuts losing fakeouts from -1.0R down to ~ -0.45R before hitting full SL.
-                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
+                if pos_qty_abs > 0 and sl_orders and mark_p > 0 and be_risk_step > 0 and pos_time and ("3M_BTC_SCALP" not in uk_ft) and not full_trail_locked_this_tick and not mid_or_sweep_locked_this_tick and not reached_auto_be:
                     try:
                         is_tp1_fb = bool(state_entry and state_entry.get("tp1_hit"))
                         if (
