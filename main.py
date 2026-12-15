@@ -2914,8 +2914,12 @@ async def main_loop():
         await stop_telegram_bot_service()
 
 if __name__ == "__main__":
+    from crash_reporter import init_crash_analytics, install_global_crash_hooks, record_crash
     from dynamic_config import set_dyn_config
-    
+
+    init_crash_analytics("worker")
+    install_global_crash_hooks("worker")
+
     new_cfg = {
         "ADX_THRESHOLD": 20.0, 
         "VOLUME_MULTIPLIER": 1.2,
@@ -2929,5 +2933,6 @@ if __name__ == "__main__":
         try:
             asyncio.run(main_loop())
         except Exception as e:
+            record_crash("worker.main_loop", e, context="FATAL main_loop restart")
             logger.critical(f"FATAL ERROR in main_loop: {e}. Restarting in 10s...")
             time.sleep(10)

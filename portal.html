@@ -325,6 +325,22 @@
       <div id="global-kill-banner" class="hidden rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300 font-semibold">
         ⏸️ Global Admin Maintenance / Kill Switch is currently active. Open positions remain protected; new entries are temporarily paused.
       </div>
+      <div id="ip-change-banner" class="hidden rounded-xl border border-amber-500/50 bg-amber-500/15 p-3 text-xs text-amber-100 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-bold text-amber-300">⚠️ Server IP Updated — Update Your Shark Exchange API Whitelist</span>
+          <button type="button" onclick="acknowledgeIpChange()" class="text-[11px] text-slate-300 hover:text-white underline">Dismiss</button>
+        </div>
+        <p class="text-slate-200">
+          Your dedicated trading IP changed from <code id="ip-change-old" class="px-1.5 py-0.5 rounded bg-slate-900 text-rose-300 font-mono">-</code> to
+          <code id="ip-change-new" class="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-bold font-mono">-</code>.
+          Update this IP inside <b>Shark Exchange → Profile → API Management</b>, then click <b>Re-Verify Connection</b>.
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onclick="copyStaticIp()" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold">📋 Copy New IP</button>
+          <button type="button" onclick="reverifyAfterIpChange()" class="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold">🔄 Re-Verify Shark Connection</button>
+          <button type="button" onclick="showTab('setup')" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold">Open Exchange Setup</button>
+        </div>
+      </div>
       <div id="sub-stopped-banner" class="hidden rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
         <span id="sub-stopped-text" class="font-semibold">🔴 Auto-Trading Stopped: Your subscription is not active for automated trading.</span>
         <button onclick="showTab('billing')" class="px-3 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold">Renew / Upgrade Plan</button>
@@ -364,18 +380,18 @@
           </div>
           <div class="glass rounded-2xl p-4">
             <div class="text-xs text-slate-400">Shark Value &amp; Futures</div>
-            <div id="kpi-equity" class="text-lg font-extrabold text-sky-300 mt-1">₹0.00</div>
-            <div id="kpi-margin" class="text-[11px] text-slate-400 mt-1">Free Margin: ₹0.00</div>
+            <div id="kpi-equity" class="text-lg font-extrabold text-sky-300 mt-1">Unverified</div>
+            <div id="kpi-margin" class="text-[11px] text-slate-400 mt-1">Free Margin: Unverified</div>
           </div>
           <div class="glass rounded-2xl p-4">
             <div class="text-xs text-slate-400">Floating Unrealized PnL</div>
-            <div id="kpi-upnl" class="text-lg font-extrabold text-white mt-1">₹0.00</div>
+            <div id="kpi-upnl" class="text-lg font-extrabold text-white mt-1">Unverified</div>
             <div id="kpi-open-count" class="text-[11px] text-slate-400 mt-1">0 active positions</div>
           </div>
           <div class="glass rounded-2xl p-4">
-            <div class="text-xs text-slate-400">Win Rate &amp; Profit Above Base</div>
+            <div class="text-xs text-slate-400">Win Rate &amp; Profit Verification</div>
             <div id="kpi-winrate" class="text-lg font-extrabold text-emerald-400 mt-1">0%</div>
-            <div id="kpi-realized" class="text-[11px] text-slate-400 mt-1">Net Profit: ₹0.00</div>
+            <div id="kpi-realized" class="text-[11px] text-slate-400 mt-1">Net Profit: Unverified</div>
           </div>
         </div>
 
@@ -390,36 +406,41 @@
               <span id="portal-recon-source-badge" class="hidden px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">LIVE</span>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <span id="portal-recon-total-value" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono">Total Account Value: ₹0.00</span>
+              <span id="portal-recon-total-value" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono">Total Account Value: Unverified</span>
               <button type="button" id="btn-toggle-portal-ledger" onclick="togglePortalLedgerForm()" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30">⚙️ Base Capital / Bank Withdrawal</button>
             </div>
           </div>
 
-          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
             <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
               <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base Capital</div>
-              <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="portal-recon-initial">₹50,000.00</div>
+              <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="portal-recon-initial">Unverified</div>
               <div class="text-[10px] text-slate-500 mt-0.5">Deployed Capital</div>
             </div>
             <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
               <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Futures Wallet (Live)</div>
-              <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="portal-recon-futures">₹0.00</div>
+              <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="portal-recon-futures">Unverified</div>
               <div class="text-[10px] font-semibold mt-0.5" id="portal-recon-variance">— vs Base</div>
             </div>
             <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
               <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Funding Wallet (Ready)</div>
-              <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="portal-recon-funding">₹0.00</div>
+              <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="portal-recon-funding">Unverified</div>
               <div class="text-[10px] text-slate-500 mt-0.5">Booked Profit Unwithdrawn</div>
             </div>
             <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">4. External Deposits</div>
+              <div class="text-sm font-bold text-cyan-300 font-mono mt-0.5" id="portal-recon-deposits">Unverified</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">Evidence-backed additions</div>
+            </div>
+            <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
               <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Withdrawn to Bank</div>
-              <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="portal-recon-bank">₹0.00</div>
-              <div class="text-[10px] text-slate-400 mt-0.5 truncate" id="portal-recon-events">No withdrawals yet</div>
+              <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="portal-recon-bank">Unverified</div>
+              <div class="text-[10px] text-slate-400 mt-0.5 truncate" id="portal-recon-events">Cash-flow history unverified</div>
             </div>
             <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
-              <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Real Profit Above Base</div>
-              <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="portal-recon-net">₹0.00</div>
-              <div class="text-[10px] text-slate-400 mt-0.5" id="portal-recon-booked">Total Booked: ₹0.00</div>
+              <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Net Profit (verified only)</div>
+              <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="portal-recon-net">Unverified</div>
+              <div class="text-[10px] text-slate-400 mt-0.5" id="portal-recon-booked">Total Booked: Unverified</div>
             </div>
           </div>
 
@@ -438,27 +459,43 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <div>
                 <label class="block text-[10px] text-slate-400 mb-1">Initial Base Capital (₹)</label>
-                <input id="inp-ledger-init-cap" type="number" min="100" step="0.01" placeholder="e.g. 50000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+                <input id="inp-ledger-init-cap" type="number" min="100" step="0.01" placeholder="Documented amount" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
               </div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Bot/funding baseline date</label><input id="inp-ledger-cap-date" type="date" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
               <div>
                 <label class="block text-[10px] text-slate-400 mb-1">+ Add Bank Withdrawal (₹)</label>
                 <input id="inp-ledger-add-wd" type="number" min="1" step="0.01" placeholder="e.g. 2000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
               </div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Cash event date/time (IST)</label><input id="inp-ledger-date" type="datetime-local" step="60" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
               <div>
-                <label class="block text-[10px] text-slate-400 mb-1">Or Set Total Bank Withdrawn (₹)</label>
-                <input id="inp-ledger-set-wd" type="number" min="0" step="0.01" placeholder="Leave blank unless correcting" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+                <label class="block text-[10px] text-slate-400 mb-1">Event type</label>
+                <select id="inp-ledger-kind" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"><option value="BANK_WITHDRAWAL">Bank withdrawal</option><option value="EXTERNAL_DEPOSIT">External deposit</option></select>
               </div>
               <div>
-                <label class="block text-[10px] text-slate-400 mb-1">Withdrawal Note (Optional)</label>
-                <input id="inp-ledger-note" type="text" placeholder="e.g. Profit withdrawn to HDFC" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+                <label class="block text-[10px] text-slate-400 mb-1">Bank/exchange transaction ID</label>
+                <input id="inp-ledger-id" type="text" placeholder="Transaction ID" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Private evidence file path</label>
+                <input id="inp-ledger-evidence" type="text" placeholder="bank/transfer-123.pdf" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">Note</label>
+                <input id="inp-ledger-note" type="text" placeholder="Optional note" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
               </div>
             </div>
             <div id="portal-ledger-feedback" class="hidden text-[11px] p-2 rounded-lg"></div>
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-[10px] text-slate-400">Note: Funding → Bank and fast Futures → Bank sweeps also auto-detect automatically between syncs.</span>
+              <span class="text-[10px] text-slate-400">Cash events need the transaction date/time (IST), transaction ID, and supporting file. A date-only event cannot support exact account drawdown.</span>
               <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs">Save Ledger Update</button>
             </div>
           </form>
+        </div>
+
+        <div class="glass rounded-2xl p-4 border border-amber-500/20 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2"><h2 class="text-sm font-bold text-white">Flow-adjusted closed-position drawdown</h2><span id="portal-max-dd-value" class="font-mono font-bold text-amber-300">Unavailable — account history incomplete</span></div>
+          <svg id="portal-max-dd-chart" viewBox="0 0 600 100" role="img" aria-label="Account drawdown chart unavailable until complete exchange and cash-flow records are verified" class="w-full h-24 bg-slate-950/60 rounded-lg"><text x="300" y="54" text-anchor="middle" fill="#94a3b8" font-size="12">Complete account history and timed cash flows required</text></svg>
+          <p class="text-[10px] text-slate-400">Uses this selected account's exchange-reported closed-position P&amp;L. Verified deposits and withdrawals adjust capital and high-water mark; incomplete records stay unavailable.</p>
         </div>
 
         <div class="glass rounded-2xl p-5">
@@ -484,9 +521,9 @@
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
               <thead class="text-slate-400 border-b border-slate-800">
-                <tr><th class="py-2">Closed At</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Status</th><th>PnL (INR)</th></tr>
+                <tr><th class="py-2">Closed At</th><th>Exchange Position ID</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Status</th><th>PnL (INR)</th></tr>
               </thead>
-              <tbody id="tbl-closed-trades" class="divide-y divide-slate-800/70"></tbody>
+              <tbody id="tbl-closed-trades" class="divide-y divide-slate-800/70"><tr><td colspan="7" class="py-4 text-slate-500 text-center">No auditable closed trades available</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -804,14 +841,15 @@
                 <label class="block text-[10px] text-slate-400 mb-1">Initial Base Capital (₹)</label>
                 <input id="adm-led-init" type="number" min="100" step="0.01" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
               </div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Initial capital date</label><input id="adm-led-cap-date" type="date" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
               <div>
                 <label class="block text-[10px] text-slate-400 mb-1">+ Add Bank Withdrawal (₹)</label>
                 <input id="adm-led-add" type="number" min="1" step="0.01" placeholder="e.g. 2000" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
               </div>
-              <div>
-                <label class="block text-[10px] text-slate-400 mb-1">Or Set Total Bank Withdrawn (₹)</label>
-                <input id="adm-led-set" type="number" min="0" step="0.01" placeholder="Current total" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
-              </div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Cash event date/time (IST)</label><input id="adm-led-date" type="datetime-local" step="60" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Event type</label><select id="adm-led-kind" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"><option value="BANK_WITHDRAWAL">Bank withdrawal</option><option value="EXTERNAL_DEPOSIT">External deposit</option></select></div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Event ID</label><input id="adm-led-event-id" type="text" placeholder="Bank/exchange transaction ID" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+              <div><label class="block text-[10px] text-slate-400 mb-1">Evidence file path</label><input id="adm-led-evidence" type="text" placeholder="bank/transfer-123.pdf" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
               <div>
                 <label class="block text-[10px] text-slate-400 mb-1">Note</label>
                 <input id="adm-led-note" type="text" placeholder="e.g. Profit swept to bank" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
@@ -1144,6 +1182,19 @@
       badge.classList.remove('hidden');
       document.getElementById('admin-tab-btn').classList.toggle('hidden', currentUser.role !== 'admin');
       document.getElementById('global-kill-banner').classList.toggle('hidden', !ov.global_trading_paused);
+      const ipNotice = ov.ip_change_notice || {};
+      const ipBanner = document.getElementById('ip-change-banner');
+      if (ipBanner) {
+        const showIpWarn = Boolean(ipNotice.changed && ipNotice.new_ip);
+        ipBanner.classList.toggle('hidden', !showIpWarn);
+        if (showIpWarn) {
+          const oldEl = document.getElementById('ip-change-old');
+          const newEl = document.getElementById('ip-change-new');
+          if (oldEl) oldEl.textContent = ipNotice.old_ip || '-';
+          if (newEl) newEl.textContent = ipNotice.new_ip || '-';
+        }
+      }
+      window._firstExchangeAccountId = (Array.isArray(ov.accounts) && ov.accounts.length > 0) ? ov.accounts[0].id : null;
       document.getElementById('prof-tg-id').value = currentUser.telegram_chat_id || '';
       const tgBadge = document.getElementById('tg-link-badge');
       if (tgBadge) {
@@ -1440,7 +1491,7 @@
       if (res.ok) await bootPortal();
     }
 
-    let currentPortfolioLedger = { source: 'saas', id: '', initial: 50000, bank: 0 };
+    let currentPortfolioLedger = { source: 'saas', id: '', initial: null, bank: null };
 
     function renderPortfolioAccountSelect(accounts, workerAccounts = []) {
       const sel = document.getElementById('portfolio-account-select');
@@ -1472,13 +1523,19 @@
       f.classList.toggle('hidden');
       if (!f.classList.contains('hidden')) {
         const initEl = document.getElementById('inp-ledger-init-cap');
-        const setEl = document.getElementById('inp-ledger-set-wd');
         const addEl = document.getElementById('inp-ledger-add-wd');
         const noteEl = document.getElementById('inp-ledger-note');
+        const idEl = document.getElementById('inp-ledger-id');
+        const evidenceEl = document.getElementById('inp-ledger-evidence');
         if (initEl && currentPortfolioLedger.initial) initEl.value = currentPortfolioLedger.initial;
-        if (setEl) setEl.value = '';
+        const capDateEl = document.getElementById('inp-ledger-cap-date');
+        const eventDateEl = document.getElementById('inp-ledger-date');
+        if (capDateEl) capDateEl.value = '';
+        if (eventDateEl) eventDateEl.value = '';
         if (addEl) addEl.value = '';
         if (noteEl) noteEl.value = '';
+        if (idEl) idEl.value = '';
+        if (evidenceEl) evidenceEl.value = '';
       }
     }
 
@@ -1487,12 +1544,10 @@
       const fb = document.getElementById('portal-ledger-feedback');
       const initRaw = (document.getElementById('inp-ledger-init-cap')?.value || '').trim();
       const addRaw = (document.getElementById('inp-ledger-add-wd')?.value || '').trim();
-      const setRaw = (document.getElementById('inp-ledger-set-wd')?.value || '').trim();
       const noteVal = (document.getElementById('inp-ledger-note')?.value || '').trim();
-      const payload = { note: noteVal };
+      const payload = { note: noteVal, evidence_ref: (document.getElementById('inp-ledger-evidence')?.value || '').trim(), event_id: (document.getElementById('inp-ledger-id')?.value || '').trim(), event_kind: document.getElementById('inp-ledger-kind')?.value || 'BANK_WITHDRAWAL', date: document.getElementById('inp-ledger-date')?.value || '', initial_capital_date: document.getElementById('inp-ledger-cap-date')?.value || '' };
       if (initRaw) payload.initial_capital_inr = parseFloat(initRaw);
       if (addRaw) payload.add_withdrawal_inr = parseFloat(addRaw);
-      else if (setRaw) payload.bank_withdrawn_inr = parseFloat(setRaw);
 
       let url = '';
       if (currentPortfolioLedger.source === 'worker') {
@@ -1509,7 +1564,7 @@
         fb.classList.remove('hidden');
         if (res.ok && data.ok) {
           fb.className = 'text-[11px] p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-          fb.textContent = `Saved! Base: ₹${Number(data.ledger.initial_capital_inr).toLocaleString('en-IN')} | Bank Withdrawn: ₹${Number(data.ledger.bank_withdrawn_inr).toLocaleString('en-IN')}`;
+          fb.textContent = 'Saved the evidence-backed ledger entry.';
           await loadLiveStats();
         } else {
           fb.className = 'text-[11px] p-2 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30';
@@ -1529,23 +1584,40 @@
         notice.classList.remove('hidden');
         return;
       }
-      notice.classList.add('hidden');
-      const w = d.wallet || {};
-      const sc = d.scorecard || {};
+      const isRealExchangeSnapshot = String(d.mode || '').toUpperCase().includes('REAL LIVE') && d.evidence?.status === 'archived';
+      if (isRealExchangeSnapshot) notice.classList.add('hidden');
+      else {
+        notice.textContent = `${d.mode || 'Verified live exchange data unavailable'} — financial account data is withheld until a timestamped live API snapshot is archived.`;
+        notice.classList.remove('hidden');
+      }
+      const w = isRealExchangeSnapshot ? (d.wallet || {}) : {};
+      const sc = isRealExchangeSnapshot ? (d.scorecard || {}) : {};
+      const cashflowsVerified = isRealExchangeSnapshot && w.cashflow_coverage_verified === true;
       const fmtInr = (v, signed = false) => {
+        if (v === null || v === undefined || v === '') return 'Unverified';
         const n = Number(v || 0);
         const s = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         return n < 0 ? '-₹' + s : (signed ? '+₹' : '₹') + s;
       };
-      const initCap = Number(w.initial_capital_inr !== undefined ? w.initial_capital_inr : 50000);
-      const futuresBal = Number(w.balance_inr || 0);
-      const capVar = Number(w.capital_variance_inr !== undefined ? w.capital_variance_inr : (futuresBal - initCap));
-      const totVal = w.total_account_value_inr !== undefined ? w.total_account_value_inr : (w.equity_inr || 0);
-      const netAbove = sc.net_trade_pnl_inr !== undefined ? sc.net_trade_pnl_inr : (w.net_trade_pnl_inr || 0);
-      const bankWd = Number(w.bank_withdrawn_inr || 0);
-      const fundBal = Number(w.funding_balance_inr || 0);
-      const totalBooked = Number(w.total_booked_profit_inr !== undefined ? w.total_booked_profit_inr : (fundBal + bankWd));
-      const roiPct = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (w.total_roi_pct || 0));
+      const fmtCashflowDate = (value) => {
+        const raw = String(value || '');
+        if (!raw.includes('T')) return raw || 'Date unverified';
+        const dt = new Date(raw);
+        return Number.isNaN(dt.getTime()) ? raw : dt.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+      };
+      const initCap = cashflowsVerified ? w.initial_capital_inr : null;
+      const futuresBal = w.balance_inr;
+      const capVar = cashflowsVerified ? w.capital_variance_inr : null;
+      const totVal = w.equity_inr;
+      const netAbove = cashflowsVerified ? w.net_trade_pnl_inr : null;
+      const bankWd = cashflowsVerified ? w.bank_withdrawn_inr : null;
+      const externalDeposits = cashflowsVerified ? w.external_deposits_inr : null;
+      const baselineDate = w.bot_start_date_ist || null;
+      const capDateInput = document.getElementById('inp-ledger-cap-date');
+      if (capDateInput && baselineDate && !capDateInput.value) capDateInput.value = baselineDate.slice(0, 10);
+      const fundBal = w.funding_balance_inr;
+      const totalBooked = isRealExchangeSnapshot && sc.history_complete === true ? w.total_booked_profit_inr : null;
+      const roiPct = cashflowsVerified ? w.total_roi_pct : null;
 
       currentPortfolioLedger = {
         source: d.source || (sel && sel.value && sel.value.startsWith('worker:') ? 'worker' : 'saas'),
@@ -1557,51 +1629,66 @@
       document.getElementById('kpi-equity').textContent = fmtInr(totVal);
       document.getElementById('kpi-margin').textContent = `Futures: ${fmtInr(futuresBal)} | Free: ${fmtInr(w.available_margin_inr || 0)}`;
       document.getElementById('kpi-upnl').textContent = fmtInr(w.unrealized_pnl_inr || 0, (w.unrealized_pnl_inr || 0) >= 0);
-      document.getElementById('kpi-open-count').textContent = `${(d.active_positions || []).length} open | Fund: ${fmtInr(fundBal)}`;
-      document.getElementById('kpi-winrate').textContent = `${sc.win_rate_pct || 0}% (${sc.wins || 0}W/${sc.losses || 0}L/${sc.breakevens || 0}BE)`;
-      document.getElementById('kpi-realized').textContent = `Above Base: ${fmtInr(netAbove, true)} | Bank: ${fmtInr(bankWd)}`;
+      document.getElementById('kpi-open-count').textContent = `${isRealExchangeSnapshot ? (d.active_positions || []).length : 'Unavailable'} open | Fund: ${fmtInr(fundBal)}`;
+      document.getElementById('kpi-winrate').textContent = sc.history_complete && sc.win_rate_pct != null ? `${sc.win_rate_pct}% (${sc.wins}W/${sc.losses}L/${sc.breakevens}BE)` : 'Trade history incomplete';
+      document.getElementById('kpi-realized').textContent = `Net profit: ${fmtInr(netAbove, true)} | Bank: ${fmtInr(bankWd)}`;
 
       const srcBadge = document.getElementById('portal-recon-source-badge');
       if (srcBadge) {
         srcBadge.classList.remove('hidden');
-        srcBadge.textContent = d.source === 'worker' ? `WORKER LIVE (${(d.account && d.account.name) || 'MAIN'})` : 'REAL SHARK LEDGER';
+        srcBadge.textContent = isRealExchangeSnapshot ? (d.source === 'worker' ? `WORKER LIVE (${(d.account && d.account.name) || 'MAIN'})` : 'REAL SHARK LEDGER') : 'LIVE EXCHANGE SNAPSHOT UNAVAILABLE';
       }
-      document.getElementById('portal-recon-total-value').textContent = `Total Account Value: ${fmtInr(totVal)}`;
+      document.getElementById('portal-recon-total-value').textContent = `Current Exchange Equity: ${fmtInr(totVal)}`;
       document.getElementById('portal-recon-initial').textContent = fmtInr(initCap);
       document.getElementById('portal-recon-futures').textContent = fmtInr(futuresBal);
       const pVarEl = document.getElementById('portal-recon-variance');
-      pVarEl.className = 'text-[10px] font-semibold mt-0.5 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
-      pVarEl.textContent = capVar >= 0 ? `${fmtInr(capVar, true)} above base` : `${fmtInr(capVar)} below base`;
+      pVarEl.className = 'text-[10px] font-semibold mt-0.5 ' + (capVar == null ? 'text-amber-300' : (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300'));
+      pVarEl.textContent = capVar == null ? 'Cash-flow evidence incomplete' : `${fmtInr(capVar, true)} net profit after documented cash flows`;
       document.getElementById('portal-recon-funding').textContent = fmtInr(fundBal);
+      document.getElementById('portal-recon-deposits').textContent = fmtInr(externalDeposits);
       document.getElementById('portal-recon-bank').textContent = fmtInr(bankWd);
       const pNetEl = document.getElementById('portal-recon-net');
       pNetEl.className = 'text-sm font-extrabold font-mono mt-0.5 ' + (netAbove >= 0 ? 'text-emerald-400' : 'text-rose-400');
       pNetEl.textContent = fmtInr(netAbove, true);
-      document.getElementById('portal-recon-booked').textContent = `Booked (Fund+Bank): ${fmtInr(totalBooked)}`;
+      document.getElementById('portal-recon-booked').textContent = `Exchange closed P&L: ${fmtInr(totalBooked, true)}`;
 
-      const evs = w.withdrawal_events || [];
+      const ddValueEl = document.getElementById('portal-max-dd-value');
+      const ddChartEl = document.getElementById('portal-max-dd-chart');
+      if (sc.drawdown_complete === true && sc.max_drawdown_inr != null && Array.isArray(sc.equity_curve)) {
+        ddValueEl.textContent = `${fmtInr(sc.max_drawdown_inr)}${sc.max_drawdown_pct == null ? '' : ` (${Number(sc.max_drawdown_pct).toFixed(2)}%)`}`;
+        const ddPoints = sc.equity_curve.map(point => Number(point.drawdown_inr || 0));
+        const ddMax = Math.max(1, ...ddPoints);
+        const ddPolyline = ddPoints.map((value, index) => `${ddPoints.length < 2 ? 300 : 10 + index * 580 / (ddPoints.length - 1)},${10 + value / ddMax * 75}`).join(' ');
+        ddChartEl.innerHTML = `<polyline points="${ddPolyline}" fill="none" stroke="#fbbf24" stroke-width="2"/><line x1="0" y1="10" x2="600" y2="10" stroke="#475569" stroke-width="1"/>`;
+        ddChartEl.setAttribute('aria-label', `Selected account drawdown chart, maximum ${fmtInr(sc.max_drawdown_inr)}`);
+      } else {
+        ddValueEl.textContent = 'Unavailable — account history / cash-flow timing incomplete';
+        ddChartEl.innerHTML = '<text x="300" y="54" text-anchor="middle" fill="#94a3b8" font-size="12">Complete exchange history, baseline capital &amp; timed cash flows required</text>';
+      }
+
+      const evs = cashflowsVerified ? (w.withdrawal_events || []) : [];
       const pEvEl = document.getElementById('portal-recon-events');
       const pEvList = document.getElementById('portal-recon-events-list');
       if (evs.length > 0) {
-        pEvEl.textContent = evs.slice(0, 2).map(ev => `${ev.date}: ₹${Math.round(Number(ev.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
+        pEvEl.textContent = evs.slice(0, 2).map(ev => `${fmtCashflowDate(ev.date)}: ${fmtInr(ev.amount_inr)}`).join(' • ');
         pEvList.classList.remove('hidden');
-        pEvList.innerHTML = evs.map(ev => `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300 font-mono" title="${escHtml(ev.note || '')}">🏦 ${escHtml(ev.date)}: ${fmtInr(ev.amount_inr)} — ${escHtml(ev.note || 'Bank Withdrawal')}</span>`).join('');
+        pEvList.innerHTML = evs.map(ev => `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300 font-mono" title="${escHtml(ev.note || '')}">${ev.kind === 'EXTERNAL_DEPOSIT' ? '➕ External deposit' : '🏦 Bank withdrawal'} · ${escHtml(fmtCashflowDate(ev.date))}: ${fmtInr(ev.amount_inr)} — ${escHtml(ev.note || (ev.kind === 'EXTERNAL_DEPOSIT' ? 'External deposit' : 'Bank withdrawal'))}</span>`).join('');
       } else {
-        pEvEl.textContent = bankWd > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
+        pEvEl.textContent = w.cashflow_coverage_verified ? 'No documented cash-flow events' : 'Cash-flow records incomplete — unverified';
         pEvList.classList.add('hidden');
         pEvList.innerHTML = '';
       }
 
       document.getElementById('portal-recon-explanation').textContent =
-        `Initial Base (${fmtInr(initCap)}) vs Futures (${fmtInr(futuresBal)}, ${capVar >= 0 ? fmtInr(capVar, true) : fmtInr(capVar)}) + Funding (${fmtInr(fundBal)}) + Bank Withdrawn (${fmtInr(bankWd)}) = Total Net Profit Above Base ${fmtInr(netAbove, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${sc.total_executed || 0} closed trades.`;
+        `${baselineDate ? `Bot/funding baseline: ${new Date(baselineDate).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })} (user-confirmed). ` : 'Bot/funding baseline: unavailable for this account. '}Current exchange equity: ${fmtInr(totVal)}. Starting-capital amount, deposits, withdrawals, profit and ROI require complete supporting records. ${sc.drawdown_complete === true ? 'Account drawdown includes verified deposits/withdrawals at their recorded times.' : 'Account drawdown is withheld until complete exchange history, starting capital, and precisely timed cash flows are verified.'}`;
 
-      document.getElementById('tbl-active-positions').innerHTML = (d.active_positions || []).map(p => `
+      document.getElementById('tbl-active-positions').innerHTML = (isRealExchangeSnapshot ? (d.active_positions || []) : []).map(p => `
         <tr><td class="py-2 font-bold text-white">${escHtml(p.symbol)}</td><td>${escHtml(p.signal)}</td><td>${escHtml(p.quantity)}</td><td>${escHtml(p.entry)}</td><td>${escHtml(p.mark_price)}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(p.unrealized_pnl_inr, (p.unrealized_pnl_inr || 0) >= 0)}</td><td>${escHtml(p.current_sl)} / ${escHtml(p.tp1)}</td></tr>
       `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No active open positions</td></tr>';
 
-      document.getElementById('tbl-closed-trades').innerHTML = (d.recent_executed_trades || []).slice(0, 25).map(c => `
-        <tr><td class="py-2 text-slate-400">${escHtml(c.time_ist || (c.closed_at || '').slice(0,16))}</td><td class="font-bold text-white">${escHtml(c.symbol)}</td><td>${escHtml(c.signal)}</td><td>${escHtml(c.entry)}</td><td>${escHtml(c.status)}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(c.pnl_inr, (c.pnl_inr || 0) > 0)}</td></tr>
-      `).join('') || '<tr><td colspan="6" class="py-4 text-slate-500 text-center">No closed trades recorded yet</td></tr>';
+      document.getElementById('tbl-closed-trades').innerHTML = (isRealExchangeSnapshot ? (d.recent_executed_trades || []).filter(c => c.position_id && c.closed_at && c.pnl_inr != null) : []).slice(0, 25).map(c => `
+        <tr><td class="py-2 text-slate-400">${escHtml(c.time_ist || (c.closed_at || '').slice(0,16))}</td><td class="font-mono text-[10px] text-slate-500">${escHtml(c.position_id || 'Unavailable')}</td><td class="font-bold text-white">${escHtml(c.symbol)}</td><td>${escHtml(c.signal)}</td><td>${escHtml(c.entry)}</td><td>${escHtml(c.status)}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(c.pnl_inr, (c.pnl_inr || 0) > 0)}</td></tr>
+      `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No auditable trade rows received; exchange IDs or history are incomplete</td></tr>';
     }
 
     function renderAuditLogs(logs) {
@@ -2005,7 +2092,8 @@
           card('Active Subscriptions', (d.active_autotrade_subscribers || 0), `Auto-Trade | Signals: ${d.active_signals_subscribers || 0}`, 'text-sky-300'),
           card('Revenue Collected', fmtAdminInr(rev.total_collected_inr || 0), `${rev.paid_checkouts || 0} paid • ${rev.pending_checkouts || 0} pending`, 'text-emerald-400'),
           card('Connected Bots', d.connected_bots || 0, `Shield cycles: ${wm.shield_cycles || 0}`, 'text-indigo-300'),
-          card('Bank Withdrawn', fmtAdminInr(tot.total_bank_withdrawn_inr || 0), `Worker + SaaS combined`, 'text-emerald-300'),
+          card('Bank Withdrawn', fmtAdminInr(tot.total_bank_withdrawn_inr), `Worker + SaaS combined; shown only with complete evidence`, 'text-emerald-300'),
+          card('External Deposits', fmtAdminInr(tot.total_external_deposits_inr), `Added capital; shown only with complete evidence`, 'text-cyan-300'),
           card('Engine / Bridge', d.global_trading_paused ? 'PAUSED' : 'LIVE', `Q:${wm.queue_depth || 0} • Batches:${wm.processed_batches || 0}`, d.global_trading_paused ? 'text-rose-400' : 'text-emerald-400'),
         ].join('');
       }
@@ -2372,25 +2460,25 @@
     function renderAdminLedgers(workerAccs, users, totals) {
       const totEl = document.getElementById('admin-ledger-totals');
       if (totEl) {
-        totEl.textContent = `Total Bank Withdrawn: ${fmtAdminInr(totals.total_bank_withdrawn_inr || 0)} (Worker: ${fmtAdminInr(totals.worker_bank_withdrawn_inr || 0)} | SaaS Users: ${fmtAdminInr(totals.saas_bank_withdrawn_inr || 0)})`;
+        totEl.textContent = `Verified bank withdrawals: ${fmtAdminInr(totals.total_bank_withdrawn_inr)} (Worker: ${fmtAdminInr(totals.worker_bank_withdrawn_inr)} | SaaS: ${fmtAdminInr(totals.saas_bank_withdrawn_inr)}) · Verified external deposits: ${fmtAdminInr(totals.total_external_deposits_inr)} (Worker: ${fmtAdminInr(totals.worker_external_deposits_inr)} | SaaS: ${fmtAdminInr(totals.saas_external_deposits_inr)})`;
       }
       const rows = [];
       (workerAccs || []).forEach(wa => {
-        const profit = Number(wa.net_profit_above_base_inr || 0);
+        const profit = wa.net_profit_above_base_inr;
         const evTitle = (wa.withdrawal_events || []).map(e => `${e.date}: ₹${e.amount_inr} (${e.note || ''})`).join('\n');
         rows.push(`
           <tr>
             <td class="py-2">
               <div class="font-bold text-white">${String(wa.worker_id) === '1' ? '👑' : '👤'} Worker #${escHtml(wa.worker_id)}: ${escHtml(wa.name)}</div>
-              <div class="text-[10px] text-slate-400">${wa.online ? '🟢 Online' : '🟡 Offline'} • ${wa.active_count || 0} open • ${wa.total_executed || 0} closed</div>
+              <div class="text-[10px] text-slate-400">${wa.online ? '🟢 Online' : '🟡 Offline'} • ${wa.active_count ?? 'Unavailable'} open • ${wa.history_complete ? `${wa.total_executed ?? 0} closed` : `${wa.total_executed ?? 'No'} returned records; history incomplete`}</div>
             </td>
             <td class="font-mono text-slate-200">${fmtAdminInr(wa.initial_capital_inr)}</td>
             <td class="font-mono text-sky-300">${fmtAdminInr(wa.futures_balance_inr)}</td>
             <td class="font-mono text-teal-300">${fmtAdminInr(wa.funding_balance_inr)}</td>
-            <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(wa.bank_withdrawn_inr)}</td>
-            <td class="font-mono font-bold ${profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtAdminInr(profit, true)} (${Number(wa.roi_pct || 0).toFixed(2)}%)</td>
+          <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(wa.bank_withdrawn_inr)}</td>
+            <td class="font-mono font-bold ${profit == null ? 'text-amber-300' : (profit >= 0 ? 'text-emerald-400' : 'text-rose-400')}">${fmtAdminInr(profit, true)} (${wa.roi_pct == null ? 'ROI unverified' : `${Number(wa.roi_pct).toFixed(2)}%`})</td>
             <td class="space-x-1 whitespace-nowrap">
-              <button type="button" onclick="openAdminLedgerEditor('worker', '${escJsAttr(wa.worker_id)}', '${escJsAttr(wa.name)}', ${Number(wa.initial_capital_inr || 50000)}, ${Number(wa.bank_withdrawn_inr || 0)})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
+              <button type="button" onclick="openAdminLedgerEditor('worker', '${escJsAttr(wa.worker_id)}', '${escJsAttr(wa.name)}', ${Number(wa.initial_capital_inr || 0)}, ${Number(wa.bank_withdrawn_inr || 0)})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
               <a href="/audit?account=${encodeURIComponent(wa.worker_id)}" class="inline-block px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-bold">📊 Audit</a>
               ${String(wa.worker_id) === '2' ? '<a href="/anuj" class="inline-block px-2 py-1 rounded bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 font-bold">👤 /anuj</a>' : ''}
             </td>
@@ -2403,9 +2491,9 @@
           const led = a.ledger || {};
           const fut = led.last_futures_inr;
           const fund = led.last_funding_inr;
-          const bank = Number(led.bank_withdrawn_inr || 0);
-          const init = Number(led.initial_capital_inr || 50000);
-          const estNet = (fut !== null && fut !== undefined) ? (Number(fut) + Number(fund || 0) + bank - init) : null;
+          const bank = led.bank_withdrawn_inr;
+          const init = led.initial_capital_inr;
+          const estNet = null;
           const evTitle = (led.withdrawal_events || []).map(e => `${e.date}: ₹${e.amount_inr} (${e.note || ''})`).join('\n');
           rows.push(`
             <tr>
@@ -2417,7 +2505,7 @@
               <td class="font-mono text-sky-300">${fmtAdminInr(fut)}</td>
               <td class="font-mono text-teal-300">${fmtAdminInr(fund)}</td>
               <td class="font-mono font-bold text-emerald-400" title="${escHtml(evTitle)}">${fmtAdminInr(bank)}</td>
-              <td class="font-mono font-bold ${(estNet || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${estNet === null ? 'Sync pending' : fmtAdminInr(estNet, true)}</td>
+              <td class="font-mono font-bold text-amber-300">Unverified — deposits/withdrawals incomplete</td>
               <td class="space-x-1 whitespace-nowrap">
                 <button type="button" onclick="openAdminLedgerEditor('saas', '${a.id}', '${escJsAttr((u.full_name || u.email || 'SaaS User') + ' • ' + (a.label || 'Shark'))}', ${init}, ${bank})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold">⚙️ Base/Bank</button>
               </td>
@@ -2433,10 +2521,14 @@
     function openAdminLedgerEditor(source, id, label, initCap, bankTotal) {
       adminLedgerTarget = { source, id };
       document.getElementById('adm-led-target-label').textContent = `${source.toUpperCase()} #${id} — ${label}`;
-      document.getElementById('adm-led-init').value = initCap || 50000;
+      document.getElementById('adm-led-init').value = initCap || '';
       document.getElementById('adm-led-add').value = '';
       document.getElementById('adm-led-set').value = '';
       document.getElementById('adm-led-note').value = '';
+      document.getElementById('adm-led-event-id').value = '';
+      document.getElementById('adm-led-evidence').value = '';
+      document.getElementById('adm-led-date').value = '';
+      document.getElementById('adm-led-cap-date').value = '';
       const msg = document.getElementById('adm-led-msg');
       if (msg) msg.classList.add('hidden');
       document.getElementById('admin-ledger-editor').classList.remove('hidden');
@@ -2452,12 +2544,10 @@
       if (!adminLedgerTarget) return;
       const initRaw = (document.getElementById('adm-led-init').value || '').trim();
       const addRaw = (document.getElementById('adm-led-add').value || '').trim();
-      const setRaw = (document.getElementById('adm-led-set').value || '').trim();
       const note = (document.getElementById('adm-led-note').value || '').trim();
-      const body = { note };
+      const body = { note, evidence_ref: (document.getElementById('adm-led-evidence').value || '').trim(), event_id: (document.getElementById('adm-led-event-id').value || '').trim(), event_kind: document.getElementById('adm-led-kind').value || 'BANK_WITHDRAWAL', date: document.getElementById('adm-led-date').value || '', initial_capital_date: document.getElementById('adm-led-cap-date').value || '' };
       if (initRaw) body.initial_capital_inr = parseFloat(initRaw);
       if (addRaw) body.add_withdrawal_inr = parseFloat(addRaw);
-      else if (setRaw) body.bank_withdrawn_inr = parseFloat(setRaw);
 
       let url = '';
       if (adminLedgerTarget.source === 'worker') {
@@ -2472,7 +2562,7 @@
       msg.classList.remove('hidden');
       if (res.ok && data.ok) {
         msg.className = 'text-[11px] p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-        msg.textContent = `Updated! Initial Base: ${fmtAdminInr(data.ledger.initial_capital_inr)} | Bank Withdrawn: ${fmtAdminInr(data.ledger.bank_withdrawn_inr)}`;
+        msg.textContent = 'Saved the evidence-backed ledger entry.';
         await loadAdminOverview();
         await loadLiveStats();
       } else {
@@ -2975,6 +3065,60 @@
         document.getElementById('reset-token-badge')?.classList.remove('hidden');
         document.getElementById('reset-otp-fields')?.classList.add('hidden');
         document.getElementById('reset-new-pw')?.focus();
+      });
+    })();
+
+    async function acknowledgeIpChange() {
+      try {
+        await apiFetch('/api/my/acknowledge-ip-change', { method: 'POST', body: JSON.stringify({}) });
+      } catch (e) {}
+      document.getElementById('ip-change-banner')?.classList.add('hidden');
+    }
+
+    async function reverifyAfterIpChange() {
+      const accId = window._firstExchangeAccountId;
+      if (!accId) {
+        showTab('setup');
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/my/accounts/${accId}/test`, { method: 'POST', body: JSON.stringify({}) });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          document.getElementById('ip-change-banner')?.classList.add('hidden');
+          alert('✅ Shark Exchange verified with the new IP!');
+          refreshOverviewOnly();
+        } else {
+          alert('⚠️ Still failing: ' + (data.message || data.error || 'Please ensure the new IP is whitelisted on Shark Exchange.'));
+        }
+      } catch (e) {
+        alert('Connection test failed: ' + (e.message || e));
+      }
+    }
+
+    (function installFrontendCrashAnalytics() {
+      let sentCount = 0;
+      function sendClientError(msg, src) {
+        if (sentCount >= 5 || !msg) return;
+        sentCount += 1;
+        try {
+          fetch('/api/client-error', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: String(msg).slice(0, 400),
+              source: String(src || 'window').slice(0, 80),
+              url: window.location.pathname,
+            }),
+          }).catch(() => {});
+        } catch (e) {}
+      }
+      window.addEventListener('error', (ev) => {
+        sendClientError(ev.message || 'Script error', `${ev.filename || ''}:${ev.lineno || 0}`);
+      });
+      window.addEventListener('unhandledrejection', (ev) => {
+        const r = ev.reason;
+        sendClientError((r && r.message) ? r.message : String(r || 'Unhandled rejection'), 'unhandledrejection');
       });
     })();
   </script>

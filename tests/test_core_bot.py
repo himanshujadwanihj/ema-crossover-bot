@@ -6433,5 +6433,69 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestCrashAnalyticsAndIpChangeFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_crash_reporter_buffer_middleware_and_ip_change_lifecycle(self):
+        import tempfile
+        import crash_reporter
+        from saas_db import SaaSStore
+        import saas_routes as sr
+        from aiohttp import web
+
+        # 1. Crash reporter records structured crash and respects ring buffer
+        entry = crash_reporter.record_crash(
+            "unit_test",
+            ValueError("boom test"),
+            context="GET /api/test",
+            user_id=7,
+            notify_telegram=False,
+        )
+        self.assertEqual(entry["error_type"], "ValueError")
+        recent = crash_reporter.get_recent_crashes(limit=5)
+        self.assertTrue(any(c.get("message") == "boom test" and c.get("source") == "unit_test" for c in recent))
+
+        # 2. Middleware catches unhandled exceptions without crashing server
+        async def _bad_handler(_req):
+            raise RuntimeError("route_boom")
+
+        req_mock = MagicMock()
+        req_mock.method = "GET"
+        req_mock.path = "/api/crash-test"
+        with patch("crash_reporter.record_crash") as mock_rec:
+            resp = await sr.crash_analytics_middleware(req_mock, _bad_handler)
+        self.assertEqual(resp.status, 500)
+        self.assertTrue(mock_rec.called)
+
+        # 3. IP-change detection, notice, and auto-acknowledge lifecycle
+        with tempfile.TemporaryDirectory() as td:
+            db = SaaSStore(os.path.join(td, "saas.db"))
+            uid = db.create_user("ipuser@test.com", "pw123456", full_name="IP User")["id"]
+            with db._connect() as conn:
+                conn.execute("UPDATE users SET assigned_proxy_ip = ? WHERE id = ?", ("1.1.1.1", uid))
+            pool_mock = [{"ip": "2.2.2.2", "url": "http://u:p@2.2.2.2:8080"}]
+            with patch("saas_db.get_configured_proxy_pool", return_value=pool_mock), \
+                 patch("saas_db.resolve_proxy_url_for_ip", return_value="http://u:p@2.2.2.2:8080"):
+                proxy_res = db.get_or_assign_user_proxy(uid)
+                self.assertEqual(proxy_res["ip"], "2.2.2.2")
+                self.assertTrue(proxy_res["just_changed"])
+                self.assertEqual(proxy_res["old_ip"], "1.1.1.1")
+
+                notice = db.get_user_ip_change_notice(uid)
+                self.assertTrue(notice["changed"])
+                self.assertEqual(notice["old_ip"], "1.1.1.1")
+                self.assertEqual(notice["new_ip"], "2.2.2.2")
+
+                db.acknowledge_proxy_ip_change(uid)
+                notice_after = db.get_user_ip_change_notice(uid)
+                self.assertFalse(notice_after["changed"])
+
+                # Batch stale reassignment for admin notify
+                with db._connect() as conn:
+                    conn.execute("UPDATE users SET assigned_proxy_ip = ? WHERE id = ?", ("9.9.9.9", uid))
+                affected = db.reassign_all_stale_proxies()
+                self.assertEqual(len(affected), 1)
+                self.assertEqual(affected[0]["old_ip"], "9.9.9.9")
+                self.assertEqual(affected[0]["new_ip"], "2.2.2.2")
+
+
 if __name__ == "__main__":
     unittest.main()

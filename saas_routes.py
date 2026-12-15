@@ -417,33 +417,55 @@ def _attach_ledger_summaries(accounts: list, summaries: dict) -> list:
     for a in accounts:
         s = summaries.get(f"saas_{a.get('id')}") or {}
         a["ledger"] = {
-            "initial_capital_inr": s.get("initial_capital_inr", 50000.0),
-            "bank_withdrawn_inr": s.get("bank_withdrawn_inr", 0.0),
+            "initial_capital_inr": s.get("initial_capital_inr"),
+            "bank_withdrawn_inr": s.get("bank_withdrawn_inr"),
             "last_futures_inr": s.get("last_futures_inr"),
             "last_funding_inr": s.get("last_funding_inr"),
-            "withdrawal_events": s.get("withdrawal_events") or [],
+            "withdrawal_events": s.get("cashflow_events") or [],
+            "external_deposits_inr": s.get("external_deposits_inr"),
+            "cashflow_events": s.get("cashflow_events") or [],
         }
     return accounts
 
 
 def _summarize_worker_payload(w_id: str, name: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if payload and payload.get("status") == "online":
+        try:
+            from web_dashboard import _archive_dashboard_snapshot
+            payload = _archive_dashboard_snapshot(payload)
+        except Exception:
+            logger.exception("Worker overview evidence archive failed; withholding summary")
+            payload = None
     w = (payload or {}).get("wallet") or {}
     sc = (payload or {}).get("scorecard") or {}
+    archived = bool((payload or {}).get("evidence", {}).get("status") == "archived")
+    exchange_live = archived and "REAL LIVE" in str((payload or {}).get("mode") or "").upper()
+    cashflows_verified = exchange_live and w.get("cashflow_coverage_verified") is True
+    history_complete = exchange_live and sc.get("history_complete") is True
     return {
         "worker_id": str(w_id),
         "ledger_acc_id": str(w_id),
         "name": name,
-        "online": bool(payload and payload.get("status") == "online"),
-        "initial_capital_inr": float(w.get("initial_capital_inr", 50000.0) or 50000.0),
-        "futures_balance_inr": float(w.get("balance_inr", 0.0) or 0.0),
-        "funding_balance_inr": float(w.get("funding_balance_inr", 0.0) or 0.0),
-        "bank_withdrawn_inr": float(w.get("bank_withdrawn_inr", 0.0) or 0.0),
-        "net_profit_above_base_inr": float(sc.get("net_trade_pnl_inr", w.get("net_trade_pnl_inr", 0.0)) or 0.0),
-        "total_account_value_inr": float(w.get("total_account_value_inr", 0.0) or 0.0),
-        "roi_pct": float(sc.get("total_roi_trade_pct", w.get("total_roi_pct", 0.0)) or 0.0),
-        "total_executed": int(sc.get("total_executed", 0) or 0),
-        "active_count": len((payload or {}).get("active_positions") or []),
+        "online": bool(payload and payload.get("status") == "online" and exchange_live),
+        "initial_capital_inr": w.get("initial_capital_inr") if cashflows_verified else None,
+        "futures_balance_inr": w.get("balance_inr") if exchange_live else None,
+        "funding_balance_inr": w.get("funding_balance_inr") if exchange_live else None,
+        "bank_withdrawn_inr": w.get("bank_withdrawn_inr") if cashflows_verified else None,
+        "external_deposits_inr": w.get("external_deposits_inr") if cashflows_verified else None,
+        "net_profit_above_base_inr": sc.get("net_trade_pnl_inr") if cashflows_verified else None,
+        "total_account_value_inr": w.get("equity_inr") if exchange_live else None,
+        "roi_pct": sc.get("total_roi_trade_pct") if cashflows_verified else None,
+        "total_executed": sc.get("total_executed") if history_complete else None,
+        "history_complete": history_complete,
+        "drawdown_complete": exchange_live and sc.get("drawdown_complete") is True,
+        "max_drawdown_inr": sc.get("max_drawdown_inr") if exchange_live and sc.get("drawdown_complete") is True else None,
+        "max_drawdown_pct": sc.get("max_drawdown_pct") if exchange_live and sc.get("drawdown_complete") is True else None,
+        "cashflow_coverage_verified": cashflows_verified,
+        "active_count": len((payload or {}).get("active_positions") or []) if exchange_live else None,
         "withdrawal_events": list(w.get("withdrawal_events") or []),
+        "cashflow_events": list(w.get("withdrawal_events") or []) if cashflows_verified else [],
+        "evidence_ref": ((payload or {}).get("evidence") or {}).get("reference"),
+        "history_status": sc.get("history_status") if exchange_live else "Live exchange data unavailable",
     }
 
 
@@ -489,14 +511,15 @@ async def _get_worker_accounts_overview_async() -> list:
             "ledger_acc_id": "1",
             "name": "Main_Account",
             "online": False,
-            "initial_capital_inr": float(s1.get("initial_capital_inr", 50000.0) or 50000.0),
-            "futures_balance_inr": float(s1.get("last_futures_inr") or 0.0),
-            "funding_balance_inr": float(s1.get("last_funding_inr") or 0.0),
-            "bank_withdrawn_inr": float(s1.get("bank_withdrawn_inr") or 0.0),
-            "net_profit_above_base_inr": 0.0,
-            "total_account_value_inr": 0.0,
-            "roi_pct": 0.0,
-            "total_executed": 0,
+            "initial_capital_inr": s1.get("initial_capital_inr"),
+            "futures_balance_inr": s1.get("last_futures_inr"),
+            "funding_balance_inr": s1.get("last_funding_inr"),
+            "bank_withdrawn_inr": s1.get("bank_withdrawn_inr"),
+            "net_profit_above_base_inr": None,
+            "total_account_value_inr": None,
+            "roi_pct": None,
+            "total_executed": None,
+            "history_complete": False,
             "active_count": 0,
             "withdrawal_events": list(s1.get("withdrawal_events") or []),
             "status_note": "Worker sync timeout — retrying cleanly",
@@ -606,6 +629,9 @@ async def api_my_overview(request: web.Request) -> web.Response:
     latest_checkout = db.get_latest_user_checkout(user["id"])
     user_proxy = db.get_or_assign_user_proxy(user["id"])
     user_static_ip = user_proxy.get("ip") or _get_static_egress_ip()
+    if user_proxy.get("just_changed") and accounts:
+        asyncio.create_task(_notify_user_ip_changed(user, user_proxy.get("old_ip", ""), user_static_ip))
+    ip_change_notice = db.get_user_ip_change_notice(user["id"])
     user_clean = _sanitize_user(user)
     if user_static_ip:
         user_clean["assigned_proxy_ip"] = user_static_ip
@@ -619,6 +645,7 @@ async def api_my_overview(request: web.Request) -> web.Response:
         "latest_checkout": latest_checkout,
         "next_step": next_step,
         "static_egress_ip": user_static_ip,
+        "ip_change_notice": ip_change_notice,
         "affiliate": db.get_affiliate_config(),
         "supported_exchanges": SUPPORTED_EXCHANGES,
         "global_trading_paused": db.is_global_trading_paused(),
@@ -682,7 +709,7 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
         return err_resp
 
     from executor import executor
-    from web_dashboard import get_real_live_dashboard_payload_async, _fetch_worker_live_stats_async
+    from web_dashboard import get_real_live_dashboard_payload_async, _fetch_worker_live_stats_async, _archive_dashboard_snapshot
 
     acc_id_q = (request.query.get("account_id") or "").strip()
     db = get_saas_db()
@@ -711,6 +738,11 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
         out["connected"] = True
         out["source"] = "worker"
         out["ledger_account_id"] = str((out.get("account") or {}).get("id") or w_id or "1")
+        try:
+            out = _archive_dashboard_snapshot(out)
+        except Exception:
+            logger.exception("Worker dashboard evidence archive failed; withholding financial response")
+            return json_ok({"connected": False, "source": "worker", "message": "Supporting evidence could not be saved; dashboard data withheld."}, status=503)
         return json_ok(out)
 
     if not user_accs:
@@ -737,6 +769,11 @@ async def api_my_live_stats(request: web.Request) -> web.Response:
     payload["connected"] = True
     payload["source"] = "saas"
     payload["ledger_account_id"] = f"saas_{target_id}"
+    try:
+        payload = _archive_dashboard_snapshot(payload)
+    except Exception:
+        logger.exception("SaaS dashboard evidence archive failed; withholding financial response")
+        return json_ok({"connected": False, "source": "saas", "message": "Supporting evidence could not be saved; dashboard data withheld."}, status=503)
     return json_ok(payload)
 
 
@@ -860,6 +897,7 @@ async def _run_exchange_account_test(acc_id: int, actor_uid: int) -> Tuple[int, 
     db.touch_portal_activity(actor_uid)
     if res.get("ok"):
         db.mark_onboarding_completed(actor_uid)
+        db.acknowledge_proxy_ip_change(acc["user_id"])
     db.log_audit(actor_uid, "test_connection", "ok" if res.get("ok") else "error", res.get("message", ""), account_id=acc_id)
     return (200 if res.get("ok") else 400), res
 
@@ -889,14 +927,22 @@ async def _handle_saas_ledger_calibration(acc_id: int, body: Dict[str, Any], act
             add_withdrawal_inr=body.get("add_withdrawal_inr"),
             withdrawal_note=str(body.get("note") or ""),
             withdrawal_date=str(body.get("date") or ""),
+            initial_capital_date=str(body.get("initial_capital_date") or ""),
+            evidence_ref=str(body.get("evidence_ref") or ""),
+            event_kind=str(body.get("event_kind") or "BANK_WITHDRAWAL"),
+            event_id=str(body.get("event_id") or ""),
+            cashflow_coverage_verified=body.get("cashflow_coverage_verified") is True,
+            cashflow_coverage_evidence_ref=str(body.get("cashflow_coverage_evidence_ref") or ""),
         )
     except (ValueError, TypeError) as ve:
         return json_err(str(ve), status=400)
+    except OSError as oe:
+        return json_err(str(oe), status=500)
     get_saas_db().log_audit(
         actor_uid,
         "ledger",
         "updated",
-        f"Updated base capital/bank withdrawal for account #{acc_id} (Base=₹{summary['initial_capital_inr']:,.2f}, Bank=₹{summary['bank_withdrawn_inr']:,.2f})",
+        f"Updated evidence-backed ledger for account #{acc_id}",
         account_id=acc_id,
     )
     return json_ok({"ok": True, "ledger": summary})
@@ -1181,17 +1227,30 @@ async def api_admin_overview(request: web.Request) -> web.Response:
     overview = get_saas_db().get_admin_overview_stats()
     summaries = get_all_ledger_summaries()
     saas_bank_total = 0.0
+    saas_deposit_total = 0.0
+    saas_cashflows_complete = True
     for u in overview.get("users") or []:
         _attach_ledger_summaries(u.get("accounts") or [], summaries)
         for a in u.get("accounts") or []:
-            saas_bank_total += float((a.get("ledger") or {}).get("bank_withdrawn_inr") or 0.0)
+            ledger_row = a.get("ledger") or {}
+            if ledger_row.get("bank_withdrawn_inr") is None:
+                saas_cashflows_complete = False
+            else:
+                saas_bank_total += float(ledger_row["bank_withdrawn_inr"])
+                saas_deposit_total += float(ledger_row.get("external_deposits_inr") or 0.0)
     worker_accounts = await _get_worker_accounts_overview_async()
-    worker_bank_total = sum(float(wa.get("bank_withdrawn_inr") or 0.0) for wa in worker_accounts)
+    worker_cashflows_complete = all(wa.get("bank_withdrawn_inr") is not None for wa in worker_accounts)
+    worker_bank_total = sum(float(wa["bank_withdrawn_inr"]) for wa in worker_accounts if wa.get("bank_withdrawn_inr") is not None)
+    worker_deposits_complete = all(wa.get("external_deposits_inr") is not None for wa in worker_accounts)
+    worker_deposit_total = sum(float(wa["external_deposits_inr"]) for wa in worker_accounts if wa.get("external_deposits_inr") is not None)
     overview["worker_accounts"] = worker_accounts
     overview["ledger_totals"] = {
-        "worker_bank_withdrawn_inr": round(worker_bank_total, 2),
-        "saas_bank_withdrawn_inr": round(saas_bank_total, 2),
-        "total_bank_withdrawn_inr": round(worker_bank_total + saas_bank_total, 2),
+        "worker_bank_withdrawn_inr": round(worker_bank_total, 2) if worker_cashflows_complete else None,
+        "saas_bank_withdrawn_inr": round(saas_bank_total, 2) if saas_cashflows_complete else None,
+        "total_bank_withdrawn_inr": round(worker_bank_total + saas_bank_total, 2) if worker_cashflows_complete and saas_cashflows_complete else None,
+        "worker_external_deposits_inr": round(worker_deposit_total, 2) if worker_deposits_complete else None,
+        "saas_external_deposits_inr": round(saas_deposit_total, 2) if saas_cashflows_complete else None,
+        "total_external_deposits_inr": round(worker_deposit_total + saas_deposit_total, 2) if worker_deposits_complete and saas_cashflows_complete else None,
     }
     worker_metrics = signal_worker.get_metrics()
     proxy_pool = get_saas_db().get_proxy_pool_stats()
@@ -2026,7 +2085,132 @@ async def legal_page_handler(request: web.Request) -> web.Response:
     return _render_legal_page(request.path)
 
 
+async def _notify_user_ip_changed(user_obj: Dict[str, Any], old_ip: str, new_ip: str) -> Dict[str, bool]:
+    """Notifies an existing user via Telegram DM and Email when their static whitelist IP changes."""
+    if not new_ip or old_ip == new_ip:
+        return {"telegram": False, "email": False}
+    biz_name = (os.getenv("BUSINESS_NAME") or "AlphaSniper").strip()
+    portal_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.up.railway.app").strip().rstrip("/") + "/portal"
+    full_name = str(user_obj.get("full_name") or "Trader")
+    tg_chat_id = str(user_obj.get("telegram_chat_id") or "").strip()
+    to_email = str(user_obj.get("email") or "").strip()
+
+    tg_ok = False
+    if tg_chat_id:
+        tg_msg = (
+            f"⚠️ <b>{html.escape(biz_name)}: Server IP Updated</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Hi {html.escape(full_name)}, your dedicated trading IP has been updated for stability.\n\n"
+            f"• <b>Old IP:</b> <code>{html.escape(old_ip or '-')}</code>\n"
+            f"• <b>New IP:</b> <code>{html.escape(new_ip)}</code>\n\n"
+            f"<b>Action Required (1 min):</b>\n"
+            f"1. Open Shark Exchange → Profile → API Management\n"
+            f"2. Replace old IP with <code>{html.escape(new_ip)}</code> in your API IP Whitelist\n"
+            f"3. Open {html.escape(portal_url)} and click <b>Re-Verify Shark Connection</b>."
+        )
+        try:
+            tg_ok, _ = await send_saas_telegram_dm(tg_chat_id, tg_msg)
+        except Exception:
+            tg_ok = False
+
+    email_ok = False
+    if to_email and "@" in to_email:
+        subject = f"[{biz_name}] Action Required: Update Your Shark Exchange Whitelist IP ({new_ip})"
+        text_body = (
+            f"Hi {full_name},\n\n"
+            f"Your dedicated AlphaSniper trading IP has been updated:\n"
+            f"  Old IP: {old_ip or '-'}\n"
+            f"  New IP: {new_ip}\n\n"
+            f"To keep auto-trading uninterrupted:\n"
+            f"1. Log in to Shark Exchange -> Profile -> API Management.\n"
+            f"2. Update your API Key IP Whitelist to: {new_ip}\n"
+            f"3. Open {portal_url} and click 'Re-Verify Shark Connection'.\n\n"
+            f"— {biz_name} Team"
+        )
+        try:
+            email_ok = await send_transactional_email(
+                to_email=to_email,
+                subject=subject,
+                text_body=text_body,
+                log_label="ip_change_notice",
+            )
+        except Exception:
+            email_ok = False
+
+    return {"telegram": tg_ok, "email": email_ok}
+
+
+async def api_my_acknowledge_ip_change(request: web.Request) -> web.Response:
+    user, err_resp = require_auth(request)
+    if err_resp is not None:
+        return err_resp
+    get_saas_db().acknowledge_proxy_ip_change(user["id"])
+    return json_ok({"ok": True})
+
+
+async def api_admin_notify_ip_changes(request: web.Request) -> web.Response:
+    admin_user, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    db = get_saas_db()
+    affected = db.reassign_all_stale_proxies()
+    notified = []
+    for item in affected:
+        res = await _notify_user_ip_changed(item, item["old_ip"], item["new_ip"])
+        notified.append({**item, "notified": res})
+    db.log_audit(admin_user["id"], "admin_ip_migration", "ok", f"Migrated {len(affected)} user(s) off stale proxy IPs")
+    return json_ok({"ok": True, "migrated_count": len(affected), "users": notified})
+
+
+async def api_client_error(request: web.Request) -> web.Response:
+    rl = _check_rate_limit(request)
+    if rl is not None:
+        return rl
+    body = await read_json_body(request)
+    msg = str(body.get("message") or "").strip()
+    if not msg:
+        return json_err("Missing error message.", status=400)
+    from crash_reporter import record_crash
+    uid = None
+    try:
+        user, _ = require_auth(request)
+        if user:
+            uid = user.get("id")
+    except Exception:
+        pass
+    ctx = f"{str(body.get('url') or '')[:120]} | {str(body.get('source') or '')[:80]}"
+    record_crash("frontend_js", msg[:400], context=ctx, user_id=uid, notify_telegram=False)
+    return json_ok({"ok": True})
+
+
+async def api_admin_crashes(request: web.Request) -> web.Response:
+    _, err_resp = require_admin(request)
+    if err_resp is not None:
+        return err_resp
+    from crash_reporter import get_recent_crashes
+    return json_ok({"crashes": get_recent_crashes(limit=30)})
+
+
+@web.middleware
+async def crash_analytics_middleware(request: web.Request, handler):
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except Exception as exc:
+        from crash_reporter import record_crash
+        record_crash("saas_web.route", exc, context=f"{request.method} {request.path}")
+        if request.path.startswith("/api/"):
+            return json_err("Internal server error.", status=500)
+        return web.Response(text="Internal server error.", status=500)
+
+
 def register_saas_routes(app: web.Application) -> None:
+    from crash_reporter import init_crash_analytics, install_global_crash_hooks
+    init_crash_analytics("saas_web")
+    install_global_crash_hooks("saas_web")
+    if crash_analytics_middleware not in app.middlewares:
+        app.middlewares.append(crash_analytics_middleware)
     app.router.add_route("OPTIONS", "/api/{tail:.*}", options_preflight_handler)
 
     # Customer & Admin SaaS Portal UI + Legal / Compliance pages
@@ -2052,6 +2236,8 @@ def register_saas_routes(app: web.Application) -> None:
 
     # Authenticated Customer Portal
     app.router.add_get("/api/my/overview", api_my_overview)
+    app.router.add_post("/api/my/acknowledge-ip-change", api_my_acknowledge_ip_change)
+    app.router.add_post("/api/client-error", api_client_error)
     app.router.add_post("/api/my/portal-exit", api_my_portal_exit)
     app.router.add_put("/api/my/profile", api_my_profile_update)
     app.router.add_get("/api/my/live-stats", api_my_live_stats)
@@ -2073,6 +2259,8 @@ def register_saas_routes(app: web.Application) -> None:
 
     # Admin RBAC
     app.router.add_get("/api/admin/overview", api_admin_overview)
+    app.router.add_get("/api/admin/crashes", api_admin_crashes)
+    app.router.add_post("/api/admin/notify-ip-changes", api_admin_notify_ip_changes)
     app.router.add_post("/api/admin/accounts/{id}/ledger", api_admin_account_ledger_update)
     app.router.add_post("/api/admin/accounts/{id}/toggle", api_admin_account_toggle)
     app.router.add_post("/api/admin/accounts/{id}/test", api_admin_account_test)

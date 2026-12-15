@@ -181,26 +181,99 @@ class SaaSStore:
             self._bump_accounts_revision()
         return updated
 
-    def get_or_assign_user_proxy(self, user_id: int) -> Dict[str, str]:
-        """Returns user's sticky assigned static IP & proxy URL, assigning cleanly if unset."""
+    def get_or_assign_user_proxy(self, user_id: int) -> Dict[str, Any]:
+        """Returns user's sticky assigned static IP & proxy URL, reassigning cleanly if stale/unset."""
         pool = get_configured_proxy_pool()
         pool_ips = {e["ip"] for e in pool}
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT assigned_proxy_ip FROM users WHERE id = ?", (int(user_id),)).fetchone()
             current_ip = str(row["assigned_proxy_ip"] or "").strip() if row else ""
             if current_ip and (not pool_ips or current_ip in pool_ips):
-                return {"ip": current_ip, "url": resolve_proxy_url_for_ip(current_ip) or ""}
+                return {"ip": current_ip, "url": resolve_proxy_url_for_ip(current_ip) or "", "just_changed": False, "old_ip": ""}
             if row and pool:
                 new_ip = self._pick_proxy_ip_for_conn(conn)
                 if new_ip:
-                    conn.execute(
-                        "UPDATE users SET assigned_proxy_ip = ?, updated_at = ? WHERE id = ?",
-                        (new_ip, _utc_now_iso(), int(user_id)),
-                    )
+                    just_changed = bool(current_ip and new_ip != current_ip)
+                    if just_changed:
+                        conn.execute(
+                            "UPDATE users SET previous_proxy_ip = ?, assigned_proxy_ip = ?, proxy_ip_changed_at = ?, updated_at = ? WHERE id = ?",
+                            (current_ip, new_ip, _utc_now_iso(), _utc_now_iso(), int(user_id)),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE users SET assigned_proxy_ip = ?, updated_at = ? WHERE id = ?",
+                            (new_ip, _utc_now_iso(), int(user_id)),
+                        )
                     self._bump_accounts_revision()
-                    return {"ip": new_ip, "url": resolve_proxy_url_for_ip(new_ip) or ""}
+                    return {
+                        "ip": new_ip,
+                        "url": resolve_proxy_url_for_ip(new_ip) or "",
+                        "just_changed": just_changed,
+                        "old_ip": current_ip if just_changed else "",
+                    }
         fb_url = resolve_proxy_url_for_ip(current_ip) or ""
-        return {"ip": current_ip or (pool[0]["ip"] if pool else ""), "url": fb_url}
+        return {"ip": current_ip or (pool[0]["ip"] if pool else ""), "url": fb_url, "just_changed": False, "old_ip": ""}
+
+    def get_user_ip_change_notice(self, user_id: int) -> Dict[str, Any]:
+        """Returns pending IP-change notice details if user's assigned proxy IP changed."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT assigned_proxy_ip, previous_proxy_ip, proxy_ip_changed_at FROM users WHERE id = ?",
+                (int(user_id),),
+            ).fetchone()
+            if not row:
+                return {"changed": False, "old_ip": "", "new_ip": "", "changed_at": ""}
+            changed_at = str(row["proxy_ip_changed_at"] or "").strip()
+            old_ip = str(row["previous_proxy_ip"] or "").strip()
+            new_ip = str(row["assigned_proxy_ip"] or "").strip()
+            is_changed = bool(changed_at and old_ip and new_ip and old_ip != new_ip)
+            return {
+                "changed": is_changed,
+                "old_ip": old_ip if is_changed else "",
+                "new_ip": new_ip,
+                "changed_at": changed_at if is_changed else "",
+            }
+
+    def acknowledge_proxy_ip_change(self, user_id: int) -> None:
+        """Clears the pending IP-change banner once user verifies or dismisses it."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET proxy_ip_changed_at = '', updated_at = ? WHERE id = ?",
+                (_utc_now_iso(), int(user_id)),
+            )
+
+    def reassign_all_stale_proxies(self) -> List[Dict[str, Any]]:
+        """Reassigns all users whose assigned_proxy_ip is no longer in SHARK_PROXY_POOL and returns affected users."""
+        pool = get_configured_proxy_pool()
+        pool_ips = {e["ip"] for e in pool}
+        if not pool_ips:
+            return []
+        affected: List[Dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, email, full_name, telegram_chat_id, assigned_proxy_ip FROM users WHERE COALESCE(assigned_proxy_ip, '') != '' ORDER BY id ASC"
+            ).fetchall()
+            now_iso = _utc_now_iso()
+            for r in rows:
+                old_ip = str(r["assigned_proxy_ip"] or "").strip()
+                if old_ip and old_ip not in pool_ips:
+                    new_ip = self._pick_proxy_ip_for_conn(conn)
+                    if new_ip and new_ip != old_ip:
+                        conn.execute(
+                            "UPDATE users SET previous_proxy_ip = ?, assigned_proxy_ip = ?, proxy_ip_changed_at = ?, updated_at = ? WHERE id = ?",
+                            (old_ip, new_ip, now_iso, now_iso, int(r["id"])),
+                        )
+                        affected.append({
+                            "user_id": int(r["id"]),
+                            "email": str(r["email"] or ""),
+                            "full_name": str(r["full_name"] or ""),
+                            "telegram_chat_id": str(r["telegram_chat_id"] or ""),
+                            "old_ip": old_ip,
+                            "new_ip": new_ip,
+                        })
+            if affected:
+                self._bump_accounts_revision()
+        return affected
 
     def get_proxy_pool_stats(self) -> List[Dict[str, Any]]:
         """Returns per-IP cohort assignment counts and max capacity for Admin monitoring."""
@@ -533,6 +606,8 @@ class SaaSStore:
                     "ALTER TABLE users ADD COLUMN last_portal_seen_at TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN last_portal_left_at TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN assigned_proxy_ip TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN previous_proxy_ip TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN proxy_ip_changed_at TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN coupon_code TEXT DEFAULT ''",
                     "ALTER TABLE checkout_sessions ADD COLUMN discount_inr INTEGER DEFAULT 0",
                     "ALTER TABLE user_trade_states ADD COLUMN target_r REAL DEFAULT 0.0",
