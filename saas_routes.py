@@ -821,6 +821,7 @@ async def api_my_accounts_create(request: web.Request) -> web.Response:
         exchange=exchange,
         label=body.get("label") or "Shark Main",
         bot_enabled=bool(body.get("bot_enabled", True)),
+        auto_close_opposite_flips=bool(body.get("auto_close_opposite_flips", True)),
     )
     db.log_audit(user["id"], "account", "created", f"Connected {exchange} account ({acc['api_key_masked']})", account_id=acc["id"])
     from executor import executor
@@ -853,8 +854,13 @@ async def api_my_accounts_update(request: web.Request) -> web.Response:
         exchange=body.get("exchange") or existing["exchange"],
         label=body.get("label") if body.get("label") is not None else existing["label"],
         bot_enabled=bool(body.get("bot_enabled")) if "bot_enabled" in body else existing["bot_enabled"],
+        auto_close_opposite_flips=(
+            bool(body.get("auto_close_opposite_flips"))
+            if "auto_close_opposite_flips" in body
+            else existing.get("auto_close_opposite_flips", True)
+        ),
     )
-    db.log_audit(user["id"], "account", "updated", f"Updated account (bot_enabled={acc['bot_enabled']}, 10x / 4% fixed policy)", account_id=acc_id)
+    db.log_audit(user["id"], "account", "updated", f"Updated account (bot_enabled={acc['bot_enabled']}, auto_close_opposite_flips={acc['auto_close_opposite_flips']}, 10x / 4% fixed policy)", account_id=acc_id)
     from executor import executor
     executor.reload_accounts()
     return json_ok({"account": acc})

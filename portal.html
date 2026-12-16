@@ -1369,12 +1369,15 @@
         box.innerHTML = '<p class="text-slate-400">No exchange accounts connected yet.</p>';
         return;
       }
-      box.innerHTML = accounts.map(a => `
+      box.innerHTML = accounts.map(a => {
+        const flipGuardOn = a.auto_close_opposite_flips !== false;
+        return `
         <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
           <div class="flex items-center justify-between">
             <div>
               <div class="font-bold text-white">${escHtml(a.label)} <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 uppercase">${escHtml(a.exchange)}</span></div>
               <div class="text-[11px] text-slate-400 font-mono">Key: ${escHtml(a.api_key_masked)} | Fixed Policy: 4.0% Wallet Margin • 10x Leverage</div>
+              <div class="text-[10px] mt-0.5 ${flipGuardOn ? 'text-emerald-400' : 'text-amber-300'}">${flipGuardOn ? '🛡️ Opposite-Flip Auto-Close: ON (closes accidental flips vs active bot side)' : '⚠️ Opposite-Flip Auto-Close: OFF (alerts only on opposite flips)'}</div>
             </div>
             <span class="px-2 py-0.5 rounded text-[10px] font-bold ${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'bg-rose-500/20 text-rose-300' : (a.bot_enabled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-700 text-slate-300')}">${!(window.currentEntitlements && window.currentEntitlements.has_autotrade) ? 'STOPPED (PLAN INACTIVE)' : (a.bot_enabled ? 'ACTIVE' : 'PAUSED')}</span>
           </div>
@@ -1382,10 +1385,12 @@
           <div class="flex flex-wrap gap-2">
             <button onclick="testAccount(${a.id})" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold">🔌 Test Connection</button>
             <button onclick="toggleAccountBot(${a.id}, ${!a.bot_enabled})" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold">${a.bot_enabled ? '⏸ Pause Bot' : '▶ Resume Bot'}</button>
+            <button onclick="toggleAccountFlipGuard(${a.id}, ${!flipGuardOn})" title="Auto-close accidental opposite-direction flips on active bot trades (standalone manual trades are never closed)." class="px-2.5 py-1 rounded-lg ${flipGuardOn ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300' : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300'} font-semibold">${flipGuardOn ? '🛡️ Flip Guard: ON' : '⚠️ Flip Guard: OFF'}</button>
             <button onclick="deleteAccount(${a.id})" class="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-semibold">🗑 Disconnect</button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     async function saveExchangeAccount(e) {
@@ -1450,6 +1455,11 @@
 
     async function toggleAccountBot(accId, enabled) {
       await apiFetch(`/api/my/accounts/${accId}`, { method: 'PUT', body: JSON.stringify({ bot_enabled: enabled }) });
+      await bootPortal();
+    }
+
+    async function toggleAccountFlipGuard(accId, enabled) {
+      await apiFetch(`/api/my/accounts/${accId}`, { method: 'PUT', body: JSON.stringify({ auto_close_opposite_flips: enabled }) });
       await bootPortal();
     }
 

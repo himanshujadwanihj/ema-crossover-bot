@@ -6712,5 +6712,138 @@ class TestCrashAnalyticsAndIpChangeFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(affected[0]["new_ip"], "2.2.2.2")
 
 
+class TestSaaSPerAccountFlipGuard(unittest.IsolatedAsyncioTestCase):
+    async def test_saas_flip_guard_toggle_db_api_and_auto_close_behavior(self):
+        import json
+        import tempfile
+        import saas_db as sdb
+        import saas_routes
+        import market_cache as mc
+        from unittest.mock import patch, AsyncMock, MagicMock
+        from aiohttp.test_utils import make_mocked_request
+        from saas_security import create_access_token
+        import executor as ex_mod
+        from executor import SharkExchangeExecutor, MultiAccountExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        orig_singleton = sdb._saas_db_singleton
+        try:
+            mc.MARKET_CACHE["XRPUSDT"] = {"price_precision": 4, "qty_precision": 0, "min_qty": 1, "min_notional": 5.0}
+            with tempfile.TemporaryDirectory() as td:
+                db_path = f"{td}/flip_guard.db"
+                store = sdb.SaaSStore(db_path=db_path)
+                sdb._saas_db_singleton = store
+
+                user = store.create_user("flipper@test.local", "Pass12345!", full_name="Flipper", telegram_chat_id="991122")
+                uid = user["id"]
+                tok = create_access_token(uid, role="customer")
+                store.set_subscription(uid, "autotrade_monthly", status="active", duration_days=30)
+                acc = store.upsert_exchange_account(uid, "shark_key_fg_1234", "shark_sec_fg_1234", label="Main Shark")
+                self.assertTrue(acc["auto_close_opposite_flips"])
+
+                me = MultiAccountExecutor.__new__(MultiAccountExecutor)
+                me.accounts = []
+                me._loaded_accounts_revision = None
+                me._loaded_db_path = None
+                me._last_reload_monotonic = 0.0
+                me._max_concurrency = 5
+                with patch.object(ex_mod, "executor", me, create=True):
+                    # Turn OFF via customer PUT endpoint
+                    req_off = make_mocked_request("PUT", f"/api/my/accounts/{acc['id']}", headers={"Authorization": f"Bearer {tok}"})
+                    req_off.match_info["id"] = str(acc["id"])
+                    req_off.json = AsyncMock(return_value={"auto_close_opposite_flips": False})
+                    r_off = await saas_routes.api_my_accounts_update(req_off)
+                    self.assertEqual(r_off.status, 200)
+                    self.assertFalse(json.loads(r_off.text)["account"]["auto_close_opposite_flips"])
+
+                    # Updating label preserves auto_close_opposite_flips=False
+                    req_lbl = make_mocked_request("PUT", f"/api/my/accounts/{acc['id']}", headers={"Authorization": f"Bearer {tok}"})
+                    req_lbl.match_info["id"] = str(acc["id"])
+                    req_lbl.json = AsyncMock(return_value={"label": "Renamed Shark"})
+                    r_lbl = await saas_routes.api_my_accounts_update(req_lbl)
+                    self.assertEqual(r_lbl.status, 200)
+                    d_lbl = json.loads(r_lbl.text)["account"]
+                    self.assertEqual(d_lbl["label"], "Renamed Shark")
+                    self.assertFalse(d_lbl["auto_close_opposite_flips"])
+                    self.assertFalse(me.get_account_by_id(acc["id"]).auto_close_opposite_flips)
+
+                    # Turn ON again
+                    req_on = make_mocked_request("PUT", f"/api/my/accounts/{acc['id']}", headers={"Authorization": f"Bearer {tok}"})
+                    req_on.match_info["id"] = str(acc["id"])
+                    req_on.json = AsyncMock(return_value={"auto_close_opposite_flips": True})
+                    r_on = await saas_routes.api_my_accounts_update(req_on)
+                    self.assertEqual(r_on.status, 200)
+                    self.assertTrue(json.loads(r_on.text)["account"]["auto_close_opposite_flips"])
+                    self.assertTrue(me.get_account_by_id(acc["id"]).auto_close_opposite_flips)
+
+                # Portal HTML exposes toggle handler
+                with open("portal.html", "r", encoding="utf-8") as fh:
+                    html = fh.read()
+                self.assertIn("toggleAccountFlipGuard", html)
+                self.assertIn("auto_close_opposite_flips", html)
+
+                # Runtime executor test 1: Flip Guard ON auto-closes accidental flip vs active bot state
+                store.upsert_trade_state(uid, acc["id"], "XRPUSDT", "SELL", "open", entry_price=0.7381, initial_sl=0.7500, cur_sl=0.7500)
+                ex_on = SharkExchangeExecutor(
+                    "Saas_FlipOn", "key_on_123456", "sec_on_123456", "http://127.0.0.1",
+                    user_id=uid, account_id=acc["id"], auto_close_opposite_flips=True,
+                )
+                ex_on._known_live_positions = {"XRPUSDT": {"positionType": "SHORT", "quantity": 165, "entryPrice": 0.7381}}
+                ex_on._expected_trade_meta = {"XRPUSDT": {"direction": "SELL", "outcome": "OPEN", "placed_ts": 9999999999.0}}
+                ex_on.get_open_positions = AsyncMock(return_value=[{"symbol": "XRPUSDT", "positionType": "LONG", "quantity": 165, "entryPrice": 0.7365}])
+                ex_on.get_open_orders = AsyncMock(return_value=[])
+                ex_on.sweep_expired_entry_orders = AsyncMock(return_value=None)
+                ex_on.shark_get = AsyncMock(return_value=(200, [
+                    {"id": 67339267, "symbol": "XRPUSDT", "side": "BUY", "type": "MARKET", "placeType": "ORDER_FORM", "subType": "PRIMARY", "status": "FILLED", "executedQty": "330", "avgPrice": "0.7365", "deviceType": "ANDROID"}
+                ]))
+                ex_on.close_position_market = AsyncMock(return_value=True)
+                ex_on.place_bracket_sl_tp = AsyncMock(return_value=True)
+                ex_on.send_alert = AsyncMock()
+                with patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.7390)):
+                    await ex_on.sync_and_manage_live_orders(MagicMock())
+                ex_on.close_position_market.assert_awaited_once()
+                ex_on.place_bracket_sl_tp.assert_not_awaited()
+                self.assertNotIn("XRPUSDT", ex_on._known_live_positions)
+                self.assertIn("Flip Guard", str(ex_on.send_alert.call_args.args[0]))
+                self.assertIsNone(store.get_active_trade_state(acc["id"], "XRPUSDT"))
+
+                # Runtime executor test 2: Standalone manual position (no prior pos, no active bot state) is NEVER touched
+                ex_manual = SharkExchangeExecutor(
+                    "Saas_ManualSafe", "key_m_123456", "sec_m_123456", "http://127.0.0.1",
+                    user_id=uid, account_id=acc["id"], auto_close_opposite_flips=True,
+                )
+                ex_manual._known_live_positions = {}
+                ex_manual._expected_trade_meta = {}
+                ex_manual.close_position_market = AsyncMock(return_value=True)
+                ex_manual.send_alert = AsyncMock()
+                did_close_manual = await ex_manual._report_direction_mismatch_if_needed(
+                    MagicMock(), "XRPUSDT", "BUY", 0.7365, 100.0, None, None
+                )
+                self.assertFalse(did_close_manual)
+                ex_manual.close_position_market.assert_not_awaited()
+                ex_manual.send_alert.assert_not_awaited()
+
+                # Runtime executor test 3: Flip Guard OFF alerts ONLY and does not auto-close
+                ex_off = SharkExchangeExecutor(
+                    "Saas_FlipOff", "key_off_123456", "sec_off_123456", "http://127.0.0.1",
+                    user_id=uid, account_id=acc["id"], auto_close_opposite_flips=False,
+                )
+                ex_off._known_live_positions = {"XRPUSDT": {"positionType": "SHORT", "quantity": 165, "entryPrice": 0.7381}}
+                ex_off.shark_get = AsyncMock(return_value=(200, []))
+                ex_off.close_position_market = AsyncMock(return_value=True)
+                ex_off.send_alert = AsyncMock()
+                did_close_off = await ex_off._report_direction_mismatch_if_needed(
+                    MagicMock(), "XRPUSDT", "BUY", 0.7365, 165.0,
+                    {"positionType": "SHORT", "quantity": 165, "entryPrice": 0.7381}, None,
+                )
+                self.assertFalse(did_close_off)
+                ex_off.close_position_market.assert_not_awaited()
+                ex_off.send_alert.assert_awaited_once()
+        finally:
+            sdb._saas_db_singleton = orig_singleton
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
 if __name__ == "__main__":
     unittest.main()

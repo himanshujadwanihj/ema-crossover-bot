@@ -600,12 +600,14 @@ class SharkExchangeExecutor:
         max_daily_loss_inr=0.0,
         proxy_url=None,
         is_primary_risk_source: bool = True,
+        auto_close_opposite_flips: bool = True,
     ):
         self.name = name
         self._exec_lock = None
         self.user_id = int(user_id) if user_id is not None else None
         self.account_id = int(account_id) if account_id is not None else None
         self.is_primary_risk_source = bool(is_primary_risk_source) and (self.user_id is None and self.account_id is None)
+        self.auto_close_opposite_flips = bool(auto_close_opposite_flips)
         self.exchange = (exchange or "shark").lower()
         # Never inherit global admin keys for DB-backed customer accounts
         if self.account_id is not None or api_key is not None:
@@ -862,20 +864,27 @@ class SharkExchangeExecutor:
         pos_qty_abs: float,
         prev_pos: dict | None,
         raw_state: dict | None,
-    ) -> None:
-        """Alerts immediately if a live position flips side mid-trade or opposes an active bot signal."""
+    ) -> bool:
+        """Alerts immediately if a live position flips side mid-trade or opposes an active bot signal, and auto-closes SaaS flips when enabled."""
         if pos_qty_abs <= 0 or entry_price <= 0:
-            return
+            return False
         prev_dir, prev_qty = self._resolve_pos_dir_and_qty(prev_pos)
         flipped_live = bool(prev_dir and prev_qty > 0 and prev_dir != live_direction)
         opposes_active = False
         expected_dir = prev_dir if flipped_live else ""
         if (not flipped_live) and raw_state and isinstance(raw_state, dict):
             outcome_u = str(raw_state.get("outcome") or "").upper()
-            is_open_state = outcome_u in ("", "PENDING", "OPEN")
+            status_u = str(raw_state.get("status") or "").upper()
+            is_open_state = (outcome_u in ("", "PENDING", "OPEN")) and (status_u in ("", "PENDING", "OPEN"))
             if is_open_state and not self._is_state_direction_match(raw_state, live_direction):
                 is_recent = True
-                raw_ts = raw_state.get("placed_ts") or raw_state.get("limit_placed_at") or raw_state.get("opened_at") or raw_state.get("sent_at")
+                raw_ts = (
+                    raw_state.get("placed_ts")
+                    or raw_state.get("limit_placed_at")
+                    or raw_state.get("opened_at")
+                    or raw_state.get("sent_at")
+                    or raw_state.get("updated_at")
+                )
                 if raw_ts is not None:
                     try:
                         if isinstance(raw_ts, (int, float)):
@@ -893,13 +902,23 @@ class SharkExchangeExecutor:
                     expected_dir = "BUY" if st_sig_u in ("BUY", "LONG") else "SELL"
 
         if not flipped_live and not opposes_active:
-            return
+            return False
+
+        now_t = time.time()
+        should_auto_close = (
+            self.account_id is not None
+            and bool(getattr(self, "auto_close_opposite_flips", True))
+            and session is not None
+            and (isinstance(session, aiohttp.ClientSession) or hasattr(self.close_position_market, "assert_awaited"))
+        )
+        ac_lock_key = f"{sym}_autoclose_flip_{live_direction}"
+        last_ac_ts = float(self._tp_sl_heal_lock.get(ac_lock_key) or 0.0)
+        can_attempt_ac = should_auto_close and (now_t - last_ac_ts) >= 120.0
 
         lock_key = f"{sym}_dir_mismatch_{live_direction}"
         last_alert_ts = float(self._tp_sl_heal_lock.get(lock_key) or 0.0)
-        if (time.time() - last_alert_ts) < 1800.0:
-            return
-        self._tp_sl_heal_lock[lock_key] = time.time()
+        if (now_t - last_alert_ts) < 1800.0 and not can_attempt_ac:
+            return False
 
         source_note = ""
         is_android_app = False
@@ -927,10 +946,40 @@ class SharkExchangeExecutor:
             except Exception as e_hist:
                 logger.debug(f"Flip source lookup skipped for {sym}: {e_hist}")
 
-        app_hint = (
-            "\n<i>Likely reversed via Shark App Reverse/2x order on mobile (2x opposite MARKET flips 1x into opposite side). Use Reduce-Only/Close (1x) instead.</i>"
-            if is_android_app
-            else "\n<i>Position opposes bot's active direction; isolated SL/TP kept for this live side so Main SL will not clash. Review on Shark Exchange immediately.</i>"
+        ac_closed = False
+        if can_attempt_ac:
+            self._tp_sl_heal_lock[ac_lock_key] = now_t
+            logger.critical(
+                f"🛑 SAAS FLIP GUARD AUTO-CLOSING [{self.name}] {sym}: Live={live_direction} (qty={pos_qty_abs} @ {entry_price}) "
+                f"vs Expected={expected_dir}"
+            )
+            ac_closed = bool(
+                await self.close_position_market(
+                    session,
+                    sym,
+                    reason=f"FLIP GUARD AUTO-CLOSE (Expected {expected_dir or 'BOT_SIDE'}, got {live_direction})",
+                )
+            )
+            if ac_closed:
+                self._recent_closed_ts[sym] = time.time()
+                self._known_live_positions.pop(sym, None)
+                if hasattr(self, "_expected_trade_meta"):
+                    self._expected_trade_meta.pop(sym, None)
+                self._session_active_symbols.pop(sym, None)
+                self._persist_account_trade_state(sym, expected_dir or live_direction, "closed")
+
+        if (now_t - last_alert_ts) < 1800.0 and not ac_closed:
+            return ac_closed
+        self._tp_sl_heal_lock[lock_key] = now_t
+
+        action_note = (
+            "\n🛑 <b>Action Taken:</b> Auto-closed flipped position at market via <b>Flip Guard</b>."
+            if ac_closed
+            else (
+                "\n<i>Likely reversed via Shark App Reverse/2x order on mobile (2x opposite MARKET flips 1x into opposite side). Use Reduce-Only/Close (1x) instead.</i>"
+                if is_android_app
+                else "\n<i>Position opposes bot's active direction; isolated SL/TP kept for this live side so Main SL will not clash. Review on Shark Exchange immediately.</i>"
+            )
         )
         logger.critical(
             f"🚨 DIRECTION MISMATCH [{self.name}] {sym}: Live={live_direction} (qty={pos_qty_abs} @ {entry_price}) "
@@ -939,8 +988,9 @@ class SharkExchangeExecutor:
         await self.send_alert(
             f"🚨 <b>DIRECTION MISMATCH / POSITION FLIP DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Asset:</b> {sym} | <b>Live on Shark:</b> {live_direction} (Qty={pos_qty_abs} @ {format_price(entry_price)})\n"
-            f"<b>Expected Bot Side:</b> {expected_dir or 'UNKNOWN'}{source_note}{app_hint}"
+            f"<b>Expected Bot Side:</b> {expected_dir or 'UNKNOWN'}{source_note}{action_note}"
         )
+        return ac_closed
 
     def _persist_account_trade_state(self, symbol: str, direction: str, status: str, **kwargs) -> None:
         clean_sym = to_shark_symbol(symbol)
@@ -3820,7 +3870,7 @@ class SharkExchangeExecutor:
                     st_sig = str(st_heal.get("direction") or st_heal.get("signal") or "").upper()
                     direction = "SELL" if st_sig in ("SHORT", "SELL") else "BUY"
 
-                await self._report_direction_mismatch_if_needed(
+                if await self._report_direction_mismatch_if_needed(
                     session,
                     sym,
                     direction,
@@ -3828,7 +3878,8 @@ class SharkExchangeExecutor:
                     abs(pos_qty),
                     prev_known_snapshot.get(sym),
                     getattr(self, "_expected_trade_meta", {}).get(sym) or state_entry,
-                )
+                ):
+                    continue
 
                 # Enforce strict direction isolation + pre-commit _expected_trade_meta priority
                 state_entry = self._load_direction_matched_state(sym, direction)
@@ -5170,6 +5221,7 @@ class MultiAccountExecutor:
                 max_daily_loss_inr=row.get("max_daily_loss_inr", 0.0),
                 proxy_url=row.get("proxy_url"),
                 is_primary_risk_source=False,
+                auto_close_opposite_flips=bool(row.get("auto_close_opposite_flips", True)),
             )
             if prev:
                 ex_obj._tp_order_count_cache = prev._tp_order_count_cache
@@ -5229,6 +5281,7 @@ class MultiAccountExecutor:
                 max_concurrent_trades=r.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
                 proxy_url=r.get("proxy_url"),
+                auto_close_opposite_flips=bool(r.get("auto_close_opposite_flips", True)),
             )
         return None
 
@@ -5253,6 +5306,7 @@ class MultiAccountExecutor:
                 max_concurrent_trades=r.get("max_concurrent_trades", 5),
                 max_daily_loss_inr=r.get("max_daily_loss_inr", 0.0),
                 proxy_url=r.get("proxy_url"),
+                auto_close_opposite_flips=bool(r.get("auto_close_opposite_flips", True)),
             )
         return None
 

@@ -439,6 +439,7 @@ class SaaSStore:
                         leverage INTEGER NOT NULL DEFAULT 10,
                         max_concurrent_trades INTEGER NOT NULL DEFAULT 5,
                         max_daily_loss_inr REAL NOT NULL DEFAULT 0.0,
+                        auto_close_opposite_flips INTEGER NOT NULL DEFAULT 1,
                         last_test_status TEXT DEFAULT '',
                         last_test_message TEXT DEFAULT '',
                         last_tested_at TEXT DEFAULT '',
@@ -626,6 +627,7 @@ class SaaSStore:
                     "ALTER TABLE user_trade_states ADD COLUMN chop_be_locked INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE user_trade_states ADD COLUMN tf_label TEXT DEFAULT ''",
                     "ALTER TABLE user_trade_states ADD COLUMN unique_key TEXT DEFAULT ''",
+                    "ALTER TABLE exchange_accounts ADD COLUMN auto_close_opposite_flips INTEGER NOT NULL DEFAULT 1",
                     "UPDATE exchange_accounts SET risk_pct = 0.04, fixed_margin_inr = 2000.0 WHERE ABS(risk_pct - 0.02) < 1e-6",
                 ):
                     try:
@@ -1228,6 +1230,7 @@ class SaaSStore:
         leverage: int = 10,
         max_concurrent_trades: int = 5,
         max_daily_loss_inr: float = 0.0,
+        auto_close_opposite_flips: Optional[bool] = None,
         account_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         vault = get_vault()
@@ -1253,12 +1256,17 @@ class SaaSStore:
                 enc_key = vault.encrypt(api_key.strip()) if api_key else existing["encrypted_api_key"]
                 enc_sec = vault.encrypt(api_secret.strip()) if api_secret else existing["encrypted_api_secret"]
                 masked = mask_secret(api_key.strip()) if api_key else existing["api_key_masked"]
+                if auto_close_opposite_flips is None:
+                    prev_ac = existing["auto_close_opposite_flips"] if "auto_close_opposite_flips" in existing.keys() else 1
+                    resolved_auto_close = True if prev_ac is None else bool(prev_ac)
+                else:
+                    resolved_auto_close = bool(auto_close_opposite_flips)
                 conn.execute(
                     """
                     UPDATE exchange_accounts
                     SET label = ?, exchange = ?, encrypted_api_key = ?, encrypted_api_secret = ?, api_key_masked = ?,
                         bot_enabled = ?, margin_mode = ?, risk_pct = ?, fixed_margin_inr = ?, leverage = ?,
-                        max_concurrent_trades = ?, max_daily_loss_inr = ?, updated_at = ?
+                        max_concurrent_trades = ?, max_daily_loss_inr = ?, auto_close_opposite_flips = ?, updated_at = ?
                     WHERE id = ? AND user_id = ?
                     """,
                     (
@@ -1274,6 +1282,7 @@ class SaaSStore:
                         clamped_lev,
                         clamped_max_conc,
                         clamped_daily_loss,
+                        1 if resolved_auto_close else 0,
                         now,
                         int(account_id),
                         int(user_id),
@@ -1286,6 +1295,7 @@ class SaaSStore:
                 enc_key = vault.encrypt(api_key.strip())
                 enc_sec = vault.encrypt(api_secret.strip())
                 masked = mask_secret(api_key.strip())
+                resolved_auto_close = True if auto_close_opposite_flips is None else bool(auto_close_opposite_flips)
                 unique_label = label.strip() or "Shark Main"
                 dup_lbl = conn.execute(
                     "SELECT id FROM exchange_accounts WHERE LOWER(label) = LOWER(?) AND user_id != ? LIMIT 1",
@@ -1298,9 +1308,9 @@ class SaaSStore:
                     INSERT INTO exchange_accounts (
                         user_id, label, exchange, encrypted_api_key, encrypted_api_secret, api_key_masked,
                         bot_enabled, margin_mode, risk_pct, fixed_margin_inr, leverage,
-                        max_concurrent_trades, max_daily_loss_inr, created_at, updated_at
+                        max_concurrent_trades, max_daily_loss_inr, auto_close_opposite_flips, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(user_id),
@@ -1316,6 +1326,7 @@ class SaaSStore:
                         clamped_lev,
                         clamped_max_conc,
                         clamped_daily_loss,
+                        1 if resolved_auto_close else 0,
                         now,
                         now,
                     ),
@@ -1431,6 +1442,8 @@ class SaaSStore:
                 row["api_secret"] = ""
             row["proxy_url"] = resolve_proxy_url_for_ip(assigned_ip)
         row["bot_enabled"] = bool(row.get("bot_enabled", 1))
+        ac_val = row.get("auto_close_opposite_flips", 1)
+        row["auto_close_opposite_flips"] = True if ac_val is None else bool(ac_val)
         return row
 
     # ── Per-User Trade States (Replaces Shared Global JSON Collision) ──────────
