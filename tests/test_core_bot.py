@@ -4936,6 +4936,121 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             mock_upd.assert_called_with("HYPEUSDT", {"outcome": "CANCELLED_EXCHANGE"})
             mock_rel.assert_called_with("HYPEUSDT")
             self.assertTrue(ex_c.send_alert.called)
+
+            # 5. Pre-Night Purge Buffer (00:15-00:30 IST), RunawayChase LIMIT, Async REJECTED,
+            #    _market_placing/_expected_trade_meta race shield, & multi-account direction isolation
+            import ast
+            from datetime import datetime, timezone
+            from config import is_pre_night_purge_window, is_night_maintenance_window
+
+            # 5a. Pre-Night Purge helper window checks (UTC <-> IST +05:30)
+            self.assertFalse(is_pre_night_purge_window(datetime(2026, 12, 15, 18, 44, tzinfo=timezone.utc)))  # 00:14 IST
+            self.assertTrue(is_pre_night_purge_window(datetime(2026, 12, 15, 18, 46, tzinfo=timezone.utc)))   # 00:16 IST
+            self.assertTrue(is_pre_night_purge_window(datetime(2026, 12, 15, 18, 57, tzinfo=timezone.utc)))   # 00:27 IST
+            self.assertFalse(is_pre_night_purge_window(datetime(2026, 12, 15, 19, 0, tzinfo=timezone.utc)))   # 00:30 IST
+            self.assertTrue(is_night_maintenance_window(datetime(2026, 12, 15, 19, 0, tzinfo=timezone.utc)))
+
+            # 5b. 15M_RunawayChase uses LIMIT (no force_market: True) while 3M_BTC_SCALP keeps force_market: True
+            with open("main.py", "r", encoding="utf-8") as mf:
+                main_src = mf.read()
+            tree_m = ast.parse(main_src)
+            rc_has_fm = None
+            btc3m_has_fm = None
+            for node in ast.walk(tree_m):
+                if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "rc_candidate" for t in node.targets) and isinstance(node.value, ast.Dict):
+                    keys = [getattr(k, "value", None) for k in node.value.keys]
+                    rc_has_fm = ("force_market" in keys)
+                elif isinstance(node, ast.Dict):
+                    kv = {getattr(k, "value", None): v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+                    if isinstance(kv.get("is_btc_3m_scalp"), ast.Constant) and kv["is_btc_3m_scalp"].value is True and "force_market" in kv:
+                        btc3m_has_fm = bool(getattr(kv["force_market"], "value", False))
+            self.assertIs(rc_has_fm, False)
+            self.assertIs(btc3m_has_fm, True)
+
+            # 5c. Pre-purge window blocks LIMIT (force_market=False) without touching shark_post
+            ex_pp = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex_pp.shark_post = AsyncMock()
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_pre_night_purge_window", return_value=True), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("state.is_trading_paused", return_value=(False, 0, "")):
+                res_pp = await ex_pp.execute_signal_trade(MagicMock(), "BTC/USDT", "SELL", 45679.0, 46200.0, 44900.0, 44900.0, force_market=False)
+            self.assertEqual(res_pp["status"], "skipped")
+            self.assertIn("Pre-Night Purge Buffer", res_pp["reason"])
+            ex_pp.shark_post.assert_not_awaited()
+
+            # 5d. Async matching-engine REJECTED (HYPEUSDT case) fails fast and clears slot
+            ex_rj = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex_rj.get_open_position = AsyncMock(return_value=None)
+            ex_rj._last_positions_fetch_ok = True
+            ex_rj.has_active_trade_on_exchange = AsyncMock(return_value=False)
+            ex_rj.get_available_margin_inr = AsyncMock(return_value=50000.0)
+            ex_rj.update_leverage = AsyncMock(return_value=True)
+            ex_rj.send_alert = AsyncMock()
+            ex_rj.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "67302279", "clientOrderId": "cid_hype_rj"}}))
+            ex_rj.shark_get = AsyncMock(return_value=(200, {"status": "REJECTED", "executedQty": "0"}))
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_pre_night_purge_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("state.is_trading_paused", return_value=(False, 0, "")), \
+                 patch("executor.round_price", side_effect=lambda s, p: round(float(p), 3)), \
+                 patch("executor.round_coin_qty", side_effect=lambda s, q, price=None: round(float(q), 2)), \
+                 patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l: sl):
+                res_rj = await ex_rj.execute_signal_trade(
+                    MagicMock(), "HYPE/USDT", "BUY", 64.16, 63.13, 66.22, 66.22,
+                    target_r=2.0, unique_key="15M_Squeeze_BUY_1",
+                )
+            self.assertEqual(res_rj["status"], "error")
+            self.assertIn("REJECTED", res_rj["reason"])
+            self.assertNotIn("HYPEUSDT", ex_rj._pending_entry_orders)
+            self.assertNotIn("HYPEUSDT", ex_rj._session_active_symbols)
+            self.assertTrue(any("REJECTED BY EXCHANGE" in str(c) for c in ex_rj.send_alert.call_args_list))
+
+            # 5e. _expected_trade_meta beats stale disk 5.0R state and _market_placing lock skips premature heal
+            ex_race = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex_race._expected_trade_meta["XRPUSDT"] = {
+                "entry": 0.7381, "entry_price": 0.7381, "initial_sl": 0.7499, "cur_sl": 0.7499,
+                "tp1": 0.7145, "tp2": 0.7145, "tp3": 0.7145, "direction": "SELL", "signal": "SELL",
+                "target_r": 2.0, "full_trail_mode": True, "unique_key": "NEW_2R_XRP", "placed_ts": time.time(),
+            }
+            stale_disk = {"direction": "SELL", "entry": 0.6900, "initial_sl": 0.7000, "tp1": 0.6400, "target_r": 5.0, "unique_key": "OLD_5R_XRP"}
+            with patch("state.get_latest_symbol_state", return_value=stale_disk):
+                resolved = ex_race._load_direction_matched_state("XRPUSDT", "SELL")
+            self.assertIsNotNone(resolved)
+            self.assertAlmostEqual(float(resolved["target_r"]), 2.0, places=2)
+            self.assertEqual(resolved["unique_key"], "NEW_2R_XRP")
+
+            ex_race._tp_sl_heal_lock["XRPUSDT_market_placing"] = time.time()
+            ex_race.get_open_positions = AsyncMock(return_value=[{"positionId": "p_xrp", "symbol": "XRPUSDT", "positionType": "SHORT", "entryPrice": "0.7381", "quantity": "220"}])
+            ex_race.get_open_orders = AsyncMock(return_value=[])
+            ex_race.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex_race.place_tp_limits = AsyncMock()
+            ex_race.modify_stop_loss = AsyncMock()
+            with patch("state.get_latest_symbol_state", return_value=stale_disk):
+                await ex_race.sync_and_manage_live_orders(MagicMock())
+            ex_race.place_tp_limits.assert_not_awaited()
+
+            # 5f. Account 2 manually flipped BUY must ignore Main's global SELL state (no 3011 SL 0.7499 leak)
+            ex_a2 = SharkExchangeExecutor("Anuj Sharma", "key12345678", "sec12345678", "http://127.0.0.1", is_primary_risk_source=False)
+            ex_a2.get_open_positions = AsyncMock(return_value=[
+                {"positionId": "p_anuj_long", "symbol": "XRPUSDT", "positionType": "LONG", "entryPrice": "0.7365", "markPrice": "0.7390", "quantity": "165"}
+            ])
+            ex_a2.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "XRPUSDT", "orderId": "sl_a2", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 0.7280, "quantity": 165}
+            ])
+            ex_a2.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex_a2.place_tp_limits = AsyncMock(return_value=True)
+            ex_a2.modify_stop_loss = AsyncMock(return_value=True)
+            ex_a2.send_alert = AsyncMock()
+            main_sell_state = {"direction": "SELL", "signal": "SELL", "entry": 0.7381, "initial_sl": 0.7499, "cur_sl": 0.7499, "tp1": 0.7145, "target_r": 2.0}
+            with patch("state.get_latest_symbol_state", return_value=main_sell_state), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.7390)), \
+                 patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)), \
+                 patch("executor.enforce_sl_above_liquidation", side_effect=lambda s, e, sl, d, l, liq: sl):
+                await ex_a2.sync_and_manage_live_orders(MagicMock())
+            ex_a2.place_tp_limits.assert_awaited()
+            self.assertAlmostEqual(float(ex_a2.place_tp_limits.call_args.kwargs["initial_sl"]), 0.7280, places=4)
+            self.assertGreater(float(ex_a2.place_tp_limits.call_args.args[4]), 0.7365)
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
