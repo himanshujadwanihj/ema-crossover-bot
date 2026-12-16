@@ -371,6 +371,25 @@ def is_night_maintenance_window(now_utc=None) -> bool:
     )
 
 
+def is_pre_night_purge_window(now_utc=None) -> bool:
+    """
+    Returns True during 12:15 AM - 12:30 AM IST (15 minutes immediately before Night Purge).
+    Prevents placing fresh resting LIMIT orders that would be force-cancelled at 12:30 AM IST.
+    """
+    from datetime import datetime, timezone
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    try:
+        import zoneinfo
+        now_ist = now_utc.astimezone(zoneinfo.ZoneInfo("Asia/Kolkata"))
+    except Exception:
+        from datetime import timedelta
+        now_ist = now_utc + timedelta(hours=5, minutes=30)
+    return now_ist.hour == 0 and 15 <= now_ist.minute < 30
+
+
 def _extract_symbol_clean_base(symbol: str) -> tuple:
     clean = str(symbol or "").upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
     base = clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
