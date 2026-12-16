@@ -620,10 +620,18 @@ class SharkExchangeExecutor:
         self._pending_entry_orders = {}  # symbol -> {clientOrderId, placed_at, orderId, price, side, qty}
         self._expected_trade_meta = {}  # symbol -> expected signal metadata seeded before exchange response/state commit
         self._known_live_positions = {}  # symbol -> dict of open positions
+        self._known_open_orders_by_sym = {}  # clean_sym -> open orders seen on last sync
         self._notified_closed_ids = set()  # set of closed positionIds already notified to Telegram
         self._tp_touch_timer = {}  # symbol -> timestamp when mark price first reached TP1 (Maker Grace Period)
         self._tp_touch_target = {}  # symbol -> TP1 price armed in _tp_touch_timer
         self._notified_filled_positions = set()  # set of positionIds already notified of entry fill to Telegram
+        self._bot_closed_pos_ids = set()  # positionIds intentionally closed via close_position_market
+        self._bot_closed_order_ids = set()  # orderIds/clientOrderIds created by close_position_market
+        self._bot_closed_symbols_ts = {}  # clean_sym -> epoch ts of last bot-initiated market close
+        self._monitor_manual_close = False  # True on partner source account (Anuj) for 1-way mirror to Main
+        self._pending_manual_close_events = []  # confirmed manual closes queued for MultiAccountExecutor mirror
+        self._manual_close_probe_queue = {}  # clean_sym -> probe state for brief Shark order-history sync lag
+        self._consumed_manual_exit_order_ids = set()  # exit order IDs already processed as manual closes
         self._last_positions_fetch_ok = True
         self._last_orders_fetch_ok = True
         self._sweep_first_seen = {}  # order/symbol key -> UTC datetime fallback if exchange payload omits timestamp
@@ -662,6 +670,239 @@ class SharkExchangeExecutor:
         self._last_placed_sl.pop(clean_sym, None)
         for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail", "_market_placing", "_dir_mismatch_BUY", "_dir_mismatch_SELL"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
+
+    @staticmethod
+    def _parse_any_ts_sec(raw_ts) -> float | None:
+        """Parses epoch seconds/ms/us or ISO timestamps into UTC epoch seconds."""
+        if raw_ts is None or raw_ts == "":
+            return None
+        try:
+            if isinstance(raw_ts, (int, float)):
+                val = float(raw_ts)
+            else:
+                s_val = str(raw_ts).strip()
+                if not s_val:
+                    return None
+                if s_val.replace(".", "", 1).isdigit():
+                    val = float(s_val)
+                else:
+                    dt = datetime.fromisoformat(s_val.replace("Z", "+00:00").replace(" ", "T"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.timestamp()
+            if val > 1e14:
+                val /= 1e6
+            elif val > 1e11:
+                val /= 1000.0
+            return val if val > 0 else None
+        except Exception:
+            return None
+
+    def _is_bot_initiated_close(self, clean_sym: str, pos_id: str = "") -> bool:
+        """Returns True when this symbol/positionId was recently closed by the bot itself."""
+        if pos_id and str(pos_id) in getattr(self, "_bot_closed_pos_ids", ()):
+            return True
+        bot_ts = float((getattr(self, "_bot_closed_symbols_ts", {}) or {}).get(clean_sym) or 0.0)
+        return bot_ts > 0.0 and (time.time() - bot_ts) < 180.0
+
+    def _classify_manual_close_event(
+        self,
+        sym: str,
+        prev_pos: dict | None,
+        prev_orders: list | None,
+        closed_row: dict | None,
+        order_history_rows: list,
+    ) -> tuple[dict | None, bool]:
+        """
+        Determines whether a recently closed position on this account was manually closed on Shark.
+        Returns (manual_close_event_dict | None, conclusive_non_manual: bool).
+        Strictly ignores SL, TP LIMIT, liquidation, and bot-initiated market closes.
+        """
+        pos_id = str(
+            (closed_row or {}).get("positionId")
+            or (closed_row or {}).get("id")
+            or (prev_pos or {}).get("positionId")
+            or (prev_pos or {}).get("id")
+            or ""
+        ).strip()
+        if self._is_bot_initiated_close(sym, pos_id):
+            return None, True
+
+        pos_dir, pos_qty = self._resolve_pos_dir_and_qty(closed_row or prev_pos)
+        if pos_dir not in ("BUY", "SELL"):
+            return None, False
+        exit_side = "SELL" if pos_dir == "BUY" else "BUY"
+        opened_ts = self._parse_any_ts_sec(
+            (prev_pos or {}).get("createdAt")
+            or (prev_pos or {}).get("createdTime")
+            or (prev_pos or {}).get("time")
+            or (closed_row or {}).get("createdAt")
+        )
+
+        known_sl_ids: set[str] = set()
+        known_tp_ids: set[str] = set()
+        for o_prev in (prev_orders or []):
+            if not isinstance(o_prev, dict):
+                continue
+            ids_o = [
+                str(o_prev.get(k) or "").strip()
+                for k in ("id", "orderId", "clientOrderId")
+                if str(o_prev.get(k) or "").strip()
+            ]
+            sub_u = str(o_prev.get("subType") or "").strip().upper()
+            lnk_u = str(o_prev.get("linkType") or "").strip().upper()
+            typ_u = str(o_prev.get("type") or "").strip().upper()
+            plc_u = str(o_prev.get("placeType") or "").strip().upper()
+            if (
+                sub_u in ("STOP_LOSS", "SL")
+                or lnk_u == "ORDER_SL"
+                or typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP", "TRAILING_STOP_MARKET")
+            ):
+                known_sl_ids.update(ids_o)
+            elif (
+                sub_u in ("TAKE_PROFIT", "TP")
+                or lnk_u == "ORDER_TP"
+                or (plc_u == "POSITION" and typ_u == "LIMIT" and bool(o_prev.get("reduceOnly", True)))
+            ):
+                known_tp_ids.update(ids_o)
+
+        now_ts = time.time()
+        candidates = []
+        for idx_r, ord_row in enumerate(order_history_rows or []):
+            if not isinstance(ord_row, dict):
+                continue
+            if clean_contract_symbol(self.clean_sym(ord_row)) != sym:
+                continue
+            if str(ord_row.get("status") or "").strip().upper() != "FILLED":
+                continue
+            if str(ord_row.get("side") or "").strip().upper() != exit_side:
+                continue
+            ord_ts = self._parse_any_ts_sec(
+                ord_row.get("updatedAt") or ord_row.get("createdAt") or ord_row.get("transactTime") or ord_row.get("time")
+            )
+            if ord_ts is not None:
+                if (now_ts - ord_ts) > 900.0:
+                    continue
+                if opened_ts is not None and ord_ts < (opened_ts - 5.0):
+                    continue
+            candidates.append((ord_ts if ord_ts is not None else -float(idx_r), -idx_r, ord_row))
+
+        if not candidates:
+            return None, False
+
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        consumed_ids = self.__dict__.setdefault("_consumed_manual_exit_order_ids", set())
+        bot_ord_ids = self.__dict__.get("_bot_closed_order_ids") or set()
+
+        for _, _, ord_row in candidates:
+            oid = str(ord_row.get("orderId") or ord_row.get("id") or "").strip()
+            cid = str(ord_row.get("clientOrderId") or "").strip()
+            exit_ord_key = oid or cid
+            if exit_ord_key and exit_ord_key in consumed_ids:
+                return None, True
+            if (oid and oid in bot_ord_ids) or (cid and cid in bot_ord_ids):
+                return None, True
+
+            typ_u = str(ord_row.get("type") or "").strip().upper()
+            sub_u = str(ord_row.get("subType") or "").strip().upper()
+            lnk_u = str(ord_row.get("linkType") or "").strip().upper()
+            dev_u = str(ord_row.get("deviceType") or "").strip().upper()
+            plc_u = str(ord_row.get("placeType") or "").strip().upper()
+
+            is_sl = bool(
+                (oid and oid in known_sl_ids)
+                or (cid and cid in known_sl_ids)
+                or sub_u in ("STOP_LOSS", "SL")
+                or lnk_u == "ORDER_SL"
+                or typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP", "TRAILING_STOP_MARKET", "TAKE_PROFIT_MARKET")
+            )
+            if is_sl:
+                return None, True
+
+            is_liq = bool("LIQUIDAT" in sub_u or "ADL" in sub_u or "AUTO_DELEVERAGE" in sub_u or "LIQUIDAT" in plc_u)
+            if is_liq:
+                return None, True
+
+            is_tp = bool(
+                (oid and oid in known_tp_ids)
+                or (cid and cid in known_tp_ids)
+                or sub_u in ("TAKE_PROFIT", "TP")
+                or lnk_u == "ORDER_TP"
+            )
+            if is_tp:
+                return None, True
+
+            is_manual_market = (typ_u == "MARKET")
+            is_manual_ui_limit = (
+                typ_u == "LIMIT"
+                and dev_u in ("ANDROID", "IOS", "MOBILE", "WEB", "BROWSER")
+                and plc_u == "ORDER_FORM"
+            )
+            if is_manual_market or is_manual_ui_limit:
+                if exit_ord_key:
+                    if len(consumed_ids) > 1000:
+                        consumed_ids.clear()
+                    consumed_ids.add(exit_ord_key)
+                exit_px = float(ord_row.get("avgPrice") or ord_row.get("price") or 0.0)
+                return {
+                    "source_account": self.name,
+                    "symbol": sym,
+                    "direction": pos_dir,
+                    "pos_id": pos_id,
+                    "exit_order_id": exit_ord_key,
+                    "exit_type": typ_u,
+                    "device_type": dev_u or "UNKNOWN",
+                    "exit_price": exit_px,
+                    "qty": pos_qty,
+                    "pnl_inr": float((closed_row or {}).get("realizedProfitInMarginAsset") or 0.0),
+                    "detected_at": time.time(),
+                }, True
+            return None, True
+
+        return None, False
+
+    async def _check_manual_close_probes(self, session: aiohttp.ClientSession) -> None:
+        """Resolves queued close events on partner account using Shark order history."""
+        probe_q = self.__dict__.setdefault("_manual_close_probe_queue", {})
+        if not probe_q:
+            return
+        if not session or not (isinstance(session, aiohttp.ClientSession) or hasattr(self.shark_get, "assert_awaited")):
+            probe_q.clear()
+            return
+        try:
+            st_h, res_h = await self.shark_get(session, "/v1/order/order-history", {"pageSize": 25})
+        except Exception:
+            st_h, res_h = 0, None
+        rows_h = []
+        if st_h == 200:
+            rows_h = res_h if isinstance(res_h, list) else (res_h.get("data") or res_h.get("orders") or [] if isinstance(res_h, dict) else [])
+
+        pending_events = self.__dict__.setdefault("_pending_manual_close_events", [])
+        now_ts = time.time()
+        for q_sym in list(probe_q.keys()):
+            item = probe_q.get(q_sym) or {}
+            item["attempts"] = int(item.get("attempts") or 0) + 1
+            if st_h == 200:
+                ev, conclusive = self._classify_manual_close_event(
+                    q_sym,
+                    item.get("prev_pos"),
+                    item.get("prev_orders"),
+                    item.get("closed_row"),
+                    rows_h,
+                )
+                if ev is not None:
+                    pending_events.append(ev)
+                    probe_q.pop(q_sym, None)
+                    logger.warning(
+                        f"🚨 MANUAL CLOSE DETECTED [{self.name}] {q_sym} [{ev['direction']}] "
+                        f"via order #{ev.get('exit_order_id') or '?'} ({ev['exit_type']}, device={ev['device_type']})."
+                    )
+                    continue
+                if conclusive:
+                    probe_q.pop(q_sym, None)
+                    continue
+            if item["attempts"] >= 4 or (now_ts - float(item.get("queued_ts") or now_ts)) > 30.0:
+                probe_q.pop(q_sym, None)
 
     @staticmethod
     def _is_closed_or_cancelled_state(st: dict | None) -> bool:
@@ -3017,6 +3258,21 @@ class SharkExchangeExecutor:
                         st, res = await self.shark_post(session, "/v1/order/place-order", payload)
             if st in (200, 201):
                 logger.info(f"Position for {clean_sym} closed at MARKET on Shark Exchange ({reason}).")
+                self.__dict__.setdefault("_bot_closed_symbols_ts", {})[clean_sym] = time.time()
+                if pos_id:
+                    bot_pids = self.__dict__.setdefault("_bot_closed_pos_ids", set())
+                    if len(bot_pids) > 500:
+                        bot_pids.clear()
+                    bot_pids.add(str(pos_id))
+                if isinstance(res, dict):
+                    res_data = res.get("data") if isinstance(res.get("data"), dict) else res
+                    bot_oids = self.__dict__.setdefault("_bot_closed_order_ids", set())
+                    if len(bot_oids) > 1000:
+                        bot_oids.clear()
+                    for k_id in ("orderId", "id", "clientOrderId"):
+                        v_id = str(res_data.get(k_id) or res.get(k_id) or "").strip()
+                        if v_id:
+                            bot_oids.add(v_id)
                 
                 exit_p = float(pos.get("markPrice") or pos.get("lastPrice") or pos.get("entryPrice") or 0)
                 entry_p = float(pos.get("entryPrice") or pos.get("avgPrice") or 0)
@@ -3029,7 +3285,30 @@ class SharkExchangeExecutor:
                 pnl_str = f"+₹{pnl_inr:,.2f} INR" if pnl_inr >= 0 else f"-₹{abs(pnl_inr):,.2f} INR"
                 
                 from telegram_bot import send_text_alert
-                if "TP1" in reason.upper() or "TARGET" in reason.upper() or "TAKE PROFIT" in reason.upper():
+                if "MIRROR" in reason.upper() or "ANUJ" in reason.upper():
+                    sign = "+" if pnl_inr >= 0 else ""
+                    msg = (
+                        f"🔄 <b>MIRRORED ANUJ MANUAL CLOSE (MAIN ACCOUNT CLOSED)</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<b>Asset:</b> {clean_sym} [{pos_dir_raw}]\n"
+                        f"<b>Trigger:</b> {reason}\n"
+                        f"🎯 <b>Entry Price:</b> {format_price(entry_p, clean_sym)}  →  🏁 <b>Exit Price (Market):</b> {format_price(exit_p, clean_sym)}\n"
+                        f"<b>Quantity:</b> {pos_qty_real}\n"
+                        f"💰 <b>Estimated PnL:</b> <b>{sign}₹{pnl_inr:,.2f} INR</b> ({sign}${pnl_usdt_close:.2f} USDT)\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<i>Main_Account automatically squared off at market to match Anuj's manual close.</i>"
+                    )
+                elif "OPPOSITE DIRECTION" in reason.upper():
+                    msg = (
+                        f"🛑 <b>FLIP GUARD: POSITION CLOSED ON SHARK EXCHANGE</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<b>Asset:</b> {clean_sym} [{pos_dir_raw}]\n"
+                        f"<b>Reason:</b> {reason}\n"
+                        f"🎯 <b>Entry Price:</b> {format_price(entry_p, clean_sym)}  →  🏁 <b>Exit Price:</b> {format_price(exit_p, clean_sym)}\n"
+                        f"💰 <b>Estimated PnL:</b> {pnl_str}\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                    )
+                elif "TP1" in reason.upper() or "TARGET" in reason.upper() or "TAKE PROFIT" in reason.upper():
                     sign = "+" if pnl_inr >= 0 else ""
                     msg = (
                         f"🎯 <b>REAL LIVE TRADE: TAKE PROFIT HIT ✅ (100% PROFIT SECURED)</b>\n"
@@ -3437,6 +3716,8 @@ class SharkExchangeExecutor:
                     )
 
             if not positions and not all_orders and not self._known_live_positions:
+                if getattr(self, "_monitor_manual_close", False) and self.__dict__.get("_manual_close_probe_queue"):
+                    await self._check_manual_close_probes(session)
                 return
 
             orders_by_sym = {}
@@ -3447,8 +3728,13 @@ class SharkExchangeExecutor:
                 orders_by_sym[s].append(o)
 
             # REAL LIVE POSITION CLOSE MONITOR & NOTIFICATION
+            prev_live_map = dict(self._known_live_positions)
+            prev_orders_map = {
+                k: list(v) for k, v in (self.__dict__.get("_known_open_orders_by_sym") or {}).items()
+            }
             current_syms = {clean_contract_symbol(self.clean_sym(p)) for p in positions if clean_contract_symbol(self.clean_sym(p))}
-            just_closed = set(self._known_live_positions.keys()) - current_syms
+            just_closed = set(prev_live_map.keys()) - current_syms
+            closed_matches_by_sym = {}
             if just_closed:
                 for c_sym_done in just_closed:
                     self._reset_symbol_locks(c_sym_done)
@@ -3463,6 +3749,8 @@ class SharkExchangeExecutor:
                 if st_cl == 200 and isinstance(closed_list, list):
                     for c_sym in just_closed:
                         matched = next((cp for cp in closed_list if clean_contract_symbol(self.clean_sym(cp)) == c_sym), None)
+                        if matched:
+                            closed_matches_by_sym[c_sym] = matched
                         pos_id = str(matched.get("positionId") or matched.get("id") or "") if matched else ""
                         if matched and pos_id not in self._notified_closed_ids:
                             self._notified_closed_ids.add(pos_id)
@@ -3556,9 +3844,28 @@ class SharkExchangeExecutor:
                             except Exception as e_alert:
                                 logger.error(f"Failed to send close alert for {c_sym}: {e_alert}")
                         self._known_live_positions.pop(c_sym, None)
+
+            if getattr(self, "_monitor_manual_close", False):
+                if just_closed:
+                    probe_q = self.__dict__.setdefault("_manual_close_probe_queue", {})
+                    for c_sym_m in just_closed:
+                        prev_p_m = prev_live_map.get(c_sym_m)
+                        matched_m = closed_matches_by_sym.get(c_sym_m)
+                        pid_m = str((matched_m or prev_p_m or {}).get("positionId") or (matched_m or prev_p_m or {}).get("id") or "").strip()
+                        if not self._is_bot_initiated_close(c_sym_m, pid_m):
+                            probe_q[c_sym_m] = {
+                                "prev_pos": prev_p_m,
+                                "prev_orders": prev_orders_map.get(c_sym_m, []),
+                                "closed_row": matched_m,
+                                "attempts": 0,
+                                "queued_ts": time.time(),
+                            }
+                if self.__dict__.get("_manual_close_probe_queue"):
+                    await self._check_manual_close_probes(session)
             
             prev_known_snapshot = dict(self._known_live_positions)
             self._known_live_positions = {clean_contract_symbol(self.clean_sym(p)): p for p in positions if clean_contract_symbol(self.clean_sym(p))}
+            self._known_open_orders_by_sym = {s: list(v) for s, v in orders_by_sym.items()}
 
             # SAFETY SHIELD: Clean up any orphan position-bound orders if position is already closed
             for s_ord, ord_list in orders_by_sym.items():
@@ -4831,12 +5138,17 @@ class MultiAccountExecutor:
         self.accounts: list[SharkExchangeExecutor] = []
         self._parity_synced_pos_ids: set[tuple[str, str]] = set()
         self._parity_retry_ts: dict[str, float] = {}
+        self._mirrored_manual_close_ids: set[str] = set()
         self._dispatch_sem = asyncio.Semaphore(15)
         self._init_accounts()
 
     async def _run_bounded(self, coro_fn, max_retries: int = 2):
         """Executes an account coroutine under concurrency cap with jittered retry for high-scale stability."""
-        async with self._dispatch_sem:
+        sem = getattr(self, "_dispatch_sem", None)
+        if sem is None:
+            sem = asyncio.Semaphore(15)
+            self._dispatch_sem = sem
+        async with sem:
             for attempt in range(max_retries + 1):
                 try:
                     return await coro_fn()
@@ -4860,6 +5172,105 @@ class MultiAccountExecutor:
             for i, cfg in enumerate(configs)
         ]
         logger.info(f"🚀 MultiAccountExecutor initialized with {len(self.accounts)} active account(s): {[a.name for a in self.accounts]}")
+        self._configure_manual_close_monitors(self.accounts)
+
+    def _resolve_manual_close_mirror_pairs(self, configured_accs: list[SharkExchangeExecutor]) -> tuple[SharkExchangeExecutor | None, list[SharkExchangeExecutor]]:
+        """Resolves one-way mirror rule: partner (Anuj) manual closes mirror onto Main_Account only."""
+        if len(configured_accs) < 2:
+            return None, []
+        if os.getenv("MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN", "true").strip().lower() not in ("1", "true", "yes"):
+            return None, []
+        all_accs = [a for a in (self.__dict__.get("accounts") or configured_accs) if a.is_configured()]
+        if len(all_accs) < 2:
+            all_accs = configured_accs
+        target_acc = next((a for a in all_accs if getattr(a, "is_primary_risk_source", False)), all_accs[0])
+        if getattr(target_acc, "user_id", None) is not None:
+            return None, []
+        raw_src = os.getenv("SHARK_MANUAL_CLOSE_MIRROR_SOURCES", "2,anuj").strip()
+        tokens = [t.strip().lower() for t in raw_src.split(",") if t.strip()]
+        target_name = str(getattr(target_acc, "name", "") or "")
+        sources: list[SharkExchangeExecutor] = []
+        for idx, acc in enumerate(all_accs):
+            acc_name = str(getattr(acc, "name", "") or "")
+            if acc is target_acc or (acc_name and acc_name == target_name) or getattr(acc, "user_id", None) is not None:
+                continue
+            idx_str = str(idx + 1)
+            acc_l = acc_name.strip().lower()
+            if any((tok.isdigit() and tok == idx_str) or (not tok.isdigit() and tok in acc_l) for tok in tokens):
+                sources.append(acc)
+        return target_acc, sources
+
+    def _configure_manual_close_monitors(self, configured_accs: list[SharkExchangeExecutor]) -> None:
+        _, sources = self._resolve_manual_close_mirror_pairs(configured_accs)
+        source_ids = {id(s) for s in sources}
+        for acc in configured_accs:
+            acc._monitor_manual_close = (id(acc) in source_ids)
+
+    async def _process_mirrored_manual_closes(
+        self,
+        configured_accs: list[SharkExchangeExecutor],
+        session: aiohttp.ClientSession,
+    ) -> None:
+        """Closes Main_Account positions when Anuj manually closes a matching position on Shark."""
+        target_acc, sources = self._resolve_manual_close_mirror_pairs(configured_accs)
+        if not target_acc or not sources or not session:
+            return
+        mirrored_ids = self.__dict__.setdefault("_mirrored_manual_close_ids", set())
+        if len(mirrored_ids) > 1000:
+            mirrored_ids.clear()
+        can_query_pos = (isinstance(session, aiohttp.ClientSession) or hasattr(target_acc.get_open_position, "assert_awaited"))
+
+        for src_acc in sources:
+            src_name = str(getattr(src_acc, "name", "") or "Anuj")
+            tgt_name = str(getattr(target_acc, "name", "") or "Main_Account")
+            events = list(getattr(src_acc, "_pending_manual_close_events", []) or [])
+            if events:
+                src_acc._pending_manual_close_events.clear()
+            for ev in events:
+                c_sym = clean_contract_symbol(str(ev.get("symbol") or ""))
+                ev_dir = str(ev.get("direction") or "").upper()
+                dedup_id = str(ev.get("exit_order_id") or ev.get("pos_id") or f"{src_name}:{c_sym}:{ev_dir}")
+                if not c_sym or dedup_id in mirrored_ids:
+                    continue
+                mirrored_ids.add(dedup_id)
+
+                src_acc._recent_closed_ts[c_sym] = time.time()
+                live_main_pos = await target_acc.get_open_position(session, c_sym) if can_query_pos else target_acc._known_live_positions.get(c_sym)
+                if not live_main_pos:
+                    live_main_pos = target_acc._known_live_positions.get(c_sym)
+                if not live_main_pos:
+                    logger.info(f"🔄 Manual-close mirror [{src_name} -> {tgt_name}] skipped for {c_sym}: target account already flat.")
+                    continue
+
+                main_dir, main_qty = SharkExchangeExecutor._resolve_pos_dir_and_qty(live_main_pos)
+                if main_qty <= 0 or (ev_dir in ("BUY", "SELL") and main_dir != ev_dir):
+                    logger.warning(
+                        f"⚠️ Manual-close mirror skipped for {c_sym}: [{src_name}] closed {ev_dir}, "
+                        f"but [{tgt_name}] holds {main_dir} (qty={main_qty})."
+                    )
+                    continue
+
+                ord_tag = ev.get("exit_order_id") or "?"
+                reason_str = f"MIRROR ANUJ MANUAL CLOSE ({src_name} #{ord_tag} {ev.get('exit_type', 'MARKET')})"
+                logger.warning(f"🔄 MIRRORING {src_name} MANUAL CLOSE -> closing {tgt_name} {c_sym} [{main_dir}] qty={main_qty}")
+                if await target_acc.close_position_market(session, c_sym, reason=reason_str):
+                    main_pid = str(live_main_pos.get("positionId") or live_main_pos.get("id") or c_sym)
+                    target_acc._known_live_positions.pop(c_sym, None)
+                    target_acc._pending_entry_orders.pop(c_sym, None)
+                    target_acc._expected_trade_meta.pop(c_sym, None)
+                    target_acc._reset_symbol_locks(c_sym)
+                    target_acc._recent_closed_ts[c_sym] = time.time()
+                    parity_ids = self.__dict__.get("_parity_synced_pos_ids")
+                    if parity_ids is not None:
+                        parity_ids.add((tgt_name, main_pid))
+                        if ev.get("pos_id"):
+                            parity_ids.add((src_name, str(ev["pos_id"])))
+                    if target_acc._can_mutate_global_state():
+                        try:
+                            from state import update_latest_shark_state
+                            update_latest_shark_state(c_sym, {"outcome": "MANUAL_CLOSE", "manual_mirror_source": src_name})
+                        except Exception:
+                            pass
 
     @property
     def primary(self) -> SharkExchangeExecutor:
@@ -5246,6 +5657,7 @@ class MultiAccountExecutor:
         async def _sync_one(acc_obj):
             if (
                 acc_obj._was_idle
+                and not acc_obj.__dict__.get("_manual_close_probe_queue")
                 and (now_m - acc_obj._last_sync_at) < idle_interval
                 and (acc_obj._last_order_placed_at <= 0.0 or (now_m - acc_obj._last_order_placed_at) > 60.0)
             ):
@@ -5254,9 +5666,15 @@ class MultiAccountExecutor:
                 return await self._run_bounded(lambda a=acc_obj: a.sync_and_manage_live_orders(session), max_retries=1)
 
         configured_accs = [acc for acc in self.accounts if acc.is_configured()]
+        self._configure_manual_close_monitors(configured_accs)
         tasks = [_sync_one(acc) for acc in configured_accs]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if len(configured_accs) >= 2:
+            try:
+                await self._process_mirrored_manual_closes(configured_accs, session=session)
+            except Exception as e_mir:
+                logger.debug(f"Manual-close mirror processing error: {e_mir}")
         if len(configured_accs) >= 2 and not all(acc._was_idle for acc in configured_accs):
             try:
                 await self._check_cross_account_direction_split(configured_accs, session=session)
