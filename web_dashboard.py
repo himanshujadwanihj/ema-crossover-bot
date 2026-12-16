@@ -2086,12 +2086,70 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
     if not target_acc or not target_acc.is_configured():
         return web.json_response({"error": "Target account not configured"}, status=404)
 
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+    probe_mode = str(request.query.get("probe") or "").lower() in ("1", "true", "yes")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
         st_f, r_fut = await target_acc.shark_get(s, "/v1/wallet/futures-wallet/details")
         st_fn, r_fund = await target_acc.shark_get(s, "/v1/wallet/funding-wallet/details")
         st_tx, r_tx = await target_acc.shark_get(s, "/v1/user-data/transaction-history")
         st_tx_inr, r_tx_inr = await target_acc.shark_get(s, "/v1/user-data/transaction-history", {"marginAsset": "INR"})
         st_th, r_th = await target_acc.shark_get(s, "/v1/user-data/trade-history")
+
+        probe_results = None
+        if probe_mode:
+            nov14_ms = str(int(datetime(2026, 11, 14, 0, 0, tzinfo=timezone.utc).timestamp() * 1000))
+            now_ms = str(int(time.time() * 1000))
+            oldest_tx_ms = min((_extract_tx_time_ms(x) for x in (r_tx or []) if isinstance(x, dict)), default=0) if isinstance(r_tx, list) else 0
+            probe_calls = [
+                ("tx_start_asc", "/v1/user-data/transaction-history", {"startTimestamp": nov14_ms, "endTimestamp": now_ms, "sortOrder": "asc"}),
+                ("tx_end_oldest", "/v1/user-data/transaction-history", {"endTimestamp": str(max(1, oldest_tx_ms - 1))} if oldest_tx_ms else None),
+                ("tx_pagesize_sort", "/v1/user-data/transaction-history", {"pageSize": "100", "sortOrder": "asc"}),
+                ("tx_page2", "/v1/user-data/transaction-history", {"page": "2", "limit": "100"}),
+                ("closed_start_asc", "/v1/positions/CLOSED", {"startTimestamp": nov14_ms, "endTimestamp": now_ms, "sortOrder": "asc", "pageSize": "100"}),
+                ("closed_page2", "/v1/positions/CLOSED", {"page": "2", "limit": "100"}),
+                ("trade_start_asc", "/v1/user-data/trade-history", {"startTimestamp": nov14_ms, "endTimestamp": now_ms, "sortOrder": "asc"}),
+                ("margin_hist", "/v1/order/fetch-margin-history", None),
+                ("dep_wd_hist", "/v1/integration/deposit-withdraw-history", None),
+                ("fiat_order", "/v1/integration/fiat-order-details", None),
+                ("wallet_fiat", "/v1/wallet/fiat/history", None),
+                ("fiat_tx", "/v1/fiat/transactions", None),
+                ("fiat_dw", "/v1/fiat/deposit-withdraw-history", None),
+                ("ud_fiat", "/v1/user-data/fiat-history", None),
+                ("ud_dep", "/v1/user-data/deposit-history", None),
+                ("ud_wd", "/v1/user-data/withdraw-history", None),
+                ("wallet_inr_tx", "/v1/wallet/inr/transactions", None),
+                ("referral_hist", "/v1/user-data/referral-history", None),
+            ]
+            probe_results = {}
+            for label, ep, params in probe_calls:
+                if params is None and label == "tx_end_oldest":
+                    continue
+                st_p, r_p = await target_acc.shark_get(s, ep, params)
+                if isinstance(r_p, list):
+                    first_t = r_p[0].get("time") or r_p[0].get("updatedAt") or r_p[0].get("createdAt") if r_p and isinstance(r_p[0], dict) else None
+                    last_t = r_p[-1].get("time") or r_p[-1].get("updatedAt") or r_p[-1].get("createdAt") if r_p and isinstance(r_p[-1], dict) else None
+                    types_p = {}
+                    for row in r_p:
+                        if isinstance(row, dict):
+                            tk = str(row.get("type") or row.get("transactionType") or "ROW")
+                            types_p[tk] = types_p.get(tk, 0) + 1
+                    probe_results[label] = {"status": st_p, "count": len(r_p), "range": [first_t, last_t], "types": types_p}
+                else:
+                    probe_results[label] = {"status": st_p, "body": str(r_p)[:300]}
+            with _ledger_file_lock:
+                _l_raw = _load_accounting_ledger()
+                _rec_raw = (_l_raw.get("accounts") or {}).get(_resolve_ledger_account_id(target_acc, executor)) or {}
+                _st_trades = list((_rec_raw.get("closed_trades") or {}).values())
+                probe_results["local_ledger_breakdown"] = {
+                    "stored_closed_trades_count": len(_st_trades),
+                    "stored_closed_trades_pnl_sum": round(sum(float(x.get("pnl_inr") or 0.0) for x in _st_trades), 2),
+                    "earliest_closed_at": min((str(x.get("closed_at") or "") for x in _st_trades), default=""),
+                    "latest_closed_at": max((str(x.get("closed_at") or "") for x in _st_trades), default=""),
+                    "withdrawal_events_all": list(_rec_raw.get("withdrawal_events") or []),
+                    "deposit_events_all": list(_rec_raw.get("deposit_events") or []),
+                    "external_deposits_inr": _rec_raw.get("external_deposits_inr"),
+                    "bank_withdrawn_inr": _rec_raw.get("bank_withdrawn_inr"),
+                    "initial_capital_inr": _rec_raw.get("initial_capital_inr"),
+                }
 
     return web.json_response({
         "account": target_acc.name,
@@ -2103,6 +2161,7 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
         "trade_history_count": len(r_th) if isinstance(r_th, list) else None,
         "trade_history_sample": r_th[:5] if isinstance(r_th, list) else r_th,
         "ledger_summary": get_all_ledger_summaries().get(_resolve_ledger_account_id(target_acc, executor)),
+        "probe_results": probe_results,
     })
 
 
