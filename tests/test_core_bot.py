@@ -3739,6 +3739,38 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         )
                         self.assertIsNone(st3["unrecorded_cashflow_notice"])
                         self.assertAlmostEqual(st3["net_profit_above_capital_inr"], 0.0, places=2)
+
+                        # Fail-closed guard: transient tx API failure after init must NOT skip a ₹2,500 deposit
+                        wd._reconcile_shark_account_state(
+                            ledger_acc_id="saas_99",
+                            live_closed_trades=[],
+                            futures_balance_inr=72500.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=None,
+                        )
+                        wd._reconcile_shark_account_state(
+                            ledger_acc_id="saas_99",
+                            live_closed_trades=[],
+                            futures_balance_inr=72500.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_b2,
+                        )
+                        with patch("web_dashboard.time.time", return_value=9999999999.0):
+                            st4 = wd._reconcile_shark_account_state(
+                                ledger_acc_id="saas_99",
+                                live_closed_trades=[],
+                                futures_balance_inr=72500.0,
+                                funding_balance_inr=0.0,
+                                unrealized_pnl_inr=0.0,
+                                usd_inr_rate=102.0,
+                                live_transactions=tx_b2,
+                            )
+                        self.assertEqual(st4["unrecorded_cashflow_notice"]["kind"], "EXTERNAL_DEPOSIT")
+                        self.assertAlmostEqual(st4["unrecorded_cashflow_notice"]["amount_inr"], 2500.0, places=2)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 

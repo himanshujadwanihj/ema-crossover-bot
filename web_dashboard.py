@@ -558,6 +558,9 @@ def _track_unrecorded_cashflow_notice(
     """Detects unexplained external deposits or withdrawals to prompt evidence logging without fabricating ROI."""
     if eff_futures is None or eff_funding is None:
         return False
+    # Fail closed if transaction-history failed temporarily after initialization
+    if rec.get("tx_sync_initialized") and not exact_tx_active:
+        return False
     dirty = False
     curr_total = round(float(eff_futures) + float(eff_funding), 2)
     prev_fut = rec.get("last_futures_inr")
@@ -567,7 +570,8 @@ def _track_unrecorded_cashflow_notice(
     if exact_tx_active and tx_trading_delta is not None and prev_fut is not None and prev_fund is not None:
         prev_total = float(prev_fut) + float(prev_fund)
         now_ts = time.time()
-        thresh = 100.0
+        init_cap = float(rec.get("initial_capital_inr") or 50000.0)
+        thresh = max(50.0, round(init_cap * 0.001, 2))
         cand = rec.get("pending_cashflow_candidate")
         if isinstance(cand, dict):
             cand["tx_acc"] = float(cand.get("tx_acc", 0.0)) + float(tx_trading_delta)
