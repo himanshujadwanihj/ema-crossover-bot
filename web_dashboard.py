@@ -637,6 +637,8 @@ def calibrate_account_ledger(
     external_deposits_inr: float = None,
     add_deposit_inr: float = None,
     event_kind: str = "",
+    replace_withdrawal_events: list = None,
+    replace_deposit_events: list = None,
 ) -> dict:
     """Calibrates initial base capital, external deposits, or bank withdrawals cleanly in LEDGER_FILE."""
     with _ledger_file_lock:
@@ -714,6 +716,30 @@ def calibrate_account_ledger(
                     "amount_inr": round(set_dep - prev_dep, 2),
                     "note": (withdrawal_note or "").strip() or f"Deposits Adjusted (₹{prev_dep:,.2f} → ₹{set_dep:,.2f})",
                 })
+
+        if isinstance(replace_withdrawal_events, list):
+            clean_wd_evs = [
+                {
+                    "date": str(ev.get("date") or today_str),
+                    "amount_inr": round(float(ev.get("amount_inr") or 0.0), 2),
+                    "note": str(ev.get("note") or "Verified Bank Withdrawal"),
+                }
+                for ev in replace_withdrawal_events if isinstance(ev, dict) and float(ev.get("amount_inr") or 0.0) > 0
+            ]
+            rec["withdrawal_events"] = clean_wd_evs
+            rec["bank_withdrawn_inr"] = round(sum(ev["amount_inr"] for ev in clean_wd_evs), 2)
+
+        if isinstance(replace_deposit_events, list):
+            clean_dep_evs = [
+                {
+                    "date": str(ev.get("date") or today_str),
+                    "amount_inr": round(float(ev.get("amount_inr") or 0.0), 2),
+                    "note": str(ev.get("note") or "Verified External Deposit"),
+                }
+                for ev in replace_deposit_events if isinstance(ev, dict) and float(ev.get("amount_inr") or 0.0) > 0
+            ]
+            rec["deposit_events"] = clean_dep_evs
+            rec["external_deposits_inr"] = round(sum(ev["amount_inr"] for ev in clean_dep_evs), 2)
 
         rec.pop("pending_withdrawal_candidate", None)
         rec.pop("pending_deposit_candidate", None)
@@ -1138,38 +1164,146 @@ async def ledger_sync_worker_loop(session) -> None:
         await asyncio.sleep(interval)
 
 
+async def _fetch_paginated_shark_history_async(
+    target_acc,
+    session,
+    endpoint: str,
+    start_ms: int,
+    end_ms: int,
+    extra_params: dict = None,
+    max_pages: int = 80,
+) -> tuple:
+    """Paginates Shark/Pi42 FAPI history via startTimestamp/endTimestamp/sortOrder=asc/nextTimestamp."""
+    combined = []
+    seen_ids = set()
+    cur_start = int(start_ms)
+    last_status = 200
+    base_extra = dict(extra_params or {})
+
+    for _ in range(max_pages):
+        params = dict(base_extra)
+        params["startTimestamp"] = str(cur_start)
+        params["endTimestamp"] = str(int(end_ms))
+        params["sortOrder"] = "asc"
+        st_p, resp_p = await target_acc.shark_get(session, endpoint, params)
+        last_status = st_p
+        if st_p != 200:
+            break
+        if isinstance(resp_p, dict):
+            rows = resp_p.get("data") or []
+            next_ts = resp_p.get("nextTimestamp")
+        elif isinstance(resp_p, list):
+            rows = resp_p
+            next_ts = None
+        else:
+            break
+        if not isinstance(rows, list) or not rows:
+            break
+
+        added = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rk = str(
+                row.get("id")
+                or row.get("positionId")
+                or f"{row.get('symbol') or row.get('contractPair') or ''}|{row.get('time') or row.get('updatedAt') or ''}|{row.get('amount') or row.get('realizedProfitInMarginAsset') or ''}|{row.get('type') or ''}"
+            )
+            if rk not in seen_ids:
+                seen_ids.add(rk)
+                combined.append(row)
+                added += 1
+
+        if next_ts is None:
+            break
+        try:
+            next_ms = int(next_ts)
+        except (ValueError, TypeError):
+            break
+        if next_ms > int(end_ms):
+            break
+        if next_ms <= cur_start:
+            if added == 0:
+                break
+            next_ms = cur_start + 1
+        cur_start = next_ms
+
+    return last_status, combined
+
+
+def _row_ts_iso(val) -> str:
+    """Normalizes an ISO string or numeric epoch (ms/s) timestamp into a UTC ISO string."""
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (int, float)) or (isinstance(val, str) and val.strip().replace(".", "", 1).isdigit()):
+        try:
+            num = float(val)
+            if num > 1e12:
+                num /= 1000.0
+            if num > 1e8:
+                return datetime.fromtimestamp(num, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(round((num % 1) * 1000)):03d}Z"
+        except Exception:
+            pass
+    return str(val).strip()
+
+
+def _closed_raw_identity_keys(p: dict) -> list[str]:
+    """Returns canonical deduplication keys (exchange ID(s) when present, else normalized signature)."""
+    keys = []
+    if p.get("positionId") is not None and str(p.get("positionId")).strip():
+        keys.append(f"exid:{p.get('positionId')}")
+    if p.get("id") is not None and str(p.get("id")).strip():
+        keys.append(f"exid:{p.get('id')}")
+    if keys:
+        return keys
+    sym = str(p.get("symbol") or p.get("contractPair") or p.get("contractName") or "").upper()
+    ts = _row_ts_iso(p.get("updatedAt") or p.get("createdAt") or "")[:19]
+    try:
+        pnl = round(float(p.get("realizedProfitInMarginAsset") or 0.0), 2)
+    except Exception:
+        pnl = 0.0
+    try:
+        entry = round(float(p.get("entryPrice") or 0.0), 6)
+    except Exception:
+        entry = 0.0
+    pos_t = str(p.get("positionType") or "").upper()
+    return [f"sig:{sym}|{pos_t}|{ts}|{entry}|{pnl}"]
+
+
 async def _fetch_closed_positions_with_pagination_async(target_acc, session) -> tuple:
-    """Fetches /v1/positions/CLOSED and safely checks if broker supports page>1 history."""
+    """Fetches /v1/positions/CLOSED and backfills full session history via nextTimestamp once per worker."""
     st_cl, closed_raw = await target_acc.shark_get(session, "/v1/positions/CLOSED")
     if st_cl != 200 or not isinstance(closed_raw, list):
         return st_cl, []
 
-    combined = list(closed_raw)
+    combined = []
+    seen_ids = set()
+    for p in closed_raw:
+        if not isinstance(p, dict):
+            continue
+        ks = _closed_raw_identity_keys(p)
+        if not any(k in seen_ids for k in ks):
+            seen_ids.update(ks)
+            combined.append(p)
+
     acc_cache_k = str(getattr(target_acc, "account_id", None) or getattr(target_acc, "name", "primary"))
-    if len(closed_raw) >= 95 and _closed_pagination_cache.get(acc_cache_k, True):
-        seen_ids = {
-            str(p.get("positionId") or p.get("id") or f"{p.get('symbol')}|{p.get('updatedAt')}|{p.get('realizedProfitInMarginAsset')}")
-            for p in combined if isinstance(p, dict)
-        }
-        got_new_page = False
-        for page_num in range(2, 6):
-            st_p, p_raw = await target_acc.shark_get(session, "/v1/positions/CLOSED", {"page": str(page_num), "limit": "100"})
-            if st_p != 200 or not isinstance(p_raw, list) or not p_raw:
-                break
-            added_this_page = 0
-            for item in p_raw:
+    if len(closed_raw) >= 95 and not _closed_pagination_cache.get(f"{acc_cache_k}:synced", False):
+        nov14_ms = int(datetime(2026, 11, 14, 0, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
+        now_ms = int(time.time() * 1000)
+        st_hist, hist_rows = await _fetch_paginated_shark_history_async(
+            target_acc, session, "/v1/positions/CLOSED", nov14_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=30
+        )
+        if st_hist == 200 and hist_rows:
+            for item in hist_rows:
                 if not isinstance(item, dict):
                     continue
-                pk = str(item.get("positionId") or item.get("id") or f"{item.get('symbol')}|{item.get('updatedAt')}|{item.get('realizedProfitInMarginAsset')}")
-                if pk not in seen_ids:
-                    seen_ids.add(pk)
+                ks = _closed_raw_identity_keys(item)
+                if not any(k in seen_ids for k in ks):
+                    seen_ids.update(ks)
                     combined.append(item)
-                    added_this_page += 1
-            if added_this_page == 0:
-                break
-            got_new_page = True
-        if not got_new_page:
-            _closed_pagination_cache[acc_cache_k] = False
+            _closed_pagination_cache[f"{acc_cache_k}:synced"] = True
+        else:
+            _closed_pagination_cache[f"{acc_cache_k}:synced"] = True
     return st_cl, combined
 
 
@@ -1224,8 +1358,14 @@ def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_r
     recent_be_inr = 0.0
     if st_cl == 200 and isinstance(closed_raw, list):
         from executor import classify_realized_pnl_outcome
-        session_closed = [p for p in closed_raw if str(p.get("updatedAt", "")) >= "2026-11-14"]
-        for cp in session_closed:
+        session_closed = []
+        for p in closed_raw:
+            if not isinstance(p, dict):
+                continue
+            up_norm = _row_ts_iso(p.get("updatedAt") or p.get("createdAt") or "")
+            if up_norm >= "2026-11-14":
+                session_closed.append((p, up_norm))
+        for cp, up_at in session_closed:
             sym_c = target_acc.clean_sym(cp)
             pos_t = str(cp.get("positionType") or "SHORT").upper()
             sig_c = "BUY" if pos_t in ("LONG", "BUY") else "SELL"
@@ -1233,7 +1373,6 @@ def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_r
             pnl_usd = float(cp.get("realizedProfit") or 0.0)
             entry_c = float(cp.get("entryPrice") or 0.0)
             qty_c = abs(float(cp.get("quantity") or cp.get("positionAmount") or 0.0))
-            up_at = str(cp.get("updatedAt") or cp.get("createdAt") or "")
 
             outcome_cls = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, usd_inr_rate)
             if outcome_cls == "BE":
@@ -2069,6 +2208,8 @@ async def api_admin_ledger_handler(request: web.Request) -> web.Response:
             external_deposits_inr=body.get("external_deposits_inr"),
             add_deposit_inr=body.get("add_deposit_inr"),
             event_kind=str(body.get("event_kind") or ""),
+            replace_withdrawal_events=body.get("replace_withdrawal_events"),
+            replace_deposit_events=body.get("replace_deposit_events"),
         )
     except (ValueError, TypeError) as e:
         return web.json_response({"error": str(e)}, status=400)
@@ -2087,12 +2228,66 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
         return web.json_response({"error": "Target account not configured"}, status=404)
 
     probe_mode = str(request.query.get("probe") or "").lower() in ("1", "true", "yes")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
+    full_audit_mode = str(request.query.get("full_audit") or "").lower() in ("1", "true", "yes")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as s:
         st_f, r_fut = await target_acc.shark_get(s, "/v1/wallet/futures-wallet/details")
         st_fn, r_fund = await target_acc.shark_get(s, "/v1/wallet/funding-wallet/details")
         st_tx, r_tx = await target_acc.shark_get(s, "/v1/user-data/transaction-history")
         st_tx_inr, r_tx_inr = await target_acc.shark_get(s, "/v1/user-data/transaction-history", {"marginAsset": "INR"})
         st_th, r_th = await target_acc.shark_get(s, "/v1/user-data/trade-history")
+
+        full_audit = None
+        if full_audit_mode:
+            nov14_ist_ms = int(datetime(2026, 11, 14, 0, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
+            now_ms = int(time.time() * 1000)
+            st_all_tx, all_txs = await _fetch_paginated_shark_history_async(
+                target_acc, s, "/v1/user-data/transaction-history", nov14_ist_ms, now_ms, max_pages=80
+            )
+            st_all_cl, all_cl = await _fetch_paginated_shark_history_async(
+                target_acc, s, "/v1/positions/CLOSED", nov14_ist_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=30
+            )
+            st_recent_cl, recent_cl = await target_acc.shark_get(s, "/v1/positions/CLOSED")
+            tx_by_type_cnt = {}
+            tx_by_type_sum = {}
+            tx_by_day_sum = {}
+            exact_trading_delta = 0.0
+            for tx in all_txs:
+                t_u = str(tx.get("type") or tx.get("transactionType") or "OTHER").strip().upper()
+                amt = float(tx.get("amount") or 0.0)
+                tx_by_type_cnt[t_u] = tx_by_type_cnt.get(t_u, 0) + 1
+                tx_by_type_sum[t_u] = round(tx_by_type_sum.get(t_u, 0.0) + amt, 2)
+                exact_trading_delta += amt
+                day_k = str(tx.get("time") or "")[:10]
+                if day_k:
+                    tx_by_day_sum[day_k] = round(tx_by_day_sum.get(day_k, 0.0) + amt, 2)
+            cl_sum = round(sum(float(p.get("realizedProfitInMarginAsset") or 0.0) for p in all_cl), 2)
+            fut_d = r_fut.get("data") if isinstance(r_fut, dict) and isinstance(r_fut.get("data"), dict) else (r_fut if isinstance(r_fut, dict) else {})
+            fund_d = r_fund.get("data") if isinstance(r_fund, dict) and isinstance(r_fund.get("data"), dict) else (r_fund if isinstance(r_fund, dict) else {})
+            fut_bal = target_acc._extract_numeric_field(fut_d, ("walletBalance", "inrBalance", "totalBalance"), default=0.0)
+            fund_bal = target_acc._extract_numeric_field(fund_d, ("inrBalance", "walletBalance"), default=0.0)
+            exact_trading_delta = round(exact_trading_delta, 2)
+            implied_net_cash_in = round((fut_bal + fund_bal) - exact_trading_delta, 2)
+            full_audit = {
+                "since_ist": "2026-11-14T00:00:00+05:30",
+                "tx_status": st_all_tx,
+                "tx_total_fetched": len(all_txs),
+                "tx_earliest": all_txs[0].get("time") if all_txs else None,
+                "tx_latest": all_txs[-1].get("time") if all_txs else None,
+                "tx_by_type_count": tx_by_type_cnt,
+                "tx_by_type_sum_inr": tx_by_type_sum,
+                "exact_trading_delta_inr": exact_trading_delta,
+                "closed_positions_status": st_all_cl,
+                "closed_positions_fetched": len(all_cl),
+                "closed_positions_pnl_sum_inr": cl_sum,
+                "closed_earliest": _row_ts_iso(all_cl[0].get("updatedAt") or all_cl[0].get("createdAt")) if all_cl else None,
+                "closed_latest": _row_ts_iso(all_cl[-1].get("updatedAt") or all_cl[-1].get("createdAt")) if all_cl else None,
+                "closed_paginated_sample": all_cl[:2],
+                "closed_recent_sample": recent_cl[:2] if isinstance(recent_cl, list) else recent_cl,
+                "live_futures_inr": round(fut_bal, 2),
+                "live_funding_inr": round(fund_bal, 2),
+                "implied_net_cash_in_inr": implied_net_cash_in,
+                "tx_daily_net_inr": tx_by_day_sum,
+            }
 
         probe_results = None
         if probe_mode:
@@ -2162,6 +2357,7 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
         "trade_history_sample": r_th[:5] if isinstance(r_th, list) else r_th,
         "ledger_summary": get_all_ledger_summaries().get(_resolve_ledger_account_id(target_acc, executor)),
         "probe_results": probe_results,
+        "full_audit": full_audit,
     })
 
 

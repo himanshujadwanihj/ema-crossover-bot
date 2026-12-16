@@ -5590,6 +5590,13 @@ class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
         from executor import MultiAccountExecutor, SharkExchangeExecutor
 
         orig_mc = dict(mc.MARKET_CACHE)
+        import state as st_mod
+        orig_st_cache = st_mod._state_cache
+        st_mod._state_cache = {}
+        p_st_load = patch("state._load", return_value={})
+        p_st_save = patch("state._save")
+        p_st_load.start()
+        p_st_save.start()
         try:
             for sym_k, p_prec, q_prec in (("CLUSDT", 2, 1), ("SOLUSDT", 2, 2), ("BNBUSDT", 2, 2), ("ETHUSDT", 2, 3), ("XRPUSDT", 4, 0)):
                 mc.MARKET_CACHE[sym_k] = {"price_precision": p_prec, "qty_precision": q_prec, "min_qty": 0.1, "min_notional": 5.0}
@@ -5786,8 +5793,121 @@ class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
                 acc_m_lag.close_position_market.assert_awaited_once()
                 self.assertFalse(acc3._monitor_manual_close)
         finally:
+            p_st_load.stop()
+            p_st_save.stop()
+            st_mod._state_cache = orig_st_cache
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
+
+
+class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
+    async def test_paginated_history_closed_merge_and_replace_events(self):
+        import web_dashboard
+        import tempfile
+        from executor import SharkExchangeExecutor
+
+        acc = SharkExchangeExecutor("Main_Account", "k12345678", "s12345678", "http://127.0.0.1", is_primary_risk_source=True)
+        # 1. _fetch_paginated_shark_history_async follows nextTimestamp & deduplicates overlap
+        pages = [
+            (200, {"data": [{"id": "t1", "amount": 100.0}, {"id": "t2", "amount": -10.0}], "nextTimestamp": 1763500000000}),
+            (200, {"data": [{"id": "t2", "amount": -10.0}, {"id": "t3", "amount": 55.0}], "nextTimestamp": None}),
+        ]
+        idx = [0]
+
+        async def _fake_shark_get(_s, ep, params=None):
+            if "transaction-history" in ep:
+                res = pages[min(idx[0], len(pages) - 1)]
+                idx[0] += 1
+                return res
+            if ep == "/v1/positions/CLOSED" and params and "startTimestamp" in params:
+                return 200, {
+                    "data": [
+                        {
+                            "id": 9001,
+                            "contractPair": "ETHUSDT",
+                            "positionType": "SHORT",
+                            "entryPrice": 2000.0,
+                            "quantity": 0.1,
+                            "realizedProfitInMarginAsset": 125.0,
+                            "realizedProfit": 1.25,
+                            "updatedAt": "2026-11-28T10:00:00.000Z",
+                        },
+                        {
+                            "id": 9002,
+                            "contractPair": "WLFIUSDT",
+                            "positionType": "LONG",
+                            "entryPrice": 0.15,
+                            "quantity": 1000.0,
+                            "realizedProfitInMarginAsset": 340.5,
+                            "realizedProfit": 3.40,
+                            "updatedAt": 1794740000000,  # epoch ms (~2026-11-15 UTC)
+                        },
+                    ],
+                    "nextTimestamp": None,
+                }
+            # Unpaginated latest window (95+ items so backfill runs)
+            latest_rows = [
+                {
+                    "positionId": 9001,
+                    "symbol": "ETHUSDT",
+                    "positionType": "SHORT",
+                    "entryPrice": 2000.0,
+                    "quantity": 0.1,
+                    "realizedProfitInMarginAsset": 125.0,
+                    "realizedProfit": 1.25,
+                    "updatedAt": "2026-11-28T10:00:00.000Z",
+                }
+            ]
+            for k_i in range(95):
+                latest_rows.append({
+                    "positionId": 10000 + k_i,
+                    "symbol": "SOLUSDT",
+                    "positionType": "SHORT",
+                    "entryPrice": 150.0,
+                    "quantity": 1.0,
+                    "realizedProfitInMarginAsset": 10.0,
+                    "realizedProfit": 0.1,
+                    "updatedAt": f"2026-12-{(k_i // 24) + 1:02d}T{k_i % 24:02d}:00:00.000Z",
+                })
+            return 200, latest_rows
+
+        acc.shark_get = _fake_shark_get
+        st_tx, rows_tx = await web_dashboard._fetch_paginated_shark_history_async(
+            acc, MagicMock(), "/v1/user-data/transaction-history", 1763000000000, 1797400000000
+        )
+        self.assertEqual(st_tx, 200)
+        self.assertEqual([r["id"] for r in rows_tx], ["t1", "t2", "t3"])
+
+        # 2. _fetch_closed_positions_with_pagination_async merges contractPair + epoch ms without duplicates
+        web_dashboard._closed_pagination_cache.clear()
+        st_cl, merged_cl = await web_dashboard._fetch_closed_positions_with_pagination_async(acc, MagicMock())
+        self.assertEqual(st_cl, 200)
+        # 96 unique from unpaginated (9001 + 95 SOL) + 1 new historical (9002 WLFIUSDT) = 97
+        self.assertEqual(len(merged_cl), 97)
+        formatted, _ = web_dashboard._format_closed_trades_from_raw(acc, st_cl, merged_cl, 100.0)
+        wlfi_rows = [t for t in formatted if t["symbol"] == "WLFIUSDT"]
+        self.assertEqual(len(wlfi_rows), 1)
+        self.assertTrue(wlfi_rows[0]["closed_at"].startswith("2026-11-"))
+
+        # 3. calibrate_account_ledger replace_withdrawal_events / replace_deposit_events
+        with tempfile.TemporaryDirectory() as tmpd:
+            ledger_p = os.path.join(tmpd, "ledger.json")
+            with patch.object(web_dashboard, "LEDGER_FILE", ledger_p):
+                summary = web_dashboard.calibrate_account_ledger(
+                    ledger_acc_id="1",
+                    replace_withdrawal_events=[
+                        {"date": "2026-11-29", "amount_inr": 3328.0, "note": "Verified Withdrawal - BANK"},
+                        {"date": "2026-12-06", "amount_inr": 2037.0, "note": "Verified Withdrawal - BANK"},
+                    ],
+                    replace_deposit_events=[
+                        {"date": "2026-12-09", "amount_inr": 2500.0, "note": "Verified Deposit - UPI"},
+                        {"date": "2026-12-15", "amount_inr": 20000.0, "note": "Verified Deposit - UPI"},
+                    ],
+                )
+                self.assertEqual(summary["bank_withdrawn_inr"], 5365.0)
+                self.assertEqual(summary["external_deposits_inr"], 22500.0)
+                self.assertEqual(len(summary["withdrawal_events"]), 2)
+                self.assertEqual(len(summary["deposit_events"]), 2)
 
 
 if __name__ == "__main__":
