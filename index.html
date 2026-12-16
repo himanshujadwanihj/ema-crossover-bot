@@ -160,8 +160,8 @@
               <option value="1">👑 1. Main_Account</option>
             </select>
             <div class="text-right">
-              <div class="text-xs text-slate-400">Hourly Auto-Refresh</div>
-              <div class="text-sm font-mono font-bold text-sky-400" id="live-countdown">Next in: 59m 50s</div>
+              <div class="text-xs text-slate-400">Live Auto-Sync (2s)</div>
+              <div class="text-sm font-mono font-bold text-sky-400" id="live-countdown">Next in: 2s</div>
             </div>
             <button onclick="fetchLiveStats(true)" id="btn-refresh-live" class="px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-400 text-white transition-all shadow-lg shadow-sky-500/30 flex items-center gap-1.5">
               <span>🔄</span> Refresh Now
@@ -2120,24 +2120,31 @@
     updateCalculator();
   </script>
 
-  <!-- LIVE DATA HOURLY SYNC SCRIPT -->
+  <!-- LIVE DATA CONTINUOUS 2S SYNC SCRIPT -->
   <script>
-    let countdownSecs = 3600;
+    const LIVE_POLL_INTERVAL_SECS = 2;
+    let countdownSecs = LIVE_POLL_INTERVAL_SECS;
 
     function startLiveCountdown() {
       setInterval(() => {
+        if (document.hidden) return;
         if (countdownSecs > 0) {
           countdownSecs--;
-          const m = Math.floor(countdownSecs / 60);
-          const s = countdownSecs % 60;
           const el = document.getElementById('live-countdown');
-          if (el) el.innerText = 'Next in: ' + m + 'm ' + (s < 10 ? '0' : '') + s + 's';
+          if (el) el.innerText = 'Next in: ' + countdownSecs + 's';
         } else {
-          countdownSecs = 3600;
+          countdownSecs = LIVE_POLL_INTERVAL_SECS;
           fetchLiveStats();
         }
       }, 1000);
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        countdownSecs = LIVE_POLL_INTERVAL_SECS;
+        fetchLiveStats();
+      }
+    });
 
     // Audit dashboard strictly displays Account 1 (Main_Account) only — never client/Anuj accounts.
     const activeAccountId = '1';
@@ -2176,7 +2183,9 @@
 
       if (data) {
         if (tsEl) tsEl.dataset.syncedOnce = '1';
-        countdownSecs = 3600;
+        countdownSecs = LIVE_POLL_INTERVAL_SECS;
+        const cdEl = document.getElementById('live-countdown');
+        if (cdEl) cdEl.innerText = 'Next in: ' + LIVE_POLL_INTERVAL_SECS + 's';
         const sel = document.getElementById('account-selector');
         if (sel) sel.classList.add('hidden');
         renderLiveDashboard(data);

@@ -658,7 +658,7 @@
         renderDashboard(data);
         const syncEl = document.getElementById('sync-status');
         if (syncEl) {
-          syncEl.textContent = `● Synced: ${data.timestamp_ist || 'Live (8s loop)'}`;
+          syncEl.textContent = `● Synced: ${data.timestamp_ist || 'Live (2s loop)'}`;
           syncEl.classList.remove('text-rose-400');
           syncEl.classList.add('text-emerald-400/90');
         }
@@ -1061,10 +1061,13 @@
     configureHostLinks();
     fetchDashboardData(false);
 
-    // Auto-refresh continuously every 8 seconds
+    // Auto-refresh continuously every 2 seconds when visible
     setInterval(() => {
-      fetchDashboardData(false);
-    }, 8000);
+      if (!document.hidden) fetchDashboardData(false);
+    }, 2000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) fetchDashboardData(false);
+    });
   </script>
 </body>
 </html>

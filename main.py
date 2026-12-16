@@ -2251,6 +2251,10 @@ async def main_loop():
                     await asyncio.sleep(5)
 
             asyncio.create_task(tp_monitor_worker())
+            from config import PAPER_TRADING_ENABLED as _ledger_paper_flag
+            if not _ledger_paper_flag:
+                from web_dashboard import ledger_sync_worker_loop
+                asyncio.create_task(ledger_sync_worker_loop(session))
             from message_sync import start_deletion_sync_watcher
             asyncio.create_task(start_deletion_sync_watcher())
 
