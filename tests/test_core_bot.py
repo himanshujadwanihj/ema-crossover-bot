@@ -5807,18 +5807,36 @@ class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
         from executor import SharkExchangeExecutor
 
         acc = SharkExchangeExecutor("Main_Account", "k12345678", "s12345678", "http://127.0.0.1", is_primary_risk_source=True)
-        # 1. _fetch_paginated_shark_history_async follows nextTimestamp & deduplicates overlap
+        # 1. _fetch_paginated_shark_history_async overlaps boundary ms (-1ms) & follows nextTimestamp without missing sibling rows
         pages = [
-            (200, {"data": [{"id": "t1", "amount": 100.0}, {"id": "t2", "amount": -10.0}], "nextTimestamp": 1763500000000}),
-            (200, {"data": [{"id": "t2", "amount": -10.0}, {"id": "t3", "amount": 55.0}], "nextTimestamp": None}),
+            (200, {
+                "data": [
+                    {"id": "t1", "time": "2026-11-14T18:00:00.000Z", "amount": 100.0},
+                    {"id": "t2", "time": "2026-11-15T10:00:00.000Z", "amount": -10.0},
+                ],
+                "nextTimestamp": 1794736800001,  # simulates Shark jumping past sibling at exact 10:00:00.000Z
+            }),
+            (200, {
+                "data": [
+                    {"id": "t2", "time": "2026-11-15T10:00:00.000Z", "amount": -10.0},
+                    {"id": "t2b_sibling", "time": "2026-11-15T10:00:00.000Z", "amount": -1.8},
+                    {"id": "t3", "time": "2026-11-15T10:05:00.000Z", "amount": 55.0},
+                ],
+                "nextTimestamp": None,
+            }),
         ]
-        idx = [0]
+        seen_starts = []
 
         async def _fake_shark_get(_s, ep, params=None):
             if "transaction-history" in ep:
-                res = pages[min(idx[0], len(pages) - 1)]
-                idx[0] += 1
-                return res
+                s_val = int((params or {}).get("startTimestamp", 0))
+                seen_starts.append(s_val)
+                if s_val <= 1794679200000:
+                    return pages[0]
+                if s_val <= 1794736800000:
+                    return pages[1]
+                # If caller blindly used nextTimestamp=1794736800001, t2b_sibling would be missed!
+                return 200, {"data": [pages[1][1]["data"][2]], "nextTimestamp": None}
             if ep == "/v1/positions/CLOSED" and params and "startTimestamp" in params:
                 return 200, {
                     "data": [
@@ -5873,10 +5891,11 @@ class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
 
         acc.shark_get = _fake_shark_get
         st_tx, rows_tx = await web_dashboard._fetch_paginated_shark_history_async(
-            acc, MagicMock(), "/v1/user-data/transaction-history", 1763000000000, 1797400000000
+            acc, MagicMock(), "/v1/user-data/transaction-history", 1794679200000, 1797400000000
         )
         self.assertEqual(st_tx, 200)
-        self.assertEqual([r["id"] for r in rows_tx], ["t1", "t2", "t3"])
+        self.assertEqual([r["id"] for r in rows_tx], ["t1", "t2", "t2b_sibling", "t3"])
+        self.assertTrue(len(seen_starts) == 2 and seen_starts[1] < 1794736800001)
 
         # 2. _fetch_closed_positions_with_pagination_async merges contractPair + epoch ms without duplicates
         web_dashboard._closed_pagination_cache.clear()

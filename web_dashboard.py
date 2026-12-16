@@ -1164,6 +1164,31 @@ async def ledger_sync_worker_loop(session) -> None:
         await asyncio.sleep(interval)
 
 
+def _extract_history_row_ms(row: dict) -> int:
+    """Extracts epoch milliseconds from a Shark transaction or closed-position row."""
+    if not isinstance(row, dict):
+        return 0
+    for k in ("time", "updatedAt", "createdAt", "timestamp"):
+        v = row.get(k)
+        if v is None or v == "":
+            continue
+        if isinstance(v, (int, float)):
+            num = float(v)
+            return int(num * 1000) if num < 1e12 else int(num)
+        s = str(v).strip()
+        if s.replace(".", "", 1).isdigit():
+            num = float(s)
+            return int(num * 1000) if num < 1e12 else int(num)
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except Exception:
+            pass
+    return 0
+
+
 async def _fetch_paginated_shark_history_async(
     target_acc,
     session,
@@ -1173,7 +1198,7 @@ async def _fetch_paginated_shark_history_async(
     extra_params: dict = None,
     max_pages: int = 80,
 ) -> tuple:
-    """Paginates Shark/Pi42 FAPI history via startTimestamp/endTimestamp/sortOrder=asc/nextTimestamp."""
+    """Paginates Shark/Pi42 FAPI history via startTimestamp/endTimestamp/sortOrder=asc with 1ms boundary overlap."""
     combined = []
     seen_ids = set()
     cur_start = int(start_ms)
@@ -1203,9 +1228,13 @@ async def _fetch_paginated_shark_history_async(
             break
 
         added = 0
+        page_max_ms = 0
         for row in rows:
             if not isinstance(row, dict):
                 continue
+            r_ms = _extract_history_row_ms(row)
+            if r_ms > page_max_ms:
+                page_max_ms = r_ms
             rk = str(
                 row.get("id")
                 or row.get("positionId")
@@ -1222,13 +1251,18 @@ async def _fetch_paginated_shark_history_async(
             next_ms = int(next_ts)
         except (ValueError, TypeError):
             break
-        if next_ms > int(end_ms):
+        if next_ms > int(end_ms) and (page_max_ms == 0 or page_max_ms > int(end_ms)):
             break
-        if next_ms <= cur_start:
-            if added == 0:
-                break
-            next_ms = cur_start + 1
-        cur_start = next_ms
+        # Shark's nextTimestamp frequently jumps past sibling rows at the exact boundary millisecond.
+        # Overlap by 1ms before page_max_ms whenever possible so same-ms fills/fees are never skipped.
+        if page_max_ms > cur_start + 1:
+            cur_start = page_max_ms - 1
+        elif next_ms > cur_start:
+            cur_start = min(next_ms, int(end_ms)) if page_max_ms <= cur_start else next_ms
+        elif added > 0:
+            cur_start = cur_start + 1
+        else:
+            break
 
     return last_status, combined
 
@@ -2278,7 +2312,7 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
                         added_b += 1
                 if min_ms < nov14_ist_ms or len(rows_b) < 20 or (min_ms >= cur_end and added_b == 0):
                     break
-                cur_end = min_ms - 1 if min_ms >= cur_end else min_ms
+                cur_end = (min_ms + 1) if (0 < min_ms < cur_end - 1) else (cur_end - 1)
                 if cur_end < nov14_ist_ms:
                     break
 
