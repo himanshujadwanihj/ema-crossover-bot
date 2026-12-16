@@ -1528,6 +1528,7 @@ def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_r
                 status_c = "STOP LOSS HIT"
 
             formatted_closed.append({
+                "position_id": str(cp.get("positionId") or cp.get("id") or ""),
                 "symbol": sym_c,
                 "signal": sig_c,
                 "status": status_c,
@@ -1921,6 +1922,8 @@ async def get_real_live_dashboard_payload_async(
                 "available_margin_inr": round(raw_avail, 2),
                 "locked_margin_inr": round(raw_locked, 2),
                 "initial_capital_inr": initial_cap,
+                "bot_start_date_ist": "2026-11-14T00:00:00+05:30" if str(ledger_acc_id) == "1" else "2026-11-24T00:00:00+05:30",
+                "cashflow_coverage_verified": bool(acc_summary.get("archived_tx_count", 0) > 0),
                 "total_roi_pct": roi_pct,
                 "net_trade_pnl_inr": net_trade_pnl_inr,
                 "net_trade_pnl_usd": net_trade_pnl_usd,
@@ -1960,6 +1963,7 @@ async def get_real_live_dashboard_payload_async(
                 "profit_factor": acc_summary["profit_factor"],
                 "active_unrealized_pnl_inr": round(total_live_unrealized_inr, 2),
                 "pre_archive_included": acc_summary["pre_archive_included"],
+                "history_complete": bool(acc_summary.get("archived_tx_count", 0) > 0),
             },
             "lifecycle_funnel": {
                 "active_in_trade_count": len(formatted_active),
