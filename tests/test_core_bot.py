@@ -7194,7 +7194,12 @@ class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
                     acc.send_alert = AsyncMock()
                     return acc
 
-                with patch.dict(os.environ, {"SAAS_WEB_ONLY": "false"}):
+                import state as st_mod
+                orig_st_cache = st_mod._state_cache
+                st_mod._state_cache = {}
+                with patch.dict(os.environ, {"SAAS_WEB_ONLY": "false"}), \
+                     patch("state._load", return_value={}), \
+                     patch("state._save"):
                     # 0. Default OFF (User Directive): Anuj manual close MUST NOT monitor or close Main_Account
                     acc_m0 = _make_acc("Main_Account", True)
                     acc_m0._known_live_positions = {"CLUSDT": {"positionId": "pm_cl0", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32}}
@@ -7364,9 +7369,125 @@ class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(acc3._monitor_manual_close)
                     self.assertFalse(saas_u._monitor_manual_close)
         finally:
+            try:
+                st_mod._state_cache = orig_st_cache
+            except Exception:
+                pass
             sdb._saas_db_singleton = orig_singleton
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
+
+
+class TestSharkSaasPaginatedBackfill(unittest.IsolatedAsyncioTestCase):
+    async def test_saas_multi_page_closed_coverage_overlap_and_full_tx_archive(self):
+        import web_dashboard as wd
+        import tempfile
+        from executor import SharkExchangeExecutor
+
+        acc = SharkExchangeExecutor("Coming_User", "k12345678", "s12345678", "http://127.0.0.1", user_id=9, account_id=42)
+        seen_tx_starts = []
+
+        async def _saas_shark_get(_s, ep, params=None):
+            if ep == "/v1/positions/CLOSED":
+                s_ts = int((params or {}).get("startTimestamp", 0))
+                if s_ts == 0:
+                    # Page 1 has 100 items, nextTimestamp jumps, totalCount=102 -> MUST paginate!
+                    rows_p1 = [
+                        {
+                            "id": 20000 + i,
+                            "contractPair": "SOLUSDT",
+                            "positionType": "SHORT",
+                            "entryPrice": 150.0,
+                            "quantity": 1.0,
+                            "realizedProfitInMarginAsset": 10.0,
+                            "createdAt": f"2026-12-{(i // 24) + 1:02d}T{i % 24:02d}:00:00.000Z",
+                            "updatedAt": f"2026-12-{(i // 24) + 1:02d}T{i % 24:02d}:05:00.000Z",
+                        }
+                        for i in range(100)
+                    ]
+                    return 200, {"data": rows_p1, "totalCount": 102, "nextTimestamp": 1796500000001}
+                return 200, {
+                    "data": [
+                        {
+                            "id": 20100,
+                            "contractPair": "ETHUSDT",
+                            "positionType": "LONG",
+                            "entryPrice": 2500.0,
+                            "quantity": 0.1,
+                            "realizedProfitInMarginAsset": 140.0,
+                            "createdAt": "2026-12-06T00:00:00.000Z",
+                            "updatedAt": "2026-12-06T00:10:00.000Z",
+                        },
+                        {
+                            "id": 20101,
+                            "contractPair": "WLFIUSDT",
+                            "positionType": "SHORT",
+                            "entryPrice": 0.15,
+                            "quantity": 500.0,
+                            "realizedProfitInMarginAsset": 35.0,
+                            "createdAt": "2026-12-06T00:00:00.000Z",
+                            "updatedAt": 1796600000000,
+                        },
+                    ],
+                    "totalCount": 102,
+                    "nextTimestamp": None,
+                }
+            if "transaction-history" in ep:
+                if params and "startTimestamp" in params:
+                    s_ts = int(params["startTimestamp"])
+                    seen_tx_starts.append(s_ts)
+                    if s_ts == 0:
+                        return 200, {
+                            "data": [
+                                {"id": 1, "type": "COMMISSION", "amount": -10.0, "time": "2026-12-01T10:00:00.000Z"},
+                                {"id": 2, "type": "COMMISSION", "amount": -5.0, "time": "2026-12-02T10:00:00.000Z"},
+                            ],
+                            "nextTimestamp": 1796205600001,  # jumps past 10:00:00.000Z
+                        }
+                    if s_ts <= 1796205600000:
+                        return 200, {
+                            "data": [
+                                {"id": 2, "type": "COMMISSION", "amount": -5.0, "time": "2026-12-02T10:00:00.000Z"},
+                                {"id": 200, "type": "REALIZED_PNL", "amount": 250.0, "time": "2026-12-02T10:00:00.000Z"},
+                                {"id": 201, "type": "GST_ON_FUNDING_FEE", "amount": -3.0, "time": "2026-12-02T12:00:00.000Z"},
+                            ],
+                            "nextTimestamp": None,
+                        }
+                return 200, [{"id": 300 + j, "type": "COMMISSION", "amount": -1.0, "time": "2026-12-10T10:00:00.000Z"} for j in range(96)]
+            return 404, {}
+
+        acc.shark_get = _saas_shark_get
+        orig_cov = dict(wd._closed_history_coverage)
+        wd._closed_history_coverage.clear()
+        wd._tx_full_backfill_cache.clear()
+        try:
+            st_cl, merged_cl = await wd._fetch_closed_positions_with_pagination_async(acc, MagicMock())
+            self.assertEqual(st_cl, 200)
+            self.assertEqual(len(merged_cl), 102)
+            cache_k = f"{acc.user_id}_{acc.account_id}_{acc.name}"
+            self.assertTrue(wd._closed_history_coverage[cache_k])
+            formatted_cl, _, skipped = wd._format_closed_trades_from_raw(acc, st_cl, merged_cl, 100.0)
+            self.assertEqual(skipped, 0)
+            self.assertEqual(len(formatted_cl), 102)
+            self.assertTrue(any(t["symbol"] == "WLFIUSDT" and t["closed_at"].startswith("2026-12-") for t in formatted_cl))
+
+            with tempfile.TemporaryDirectory() as tmpd:
+                ledger_p = os.path.join(tmpd, "saas_ledger.json")
+                with patch.object(wd, "LEDGER_FILE", ledger_p):
+                    ledger_acc_id = wd._resolve_ledger_account_id(acc, MagicMock())
+                    with wd._ledger_file_lock:
+                        wd._save_accounting_ledger({"accounts": {ledger_acc_id: {"closed_trades": {}}}})
+                    _, cu_rows = await wd._fetch_transaction_history_with_catchup_async(acc, MagicMock(), set())
+                    ran_bf = await wd._ensure_full_tx_archive_async(acc, MagicMock(), ledger_acc_id, cu_rows)
+                    self.assertTrue(ran_bf)
+                    self.assertEqual(seen_tx_starts[1], 1796205599999)  # 1ms overlap caught id=200!
+                    sums = wd.get_all_ledger_summaries()[ledger_acc_id]
+                    self.assertAlmostEqual(sums["archived_tx_summary"]["realized_pnl_inr"], 250.0, places=2)
+                    self.assertAlmostEqual(sums["archived_tx_summary"]["commission_inr"], -111.0, places=2)
+                    self.assertAlmostEqual(sums["archived_tx_summary"]["gst_inr"], -3.0, places=2)
+        finally:
+            wd._closed_history_coverage.clear()
+            wd._closed_history_coverage.update(orig_cov)
 
 
 if __name__ == "__main__":
