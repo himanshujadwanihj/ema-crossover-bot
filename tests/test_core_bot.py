@@ -3653,10 +3653,112 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                         return 404, {}
 
                     mock_bg_acc.shark_get = AsyncMock(side_effect=_bg_get)
+                    mock_bg_acc.send_alert = AsyncMock()
                     with patch.object(executor, "accounts", [mock_bg_acc]):
                         await wd.sync_all_ledgers_background_once(MagicMock(), poll_closed=False)
                     bg_sum = wd.get_all_ledger_summaries()["1"]
                     self.assertEqual(bg_sum["archived_tx_summary"]["total_tx_count"], 1)
+
+                    # Fail-closed guard: when tx_sync_initialized=True & transaction-history fails (live_transactions=None),
+                    # wallet jump must NOT advance baseline snapshot so no deposit is ever lost across a transient error!
+                    s_fc = wd._reconcile_shark_account_state(
+                        ledger_acc_id="5",
+                        live_closed_trades=[],
+                        futures_balance_inr=73283.20,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        live_transactions=None,
+                    )
+                    self.assertAlmostEqual(s_fc["external_deposits_inr"], 20000.0, places=2)
+
+                    # Once transaction-history recovers + Funding->Futures 1-tick API skew occurs:
+                    # First commit the ₹2,500 deposit via tx-active confirmation (with small ₹150 topup test next)
+                    wd._reconcile_shark_account_state(
+                        ledger_acc_id="5",
+                        live_closed_trades=[],
+                        futures_balance_inr=73283.20,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        live_transactions=tx_batch3,
+                    )
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_fc2 = wd._reconcile_shark_account_state(
+                            ledger_acc_id="5",
+                            live_closed_trades=[],
+                            futures_balance_inr=73283.20,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_batch3,
+                        )
+                    self.assertAlmostEqual(s_fc2["external_deposits_inr"], 22500.0, places=2)
+
+                    # Small ₹150 deposit (<₹250 legacy floor) STILL detected under exact tx mode!
+                    wd._reconcile_shark_account_state(
+                        ledger_acc_id="5",
+                        live_closed_trades=[],
+                        futures_balance_inr=73283.20,
+                        funding_balance_inr=150.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        live_transactions=tx_batch3,
+                    )
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_sm = wd._reconcile_shark_account_state(
+                            ledger_acc_id="5",
+                            live_closed_trades=[],
+                            futures_balance_inr=73283.20,
+                            funding_balance_inr=150.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_batch3,
+                        )
+                    self.assertAlmostEqual(s_sm["external_deposits_inr"], 22650.0, places=2)
+
+                    # Funding -> Futures 1-tick API skew race (`funding` drops ₹150 before `futures` reflects it) produces ZERO fake withdrawal/deposit
+                    wd._reconcile_shark_account_state(
+                        ledger_acc_id="5",
+                        live_closed_trades=[],
+                        futures_balance_inr=73283.20,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        live_transactions=tx_batch3,
+                    )
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_skew_ok = wd._reconcile_shark_account_state(
+                            ledger_acc_id="5",
+                            live_closed_trades=[],
+                            futures_balance_inr=73433.20,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_batch3,
+                        )
+                    self.assertEqual(s_skew_ok["bank_withdrawn_inr"], 0.0)
+                    self.assertAlmostEqual(s_skew_ok["external_deposits_inr"], 22650.0, places=2)
+
+                    # Background sync_all_ledgers_background_once sends Telegram alert on auto-detected deposit
+                    fut_bg_val = ["62500.0"]
+
+                    async def _bg_get_dep(_s, ep, params=None):
+                        if "futures-wallet" in ep:
+                            return 200, {"walletBalance": fut_bg_val[0], "marginBalance": fut_bg_val[0], "lockedBalance": "0"}
+                        if "funding-wallet" in ep:
+                            return 200, {"inrBalance": "0"}
+                        if "transaction-history" in ep:
+                            return 200, [{"id": 9001, "type": "COMMISSION", "amount": -4.5, "symbol": "ETHUSDT", "time": "2026-12-16T11:00:00Z"}]
+                        return 200, []
+
+                    mock_bg_acc.shark_get = AsyncMock(side_effect=_bg_get_dep)
+                    with patch.object(executor, "accounts", [mock_bg_acc]):
+                        await wd.sync_all_ledgers_background_once(MagicMock(), poll_closed=False)
+                        with patch("web_dashboard.time.time", return_value=9999999999.0):
+                            await wd.sync_all_ledgers_background_once(MagicMock(), poll_closed=False)
+                    mock_bg_acc.send_alert.assert_awaited()
+                    self.assertIn("EXTERNAL DEPOSIT AUTO-DETECTED", str(mock_bg_acc.send_alert.call_args.args[0]))
 
 
 class TestWorkerSaasFanoutBridge(unittest.IsolatedAsyncioTestCase):

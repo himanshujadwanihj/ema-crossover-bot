@@ -462,6 +462,7 @@ def _update_withdrawal_tracking(
     fees_paid_inr: float = None,
     trading_delta_override: float = None,
     exact_tx_active: bool = False,
+    detected_cashflows_out: list = None,
 ) -> bool:
     """Auto-detects external deposits plus Funding->Bank & Futures->Bank withdrawals safely."""
     dirty = False
@@ -484,32 +485,32 @@ def _update_withdrawal_tracking(
     if prev_fund is not None and prev_fut is not None:
         fund_drop = float(prev_fund) - eff_funding
         fast_thresh = (
-            max(100.0, round(initial_cap_cur * 0.002, 2))
+            max(50.0, round(initial_cap_cur * 0.001, 2))
             if exact_tx_active
             else max(250.0, round(initial_cap_cur * 0.005, 2))
         )
         now_ts = time.time()
         prev_total = float(prev_fut) + float(prev_fund)
         curr_total = eff_futures + eff_funding
-        if fund_drop >= 1.0:
-            for k_cand in ("pending_withdrawal_candidate", "pending_deposit_candidate"):
-                if k_cand in rec:
-                    rec.pop(k_cand, None)
-                    dirty = True
+        cand_w = rec.get("pending_withdrawal_candidate")
+        cand_d = rec.get("pending_deposit_candidate")
+
+        if (not exact_tx_active) and fund_drop >= 1.0 and not isinstance(cand_d, dict) and not isinstance(cand_w, dict):
             fut_expected = float(trading_delta_override) if use_tx_override else newly_closed_pnl
             fut_gain_non_trade = (eff_futures - float(prev_fut)) - fut_expected
             bank_out = max(0.0, round(fund_drop - max(0.0, fut_gain_non_trade), 2))
             if bank_out >= 1.0:
                 rec["bank_withdrawn_inr"] = round(float(rec.get("bank_withdrawn_inr", 0.0)) + bank_out, 2)
-                rec.setdefault("withdrawal_events", []).append({
+                ev_w = {
                     "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                     "amount_inr": bank_out,
                     "note": f"Auto-detected Funding Wallet withdrawal to Bank (₹{bank_out:,.2f})",
-                })
+                }
+                rec.setdefault("withdrawal_events", []).append(ev_w)
+                if isinstance(detected_cashflows_out, list):
+                    detected_cashflows_out.append({"kind": "BANK_WITHDRAWAL", **ev_w})
                 dirty = True
         else:
-            cand_w = rec.get("pending_withdrawal_candidate")
-            cand_d = rec.get("pending_deposit_candidate")
             if isinstance(cand_w, dict):
                 cand_w["closed_pnl_acc"] = float(cand_w.get("closed_pnl_acc", 0.0)) + expected_trade_delta
                 cand_fee_delta = (
@@ -530,14 +531,22 @@ def _update_withdrawal_tracking(
                     advance_snapshot = False
                     dirty = True
                 else:
-                    if eff_funding <= float(cand_w.get("prev_fund", 0.0)) + 10.0:
+                    if exact_tx_active or eff_funding <= float(cand_w.get("prev_fund", 0.0)) + 10.0:
                         bank_out = round(verified_drop, 2)
                         rec["bank_withdrawn_inr"] = round(float(rec.get("bank_withdrawn_inr", 0.0)) + bank_out, 2)
-                        rec.setdefault("withdrawal_events", []).append({
+                        from_funding = (float(cand_w.get("prev_fund", 0.0)) - eff_funding) >= (bank_out * 0.5)
+                        ev_w = {
                             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                             "amount_inr": bank_out,
-                            "note": f"Auto-detected Futures→Bank withdrawal (₹{bank_out:,.2f})",
-                        })
+                            "note": (
+                                f"Auto-detected Funding Wallet withdrawal to Bank (₹{bank_out:,.2f})"
+                                if from_funding
+                                else f"Auto-detected Futures→Bank withdrawal (₹{bank_out:,.2f})"
+                            ),
+                        }
+                        rec.setdefault("withdrawal_events", []).append(ev_w)
+                        if isinstance(detected_cashflows_out, list):
+                            detected_cashflows_out.append({"kind": "BANK_WITHDRAWAL", **ev_w})
                     rec.pop("pending_withdrawal_candidate", None)
                     dirty = True
             elif isinstance(cand_d, dict):
@@ -562,11 +571,14 @@ def _update_withdrawal_tracking(
                 else:
                     ext_in = round(verified_gain, 2)
                     rec["external_deposits_inr"] = round(float(rec.get("external_deposits_inr", 0.0)) + ext_in, 2)
-                    rec.setdefault("deposit_events", []).append({
+                    ev_d = {
                         "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                         "amount_inr": ext_in,
                         "note": f"Auto-detected External Deposit (₹{ext_in:,.2f})",
-                    })
+                    }
+                    rec.setdefault("deposit_events", []).append(ev_d)
+                    if isinstance(detected_cashflows_out, list):
+                        detected_cashflows_out.append({"kind": "EXTERNAL_DEPOSIT", **ev_d})
                     rec.pop("pending_deposit_candidate", None)
                     dirty = True
             else:
@@ -574,8 +586,10 @@ def _update_withdrawal_tracking(
                 unexplained_gain = curr_total - (prev_total + expected_trade_delta)
                 if (
                     unexplained_drop >= fast_thresh
-                    and (float(prev_fut) - eff_futures) >= fast_thresh
-                    and eff_funding <= float(prev_fund) + 10.0
+                    and (
+                        exact_tx_active
+                        or ((float(prev_fut) - eff_futures) >= fast_thresh and eff_funding <= float(prev_fund) + 10.0)
+                    )
                 ):
                     rec["pending_withdrawal_candidate"] = {
                         "prev_total": round(prev_total, 2),
@@ -844,9 +858,14 @@ def _reconcile_shark_account_state(
         if not wallet_api_ok and rec.get("last_futures_inr") is not None:
             eff_futures = float(rec["last_futures_inr"])
 
-        # Detect external deposits + Funding->Bank & Futures->Bank withdrawals when BOTH live wallet APIs succeed
+        # Fail-closed guard: once tx-history sync is active, never advance baseline/cashflows
+        # during a transient /v1/user-data/transaction-history failure (`live_transactions is None`).
+        tx_fail_closed = bool(rec.get("tx_sync_initialized") and not exact_tx_active)
+        newly_detected_cashflows = []
+
+        # Detect external deposits + Funding->Bank & Futures->Bank withdrawals when live APIs succeed
         initial_cap_cur = float(rec.get("initial_capital_inr") or 50000.0)
-        if wallet_api_ok and funding_api_ok and not env_withdrawn:
+        if wallet_api_ok and funding_api_ok and not env_withdrawn and not tx_fail_closed:
             if _update_withdrawal_tracking(
                 rec=rec,
                 initial_cap_cur=initial_cap_cur,
@@ -856,6 +875,7 @@ def _reconcile_shark_account_state(
                 fees_paid_inr=fees_paid_inr,
                 trading_delta_override=tx_trading_delta if exact_tx_active else None,
                 exact_tx_active=exact_tx_active,
+                detected_cashflows_out=newly_detected_cashflows,
             ):
                 dirty = True
 
@@ -922,6 +942,7 @@ def _reconcile_shark_account_state(
             "roi_pct": roi_pct,
             "withdrawal_events": list(rec.get("withdrawal_events", []))[-10:][::-1],
             "deposit_events": list(rec.get("deposit_events", []))[-10:][::-1],
+            "newly_detected_cashflows": newly_detected_cashflows,
             "archived_tx_summary": tx_summary,
             "archived_tx_count": int(tx_summary.get("total_tx_count") or 0),
             "archived_fees_inr": archived_fees_inr,
@@ -1042,7 +1063,7 @@ async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll
                 target_acc, st_cl, closed_raw, executor_ref.usd_inr_rate
             )
 
-        return _reconcile_shark_account_state(
+        summary = _reconcile_shark_account_state(
             ledger_acc_id=ledger_acc_id,
             live_closed_trades=formatted_closed,
             futures_balance_inr=wallet_info["raw_total"],
@@ -1053,6 +1074,37 @@ async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll
             funding_api_ok=wallet_info["funding_api_ok"],
             live_transactions=live_txs,
         )
+        new_cfs = (summary or {}).get("newly_detected_cashflows") or []
+        if new_cfs:
+            import inspect
+            send_fn = getattr(target_acc, "send_alert", None)
+            if callable(send_fn):
+                for cf in new_cfs:
+                    kind_cf = cf.get("kind")
+                    amt_cf = float(cf.get("amount_inr") or 0.0)
+                    if kind_cf == "EXTERNAL_DEPOSIT":
+                        msg_cf = (
+                            f"💰 <b>EXTERNAL DEPOSIT AUTO-DETECTED ({target_acc.name})</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"<b>Added Deposit:</b> +₹{amt_cf:,.2f} (Excluded from Profit)\n"
+                            f"<b>New Base + Deposits Capital:</b> ₹{summary['contributed_capital_inr']:,.2f}\n"
+                            f"<b>Real Net Profit:</b> {'+' if summary['net_profit_above_capital_inr'] >= 0 else ''}₹{summary['net_profit_above_capital_inr']:,.2f} ({summary['roi_pct']:.2f}% ROI)"
+                        )
+                    else:
+                        msg_cf = (
+                            f"🏦 <b>BANK WITHDRAWAL AUTO-DETECTED ({target_acc.name})</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"<b>Withdrawn:</b> ₹{amt_cf:,.2f}\n"
+                            f"<b>Total Bank Withdrawn:</b> ₹{summary['bank_withdrawn_inr']:,.2f}\n"
+                            f"<b>Real Net Profit:</b> {'+' if summary['net_profit_above_capital_inr'] >= 0 else ''}₹{summary['net_profit_above_capital_inr']:,.2f}"
+                        )
+                    try:
+                        res_send = send_fn(msg_cf)
+                        if inspect.isawaitable(res_send):
+                            await res_send
+                    except Exception as e_alert:
+                        logger.debug(f"Cashflow alert send skipped for {target_acc.name}: {e_alert}")
+        return summary
 
 
 async def sync_all_ledgers_background_once(session, poll_closed: bool = True) -> list:
