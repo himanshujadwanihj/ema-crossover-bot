@@ -5051,6 +5051,48 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             ex_a2.place_tp_limits.assert_awaited()
             self.assertAlmostEqual(float(ex_a2.place_tp_limits.call_args.kwargs["initial_sl"]), 0.7280, places=4)
             self.assertGreater(float(ex_a2.place_tp_limits.call_args.args[4]), 0.7365)
+            self.assertTrue(any("DIRECTION MISMATCH" in str(c) for c in ex_a2.send_alert.call_args_list))
+
+            # 5g. Live external ANDROID reverse flip (SHORT -> LONG) & Cross-Account Split alerts (rate-limited)
+            from executor import MultiAccountExecutor
+            ex_flip = SharkExchangeExecutor("Anuj Sharma", "key12345678", "sec12345678", "http://127.0.0.1", is_primary_risk_source=False)
+            ex_flip._known_live_positions["XRPUSDT"] = {"positionId": "p_x", "symbol": "XRPUSDT", "positionType": "SHORT", "entryPrice": "0.7381", "quantity": "165"}
+            ex_flip.get_open_positions = AsyncMock(return_value=[
+                {"positionId": "p_x", "symbol": "XRPUSDT", "positionType": "LONG", "entryPrice": "0.7365", "markPrice": "0.7390", "quantity": "165"}
+            ])
+            ex_flip.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "XRPUSDT", "orderId": "sl_f", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 0.7280, "quantity": 165},
+                {"symbol": "XRPUSDT", "orderId": "tp_f", "placeType": "POSITION", "type": "LIMIT", "side": "SELL", "price": 0.7495, "quantity": 165},
+            ])
+            ex_flip.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex_flip.shark_get = AsyncMock(return_value=(200, [
+                {"id": 67339267, "symbol": "XRPUSDT", "side": "BUY", "type": "MARKET", "subType": "PRIMARY", "status": "FILLED", "executedQty": "330", "avgPrice": "0.7365", "deviceType": "ANDROID"}
+            ]))
+            ex_flip.send_alert = AsyncMock()
+            with patch("state.get_latest_symbol_state", return_value={}), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.7390)), \
+                 patch("executor.round_price", side_effect=lambda s, p: round(float(p), 4)):
+                await ex_flip.sync_and_manage_live_orders(MagicMock())
+                await ex_flip.sync_and_manage_live_orders(MagicMock())
+            self.assertEqual(ex_flip.send_alert.await_count, 1)
+            flip_msg = str(ex_flip.send_alert.call_args.args[0])
+            self.assertIn("DIRECTION MISMATCH", flip_msg)
+            self.assertIn("67339267", flip_msg)
+            self.assertIn("device=ANDROID", flip_msg)
+
+            me_split = MultiAccountExecutor.__new__(MultiAccountExecutor)
+            acc_m = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            acc_m._known_live_positions = {"XRPUSDT": {"positionType": "SHORT", "quantity": 220, "entryPrice": 0.7381}}
+            acc_m.send_alert = AsyncMock()
+            acc_p = SharkExchangeExecutor("Anuj Sharma", "key12345678", "sec12345678", "http://127.0.0.1", is_primary_risk_source=False)
+            acc_p._known_live_positions = {"XRPUSDT": {"positionType": "LONG", "quantity": 165, "entryPrice": 0.7365}}
+            await me_split._check_cross_account_direction_split([acc_m, acc_p])
+            await me_split._check_cross_account_direction_split([acc_m, acc_p])
+            self.assertEqual(acc_m.send_alert.await_count, 1)
+            split_msg = str(acc_m.send_alert.call_args.args[0])
+            self.assertIn("CROSS-ACCOUNT DIRECTION SPLIT", split_msg)
+            self.assertIn("Main_Account", split_msg)
+            self.assertIn("Anuj Sharma", split_msg)
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
