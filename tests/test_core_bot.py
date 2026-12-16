@@ -7047,5 +7047,201 @@ class TestPostMergeExecutionFixes(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
+    async def test_anuj_manual_close_mirrors_one_way_to_main_only_and_ignores_sl_tp_bot_closes(self):
+        import tempfile
+        import saas_db as sdb
+        import market_cache as mc
+        from executor import MultiAccountExecutor, SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        orig_singleton = sdb._saas_db_singleton
+        try:
+            for sym_k, p_prec, q_prec in (("CLUSDT", 2, 1), ("SOLUSDT", 2, 2), ("BNBUSDT", 2, 2), ("ETHUSDT", 2, 3), ("XRPUSDT", 4, 0)):
+                mc.MARKET_CACHE[sym_k] = {"price_precision": p_prec, "qty_precision": q_prec, "min_qty": 0.1, "min_notional": 5.0}
+
+            with tempfile.TemporaryDirectory() as td:
+                sdb._saas_db_singleton = sdb.SaaSStore(db_path=f"{td}/mirror_test.db")
+
+                def _make_coord(main_acc, anuj_acc, extra_accs=None):
+                    me = MultiAccountExecutor.__new__(MultiAccountExecutor)
+                    me.accounts = [main_acc, anuj_acc] + list(extra_accs or [])
+                    me._parity_synced_pos_ids = set()
+                    me._parity_retry_ts = {}
+                    me._mirrored_manual_close_ids = set()
+                    me._dispatch_sem = None
+                    me._dispatch_sem_loop_id = None
+                    me._max_concurrency = 10
+                    me._loaded_accounts_revision = None
+                    me._loaded_db_path = None
+                    me._last_reload_monotonic = 0.0
+                    me.sync_accounts_fill_parity = AsyncMock()
+                    return me
+
+                def _make_acc(name, is_primary, user_id=None, account_id=None):
+                    acc = SharkExchangeExecutor(
+                        name, "key12345678", "sec12345678", "http://127.0.0.1",
+                        user_id=user_id, account_id=account_id, is_primary_risk_source=is_primary,
+                    )
+                    acc.get_open_orders = AsyncMock(return_value=[])
+                    acc.sweep_expired_entry_orders = AsyncMock(return_value=None)
+                    acc.send_alert = AsyncMock()
+                    return acc
+
+                with patch.dict(os.environ, {"SAAS_WEB_ONLY": "false"}):
+                    # 1. Positive case: Anuj manually closes CLUSDT SHORT (Android MARKET close) -> Main closes too!
+                    acc_m1 = _make_acc("Main_Account", True)
+                    acc_m1._known_live_positions = {"CLUSDT": {"positionId": "pm_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32}}
+                    acc_m1.get_open_positions = AsyncMock(return_value=[{"positionId": "pm_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32, "markPrice": 75.80}])
+                    acc_m1.get_open_position = AsyncMock(return_value={"positionId": "pm_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32, "markPrice": 75.80})
+                    acc_m1.get_open_orders = AsyncMock(return_value=[
+                        {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 3.4},
+                        {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 73.90, "quantity": 3.4},
+                    ])
+                    acc_m1.close_position_market = AsyncMock(return_value=True)
+
+                    acc_a1 = _make_acc("Anuj Sharma", False)
+                    acc_a1._known_live_positions = {"CLUSDT": {"positionId": "pa_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 2.5, "entryPrice": 76.32}}
+                    acc_a1.get_open_positions = AsyncMock(return_value=[])
+                    acc_a1.shark_get = AsyncMock(side_effect=lambda _s, ep, params=None: (
+                        (200, [{"positionId": "pa_cl", "symbol": "CLUSDT", "positionType": "SHORT", "entryPrice": 76.32, "quantity": 2.5, "realizedProfitInMarginAsset": 115.0, "realizedProfit": 1.25}])
+                        if "CLOSED" in ep
+                        else (200, [{"id": "man_cl_901", "symbol": "CLUSDT", "side": "BUY", "type": "MARKET", "placeType": "POSITION", "subType": "PRIMARY", "status": "FILLED", "deviceType": "ANDROID", "avgPrice": "75.80"}])
+                    ))
+                    acc_a1.close_position_market = AsyncMock(return_value=True)
+
+                    me1 = _make_coord(acc_m1, acc_a1)
+                    with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 73.90}), \
+                         patch("state.update_latest_shark_state") as mock_upd, \
+                         patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=75.80)):
+                        await me1.sync_and_manage_live_orders(MagicMock())
+                        self.assertNotIn("CLUSDT", acc_m1._known_live_positions)
+                        acc_m1.get_open_positions.return_value = []
+                        await me1.sync_and_manage_live_orders(MagicMock())
+                    acc_m1.close_position_market.assert_awaited_once()
+                    self.assertEqual(acc_m1.close_position_market.call_args.args[1], "CLUSDT")
+                    self.assertIn("MIRROR ANUJ MANUAL CLOSE", acc_m1.close_position_market.call_args.kwargs["reason"])
+                    self.assertTrue(any(c.args == ("CLUSDT", {"outcome": "MANUAL_CLOSE", "manual_mirror_source": "Anuj Sharma"}) for c in mock_upd.call_args_list))
+
+                    # 2. Strictly ONE-WAY ("only jab wo kare"): Main manually closes SOLUSDT -> Anuj MUST stay open!
+                    acc_m2 = _make_acc("Main_Account", True)
+                    acc_m2._known_live_positions = {"SOLUSDT": {"positionId": "pm_sol", "symbol": "SOLUSDT", "positionType": "SHORT", "quantity": 3.0, "entryPrice": 90.0}}
+                    acc_m2.get_open_positions = AsyncMock(return_value=[])
+                    acc_m2.shark_get = AsyncMock(side_effect=lambda _s, ep, params=None: (
+                        (200, [{"positionId": "pm_sol", "symbol": "SOLUSDT", "positionType": "SHORT", "entryPrice": 90.0, "quantity": 3.0, "realizedProfitInMarginAsset": 40.0, "realizedProfit": 0.45}])
+                        if "CLOSED" in ep
+                        else (200, [{"id": "man_main_902", "symbol": "SOLUSDT", "side": "BUY", "type": "MARKET", "placeType": "POSITION", "status": "FILLED", "deviceType": "ANDROID", "avgPrice": "89.8"}])
+                    ))
+                    acc_m2.close_position_market = AsyncMock(return_value=True)
+
+                    acc_a2 = _make_acc("Anuj Sharma", False)
+                    acc_a2._known_live_positions = {"SOLUSDT": {"positionId": "pa_sol", "symbol": "SOLUSDT", "positionType": "SHORT", "quantity": 2.0, "entryPrice": 90.0}}
+                    acc_a2.get_open_positions = AsyncMock(return_value=[{"positionId": "pa_sol", "symbol": "SOLUSDT", "positionType": "SHORT", "quantity": 2.0, "entryPrice": 90.0, "markPrice": 89.8}])
+                    acc_a2.get_open_orders = AsyncMock(return_value=[
+                        {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "SOLUSDT", "side": "BUY", "stopLossPrice": 91.5, "quantity": 2.0},
+                        {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "SOLUSDT", "side": "BUY", "price": 87.0, "quantity": 2.0},
+                    ])
+                    acc_a2.close_position_market = AsyncMock(return_value=True)
+
+                    me2 = _make_coord(acc_m2, acc_a2)
+                    with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 90.0, "initial_sl": 91.5, "tp1": 87.0}), \
+                         patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=89.8)):
+                        await me2.sync_and_manage_live_orders(MagicMock())
+                    acc_a2.close_position_market.assert_not_awaited()
+                    self.assertIn("SOLUSDT", acc_a2._known_live_positions)
+
+                    # 3. Anuj SL hit & TP1 LIMIT hit MUST NOT close Main_Account
+                    for sym_t, order_hist in (
+                        ("BNBUSDT", [{"id": "sl_bnb", "symbol": "BNBUSDT", "side": "BUY", "type": "STOP_MARKET", "subType": "STOP_LOSS", "linkType": "ORDER_SL", "status": "FILLED"}]),
+                        ("ETHUSDT", [{"id": "tp_eth", "symbol": "ETHUSDT", "side": "BUY", "type": "LIMIT", "placeType": "POSITION", "subType": "TAKE_PROFIT", "linkType": "ORDER_TP", "status": "FILLED"}]),
+                    ):
+                        acc_m_ig = _make_acc("Main_Account", True)
+                        acc_m_ig._known_live_positions = {sym_t: {"positionId": f"pm_{sym_t}", "symbol": sym_t, "positionType": "SHORT", "quantity": 1.0, "entryPrice": 100.0}}
+                        acc_m_ig.get_open_positions = AsyncMock(return_value=[{"positionId": f"pm_{sym_t}", "symbol": sym_t, "positionType": "SHORT", "quantity": 1.0, "entryPrice": 100.0, "markPrice": 100.0}])
+                        acc_m_ig.get_open_orders = AsyncMock(return_value=[
+                            {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": sym_t, "side": "BUY", "stopLossPrice": 102.0, "quantity": 1.0},
+                            {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": sym_t, "side": "BUY", "price": 95.0, "quantity": 1.0},
+                        ])
+                        acc_m_ig.close_position_market = AsyncMock(return_value=True)
+
+                        acc_a_ig = _make_acc("Anuj Sharma", False)
+                        acc_a_ig._known_live_positions = {sym_t: {"positionId": f"pa_{sym_t}", "symbol": sym_t, "positionType": "SHORT", "quantity": 1.0, "entryPrice": 100.0}}
+                        acc_a_ig.get_open_positions = AsyncMock(return_value=[])
+                        acc_a_ig.shark_get = AsyncMock(side_effect=lambda _s, ep, params=None, rows=order_hist, s_k=sym_t: (
+                            (200, [{"positionId": f"pa_{s_k}", "symbol": s_k, "positionType": "SHORT", "entryPrice": 100.0, "quantity": 1.0, "realizedProfitInMarginAsset": -50.0, "realizedProfit": -0.5}])
+                            if "CLOSED" in ep
+                            else (200, rows)
+                        ))
+
+                        me_ig = _make_coord(acc_m_ig, acc_a_ig)
+                        with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 100.0, "initial_sl": 102.0, "tp1": 95.0}), \
+                             patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=100.0)):
+                            await me_ig.sync_and_manage_live_orders(MagicMock())
+                        acc_m_ig.close_position_market.assert_not_awaited()
+
+                    # 4. Bot-initiated close_position_market never mirrors; Main alert uses MIRRORED ANUJ MANUAL CLOSE
+                    acc_a_bot = _make_acc("Anuj Sharma", False)
+                    acc_a_bot.get_open_position = AsyncMock(return_value={"positionId": "pa_bot_1", "symbol": "BNBUSDT", "positionType": "SHORT", "quantity": 1.0, "entryPrice": 440.0, "markPrice": 438.0})
+                    acc_a_bot.cancel_all_open_orders = AsyncMock(return_value=True)
+                    acc_a_bot.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "bot_ord_99", "clientOrderId": "bot_cid_99"}}))
+                    ok_bot = await acc_a_bot.close_position_market(MagicMock(), "BNBUSDT", reason="12-HR STALE")
+                    self.assertTrue(ok_bot)
+                    ev_bot, concl_bot = acc_a_bot._classify_manual_close_event(
+                        "BNBUSDT", {"positionId": "pa_bot_1", "positionType": "SHORT", "quantity": 1.0}, [], None,
+                        [{"id": "bot_ord_99", "symbol": "BNBUSDT", "side": "BUY", "type": "MARKET", "status": "FILLED"}],
+                    )
+                    self.assertIsNone(ev_bot)
+                    self.assertTrue(concl_bot)
+
+                    acc_m_msg = _make_acc("Main_Account", True)
+                    acc_m_msg.get_open_position = AsyncMock(return_value={"positionId": "pm_msg", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32, "markPrice": 75.80})
+                    acc_m_msg.cancel_all_open_orders = AsyncMock(return_value=True)
+                    acc_m_msg.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "m_cls_1"}}))
+                    await acc_m_msg.close_position_market(MagicMock(), "CLUSDT", reason="MIRROR ANUJ MANUAL CLOSE (Anuj Sharma #man_cl_901 MARKET)")
+                    self.assertIn("MIRRORED ANUJ MANUAL CLOSE", str(acc_m_msg.send_alert.call_args.args[0]))
+
+                    # 5. Delayed order-history sync lag resolves on tick 2 probe; Acc3 & SaaS tenant isolated
+                    acc_m_lag = _make_acc("Main_Account", True)
+                    acc_m_lag._known_live_positions = {"CLUSDT": {"positionId": "pm_lag", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.0, "entryPrice": 76.32}}
+                    acc_m_lag.get_open_positions = AsyncMock(return_value=[{"positionId": "pm_lag", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.0, "entryPrice": 76.32, "markPrice": 75.90}])
+                    acc_m_lag.get_open_position = AsyncMock(return_value={"positionId": "pm_lag", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.0, "entryPrice": 76.32, "markPrice": 75.90})
+                    acc_m_lag.get_open_orders = AsyncMock(return_value=[
+                        {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 3.0},
+                        {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 73.90, "quantity": 3.0},
+                    ])
+                    acc_m_lag.close_position_market = AsyncMock(return_value=True)
+
+                    acc_a_lag = _make_acc("Anuj Sharma", False)
+                    acc_a_lag._known_live_positions = {"CLUSDT": {"positionId": "pa_lag", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 2.0, "entryPrice": 76.32}}
+                    acc_a_lag.get_open_positions = AsyncMock(return_value=[])
+                    hist_calls = [0]
+
+                    def _lag_shark_get(_s, ep, params=None):
+                        if "CLOSED" in ep:
+                            return 200, []
+                        hist_calls[0] += 1
+                        if hist_calls[0] == 1:
+                            return 200, []
+                        return 200, [{"id": "man_lag_999", "symbol": "CLUSDT", "side": "BUY", "type": "MARKET", "status": "FILLED", "deviceType": "WEB", "avgPrice": "75.90"}]
+
+                    acc_a_lag.shark_get = AsyncMock(side_effect=_lag_shark_get)
+                    acc3 = _make_acc("Other_User_3", False)
+                    saas_u = _make_acc("Anuj Tenant", False, user_id=7, account_id=77)
+                    me_lag = _make_coord(acc_m_lag, acc_a_lag, extra_accs=[acc3, saas_u])
+                    with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 73.90}), \
+                         patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=75.90)):
+                        await me_lag.sync_and_manage_live_orders(MagicMock())
+                        acc_m_lag.close_position_market.assert_not_awaited()
+                        self.assertIn("CLUSDT", acc_a_lag._manual_close_probe_queue)
+                        await me_lag.sync_and_manage_live_orders(MagicMock())
+                    acc_m_lag.close_position_market.assert_awaited_once()
+                    self.assertFalse(acc3._monitor_manual_close)
+                    self.assertFalse(saas_u._monitor_manual_close)
+        finally:
+            sdb._saas_db_singleton = orig_singleton
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
 if __name__ == "__main__":
     unittest.main()
