@@ -142,10 +142,18 @@
         </div>
         <button type="button" onclick="toggleAdminCalibrate()" class="text-xs text-slate-400 hover:text-white px-2 py-1 rounded bg-slate-800">✕ Close</button>
       </div>
-      <form onsubmit="saveAnujLedgerCalibration(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+      <form onsubmit="saveAnujLedgerCalibration(event)" class="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
         <div>
           <label class="block text-[11px] text-slate-400 mb-1">Initial Base Capital (₹)</label>
           <input id="cal-init-cap" type="number" step="0.01" placeholder="50000" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+        </div>
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">+ Add Deposit (₹)</label>
+          <input id="cal-add-dep" type="number" step="0.01" min="0" placeholder="e.g. 20000" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
+        </div>
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">Or Set Total Deposits (₹)</label>
+          <input id="cal-set-dep" type="number" step="0.01" min="0" placeholder="Override deposits ₹" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono" />
         </div>
         <div>
           <label class="block text-[11px] text-slate-400 mb-1">Add Bank Withdrawal (₹)</label>
@@ -158,7 +166,7 @@
         <div>
           <label class="block text-[11px] text-slate-400 mb-1">Note / Reference</label>
           <div class="flex gap-2">
-            <input id="cal-note" type="text" placeholder="HDFC/UPI sweep" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            <input id="cal-note" type="text" placeholder="Deposit / UPI note" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
             <button type="submit" class="px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold shrink-0">Save</button>
           </div>
         </div>
@@ -257,29 +265,34 @@
         </span>
         <span class="text-[11px] font-mono text-emerald-300 font-semibold" id="recon-formula-line">Initial: ₹50,000.00 • Syncing...</span>
       </div>
-      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
           <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base</div>
           <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="recon-initial">₹50,000.00</div>
           <div class="text-[10px] text-slate-500 mt-0.5">Verified Starting Capital</div>
         </div>
         <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-          <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Futures (Working)</div>
-          <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures">₹0.00</div>
-          <div class="text-[10px] text-emerald-400 mt-0.5 font-semibold" id="recon-futures-variance">vs Base</div>
+          <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Added Deposits</div>
+          <div class="text-sm font-bold text-cyan-300 font-mono mt-0.5" id="recon-deposits">₹0.00</div>
+          <div class="text-[10px] text-slate-500 mt-0.5">Excluded from Profit</div>
         </div>
         <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-          <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Funding (Ready)</div>
+          <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Futures (Working)</div>
+          <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures">₹0.00</div>
+          <div class="text-[10px] text-emerald-400 mt-0.5 font-semibold" id="recon-futures-variance">vs Capital</div>
+        </div>
+        <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+          <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Funding (Ready)</div>
           <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="recon-funding">₹0.00</div>
           <div class="text-[10px] text-slate-500 mt-0.5">Ready in Shark Funding</div>
         </div>
         <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-          <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Bank Withdrawn</div>
+          <div class="text-[10px] text-slate-400 uppercase font-semibold">5. Bank Withdrawn</div>
           <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="recon-bank">₹0.00</div>
           <div class="text-[10px] text-slate-400 mt-0.5 leading-snug break-words" id="recon-withdrawal-events">No withdrawals logged</div>
         </div>
         <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
-          <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Real Profit (&gt;Base)</div>
+          <div class="text-[10px] text-emerald-300 uppercase font-semibold">6. Real Profit (&gt;Cap)</div>
           <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="recon-net">₹0.00</div>
           <div class="text-[10px] text-slate-400 mt-0.5" id="recon-booked-profit">Total Booked: ₹0.00</div>
         </div>
@@ -541,10 +554,14 @@
       panel.classList.toggle('hidden');
       if (!panel.classList.contains('hidden')) {
         const initEl = document.getElementById('cal-init-cap');
+        const addDepEl = document.getElementById('cal-add-dep');
+        const setDepEl = document.getElementById('cal-set-dep');
         const addEl = document.getElementById('cal-add-wd');
         const setEl = document.getElementById('cal-set-wd');
         const noteEl = document.getElementById('cal-note');
         if (initEl && lastLedgerMeta.initial) initEl.value = lastLedgerMeta.initial;
+        if (addDepEl) addDepEl.value = '';
+        if (setDepEl) setDepEl.value = '';
         if (addEl) addEl.value = '';
         if (setEl) setEl.value = '';
         if (noteEl) noteEl.value = '';
@@ -555,11 +572,15 @@
       e.preventDefault();
       const fb = document.getElementById('cal-feedback');
       const initRaw = (document.getElementById('cal-init-cap')?.value || '').trim();
+      const addDepRaw = (document.getElementById('cal-add-dep')?.value || '').trim();
+      const setDepRaw = (document.getElementById('cal-set-dep')?.value || '').trim();
       const addRaw = (document.getElementById('cal-add-wd')?.value || '').trim();
       const setRaw = (document.getElementById('cal-set-wd')?.value || '').trim();
       const noteVal = (document.getElementById('cal-note')?.value || '').trim();
       const payload = { ledger_acc_id: currentAccount, note: noteVal };
       if (initRaw) payload.initial_capital_inr = parseFloat(initRaw);
+      if (addDepRaw) payload.add_deposit_inr = parseFloat(addDepRaw);
+      else if (setDepRaw) payload.external_deposits_inr = parseFloat(setDepRaw);
       if (addRaw) payload.add_withdrawal_inr = parseFloat(addRaw);
       else if (setRaw) payload.bank_withdrawn_inr = parseFloat(setRaw);
 
@@ -579,7 +600,7 @@
           fb.classList.remove('hidden');
           if (res.ok && data.ok) {
             fb.className = 'text-[11px] p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-            fb.textContent = `Saved! Base Capital: ${formatCurrencyINR(data.ledger.initial_capital_inr)} | Bank Withdrawn: ${formatCurrencyINR(data.ledger.bank_withdrawn_inr)}`;
+            fb.textContent = `Saved! Base: ${formatCurrencyINR(data.ledger.initial_capital_inr)} | Deposits: ${formatCurrencyINR(data.ledger.external_deposits_inr || 0)} | Bank Withdrawn: ${formatCurrencyINR(data.ledger.bank_withdrawn_inr)}`;
             await fetchDashboardData(true);
           } else {
             fb.className = 'text-[11px] p-2 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30';
@@ -694,18 +715,20 @@
       const badgeAccEl = document.getElementById('badge-account-id');
       if (badgeAccEl) badgeAccEl.textContent = `Account #${accNum}`;
 
-      // KPI Card 1: Total Net Profit Above Base Capital
+      // KPI Card 1: Total Net Profit Above Base + Added Capital
       const initCap = parseFloat(wallet.initial_capital_inr !== undefined ? wallet.initial_capital_inr : 50000);
+      const extDeposits = parseFloat(wallet.external_deposits_inr || 0.0);
+      const contributedCap = parseFloat(wallet.contributed_capital_inr !== undefined ? wallet.contributed_capital_inr : (initCap + extDeposits));
       const bal = parseFloat(wallet.balance_inr || 0.0);
       const fundingBal = parseFloat(wallet.funding_balance_inr || 0.0);
       const bankWithdrawn = parseFloat(wallet.bank_withdrawn_inr || 0.0);
       const totalBooked = parseFloat(wallet.total_booked_profit_inr !== undefined ? wallet.total_booked_profit_inr : (fundingBal + bankWithdrawn));
-      const capVar = parseFloat(wallet.capital_variance_inr !== undefined ? wallet.capital_variance_inr : (bal - initCap));
+      const capVar = parseFloat(wallet.capital_variance_inr !== undefined ? wallet.capital_variance_inr : (bal - contributedCap));
       const floatingPnl = parseFloat(wallet.unrealized_pnl_inr || scorecard.active_unrealized_pnl_inr || 0.0);
       const totalAccValue = parseFloat(wallet.total_account_value_inr !== undefined ? wallet.total_account_value_inr : (bal + fundingBal + bankWithdrawn + floatingPnl));
       const feesPaid = parseFloat(wallet.fees_paid_inr || 0.0);
 
-      lastLedgerMeta = { initial: initCap, bank: bankWithdrawn };
+      lastLedgerMeta = { initial: initCap, bank: bankWithdrawn, deposits: extDeposits };
 
       const netProfit = parseFloat(scorecard.net_trade_pnl_inr !== undefined ? scorecard.net_trade_pnl_inr : (wallet.net_trade_pnl_inr || 0.0));
       const roiPct = parseFloat(scorecard.total_roi_trade_pct !== undefined ? scorecard.total_roi_trade_pct : (wallet.total_roi_pct || 0.0));
@@ -746,9 +769,10 @@
       document.getElementById('kpi-locked-margin').textContent = formatCurrencyINR(locked);
       const capVarEl = document.getElementById('kpi-capital-variance');
       if (capVarEl) {
+        const capTag = extDeposits > 0 ? 'capital' : 'base';
         capVarEl.textContent = capVar >= 0
-          ? `${formatCurrencyINR(capVar, true)} above ₹${Math.round(initCap).toLocaleString('en-IN')} base`
-          : `${formatCurrencyINR(capVar, false)} below ₹${Math.round(initCap).toLocaleString('en-IN')} base`;
+          ? `${formatCurrencyINR(capVar, true)} above ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`
+          : `${formatCurrencyINR(capVar, false)} below ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`;
         capVarEl.className = 'text-xs font-semibold mt-1 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
       }
 
@@ -792,18 +816,22 @@
       }
 
       document.getElementById('recon-initial').textContent = formatCurrencyINR(initCap);
+      const reconDepEl = document.getElementById('recon-deposits');
+      if (reconDepEl) reconDepEl.textContent = formatCurrencyINR(extDeposits);
       document.getElementById('recon-futures').textContent = formatCurrencyINR(bal);
       const futVarEl = document.getElementById('recon-futures-variance');
       if (futVarEl) {
+        const capTag = extDeposits > 0 ? 'capital' : 'base';
         futVarEl.textContent = capVar >= 0
-          ? `${formatCurrencyINR(capVar, true)} above base`
-          : `${formatCurrencyINR(capVar, false)} vs base`;
+          ? `${formatCurrencyINR(capVar, true)} above ${capTag}`
+          : `${formatCurrencyINR(capVar, false)} vs ${capTag}`;
         futVarEl.className = 'text-[10px] mt-0.5 font-semibold ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
       }
       document.getElementById('recon-funding').textContent = formatCurrencyINR(fundingBal);
       document.getElementById('recon-bank').textContent = formatCurrencyINR(bankWithdrawn);
 
       const evs = wallet.withdrawal_events || [];
+      const depEvs = wallet.deposit_events || [];
       const reconEvEl = document.getElementById('recon-withdrawal-events');
       const reconPillsEl = document.getElementById('recon-withdrawal-pills');
       if (reconEvEl) {
@@ -815,11 +843,15 @@
         }
       }
       if (reconPillsEl) {
-        if (evs.length > 0) {
+        if (evs.length > 0 || depEvs.length > 0) {
           reconPillsEl.classList.remove('hidden');
-          reconPillsEl.innerHTML = evs.map(ev =>
+          const wdHtml = evs.map(ev =>
             `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300 font-mono">🏦 ${escapeHtml(ev.date)}: ${formatCurrencyINR(ev.amount_inr)} — ${escapeHtml(ev.note || 'Bank Withdrawal')}</span>`
-          ).join('');
+          );
+          const depHtml = depEvs.map(ev =>
+            `<span class="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-[10px] text-cyan-300 font-mono">➕ ${escapeHtml(ev.date)}: ${formatCurrencyINR(ev.amount_inr)} — ${escapeHtml(ev.note || 'External Deposit')}</span>`
+          );
+          reconPillsEl.innerHTML = wdHtml.concat(depHtml).join('');
         } else {
           reconPillsEl.classList.add('hidden');
           reconPillsEl.innerHTML = '';
@@ -832,16 +864,18 @@
       const reconBookedEl = document.getElementById('recon-booked-profit');
       if (reconBookedEl) reconBookedEl.textContent = `Total Booked (Fund+Bank): ${formatCurrencyINR(totalBooked)}`;
 
-      document.getElementById('recon-formula-line').textContent =
-        `Total Value ${formatCurrencyINR(totalAccValue)} − Base ${formatCurrencyINR(initCap)} = ${formatCurrencyINR(netProfit, true)}`;
+      document.getElementById('recon-formula-line').textContent = extDeposits > 0
+        ? `Total Value ${formatCurrencyINR(totalAccValue)} − (Base ${formatCurrencyINR(initCap)} + Deposits ${formatCurrencyINR(extDeposits)}) = ${formatCurrencyINR(netProfit, true)}`
+        : `Total Value ${formatCurrencyINR(totalAccValue)} − Base ${formatCurrencyINR(initCap)} = ${formatCurrencyINR(netProfit, true)}`;
 
       const grossClosedVal = parseFloat(scorecard.gross_closed_pnl_inr || 0.0);
-      const settledNetDiff = grossClosedVal - (bal - initCap + fundingBal + bankWithdrawn);
+      const settledNetDiff = grossClosedVal - (bal - contributedCap + fundingBal + bankWithdrawn);
       const feeNote = settledNetDiff > 1.0
         ? ` Exchange commissions, 18% GST & funding fees (~${formatCurrencyINR(settledNetDiff)} across all ${totalExec} closed trades) are already settled inside Shark Futures Margin.`
         : '';
+      const depTxt = extDeposits > 0 ? ` + Added Deposits (${formatCurrencyINR(extDeposits)})` : '';
       document.getElementById('recon-explanation').textContent =
-        `Futures (${formatCurrencyINR(bal)}) + Funding (${formatCurrencyINR(fundingBal)}) + Bank Withdrawn (${formatCurrencyINR(bankWithdrawn)}) + Floating (${formatCurrencyINR(floatingPnl, floatingPnl >= 0)}) = Total Account Value ${formatCurrencyINR(totalAccValue)}. Subtracting Initial Base (${formatCurrencyINR(initCap)}) gives Total Net Profit ${formatCurrencyINR(netProfit, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${totalExec} closed trades (Gross Closed: ${formatCurrencyINR(grossClosedVal, true)}).${feeNote}`;
+        `Futures (${formatCurrencyINR(bal)}) + Funding (${formatCurrencyINR(fundingBal)}) + Bank Withdrawn (${formatCurrencyINR(bankWithdrawn)}) + Floating (${formatCurrencyINR(floatingPnl, floatingPnl >= 0)}) = Total Account Value ${formatCurrencyINR(totalAccValue)}. Subtracting Initial Base (${formatCurrencyINR(initCap)})${depTxt} gives Total Net Profit ${formatCurrencyINR(netProfit, true)} (${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(2)}% ROI) across ${totalExec} closed trades (Gross Closed: ${formatCurrencyINR(grossClosedVal, true)}).${feeNote}`;
 
       // SECTION 1: ACTIVE POSITIONS
       const activeTbody = document.getElementById('active-positions-tbody');

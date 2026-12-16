@@ -3446,6 +3446,109 @@ class TestFastWithdrawalAndAdminLedger(unittest.IsolatedAsyncioTestCase):
                     w_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
                     self.assertIn("/algo-vs-manual", w_routes)
 
+                    # 8. External Deposit auto-detection & calibration must NEVER inflate Net Profit or ROI
+                    s_dep_init = wd._reconcile_shark_account_state(
+                        ledger_acc_id="4",
+                        live_closed_trades=[],
+                        futures_balance_inr=50000.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        fees_paid_inr=0.0,
+                    )
+                    self.assertEqual(s_dep_init["net_profit_above_capital_inr"], 0.0)
+
+                    # Closed profit (+₹500) must NOT look like an external deposit
+                    win_dep = [{
+                        "symbol": "SOLUSDT", "signal": "BUY", "status": "TAKE PROFIT (WIN)",
+                        "entry": 100.0, "quantity": 1.0, "pnl_inr": 500.0, "pnl_usd": 4.9,
+                        "closed_at": "2026-12-16T08:00:00Z",
+                    }]
+                    s_dep_win = wd._reconcile_shark_account_state(
+                        ledger_acc_id="4",
+                        live_closed_trades=win_dep,
+                        futures_balance_inr=50500.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        fees_paid_inr=0.0,
+                    )
+                    self.assertEqual(s_dep_win["external_deposits_inr"], 0.0)
+                    self.assertAlmostEqual(s_dep_win["net_profit_above_capital_inr"], 500.0, places=2)
+
+                    # User deposits ₹18,000 externally into Futures -> arms 5s confirmation window, then books deposit
+                    s_dep_1 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="4",
+                        live_closed_trades=win_dep,
+                        futures_balance_inr=68500.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        fees_paid_inr=0.0,
+                    )
+                    self.assertEqual(s_dep_1["external_deposits_inr"], 0.0)
+
+                    with patch("web_dashboard.time.time", return_value=9999999999.0):
+                        s_dep_2 = wd._reconcile_shark_account_state(
+                            ledger_acc_id="4",
+                            live_closed_trades=win_dep,
+                            futures_balance_inr=68500.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            fees_paid_inr=0.0,
+                        )
+                    self.assertAlmostEqual(s_dep_2["external_deposits_inr"], 18000.0, places=2)
+                    self.assertAlmostEqual(s_dep_2["contributed_capital_inr"], 68000.0, places=2)
+                    self.assertAlmostEqual(s_dep_2["net_profit_above_capital_inr"], 500.0, places=2)
+                    self.assertAlmostEqual(s_dep_2["capital_variance_inr"], 500.0, places=2)
+                    self.assertAlmostEqual(s_dep_2["roi_pct"], 0.74, places=2)
+                    self.assertEqual(len(s_dep_2["deposit_events"]), 1)
+
+                    # Internal Futures <-> Funding sweep preserves totals and triggers zero deposit/withdrawal
+                    s_dep_int1 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="4",
+                        live_closed_trades=win_dep,
+                        futures_balance_inr=67500.0,
+                        funding_balance_inr=1000.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        fees_paid_inr=0.0,
+                    )
+                    s_dep_int2 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="4",
+                        live_closed_trades=win_dep,
+                        futures_balance_inr=68500.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=102.0,
+                        fees_paid_inr=0.0,
+                    )
+                    self.assertAlmostEqual(s_dep_int2["external_deposits_inr"], 18000.0, places=2)
+                    self.assertEqual(s_dep_int2["bank_withdrawn_inr"], 0.0)
+
+                    # SaaS portal style EXTERNAL_DEPOSIT payload updates deposits (not bank withdrawals!)
+                    req_dep = make_mocked_request(
+                        "POST", "/api/admin/ledger", headers={"Authorization": "Bearer sec_worker_123"}
+                    )
+                    req_dep.json = AsyncMock(return_value={
+                        "ledger_acc_id": "4",
+                        "add_withdrawal_inr": 2000,
+                        "event_kind": "EXTERNAL_DEPOSIT",
+                        "note": "Topup UPI",
+                    })
+                    r_dep = await wd.api_admin_ledger_handler(req_dep)
+                    self.assertEqual(r_dep.status, 200)
+                    d_dep = json.loads(r_dep.text)["ledger"]
+                    self.assertAlmostEqual(d_dep["external_deposits_inr"], 20000.0, places=2)
+                    self.assertEqual(d_dep["bank_withdrawn_inr"], 0.0)
+
+                    # Both dashboard pages render Added Deposits fields
+                    r_idx_page = await wd.index_handler(make_mocked_request("GET", "/"))
+                    self.assertIn("recon-external-deposits", r_idx_page.text)
+                    self.assertIn("recon-deposits", r_w_anuj.text)
+                    self.assertIn("cal-add-dep", r_w_anuj.text)
+
 
 class TestWorkerSaasFanoutBridge(unittest.IsolatedAsyncioTestCase):
     async def test_schedule_saas_fanout_bridge_posts_when_configured(self):

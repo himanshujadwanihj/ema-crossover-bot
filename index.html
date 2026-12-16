@@ -217,7 +217,7 @@
             <span class="text-[10px] text-emerald-400/90 font-bold whitespace-nowrap" id="live-trade-roi">0.00% ROI</span>
           </div>
           <div class="text-[11px] text-slate-400 mt-2" id="live-profit-formula">
-            (Futures + Funding + Bank Withdrawn) − Initial Base
+            (Futures + Funding + Bank Withdrawn) − (Base + Deposits)
           </div>
         </div>
 
@@ -284,29 +284,34 @@
           </span>
         </div>
 
-        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
           <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
             <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base Capital</div>
             <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="recon-initial-capital">₹50,000.00</div>
             <div class="text-[10px] text-slate-500 mt-0.5">Deployed Capital</div>
           </div>
           <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-            <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Futures Wallet (Live)</div>
-            <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures-balance">₹0.00</div>
-            <div class="text-[10px] font-semibold mt-0.5" id="recon-futures-variance">— vs Base</div>
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Added Deposits</div>
+            <div class="text-sm font-bold text-cyan-300 font-mono mt-0.5" id="recon-external-deposits">₹0.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Excluded from Profit</div>
           </div>
           <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-            <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Funding Wallet (Ready)</div>
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Futures Wallet (Live)</div>
+            <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures-balance">₹0.00</div>
+            <div class="text-[10px] font-semibold mt-0.5" id="recon-futures-variance">— vs Capital</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Funding Wallet (Ready)</div>
             <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="recon-funding-balance">₹0.00</div>
             <div class="text-[10px] text-slate-500 mt-0.5">Booked Profit Unwithdrawn</div>
           </div>
           <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-            <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Withdrawn to Bank</div>
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">5. Withdrawn to Bank</div>
             <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="recon-bank-withdrawn">₹0.00</div>
             <div class="text-[10px] text-slate-400 mt-0.5 leading-snug break-words" id="recon-withdrawal-events">No withdrawals logged</div>
           </div>
           <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
-            <div class="text-[10px] text-emerald-300 uppercase font-semibold">5. Real Profit Above Base</div>
+            <div class="text-[10px] text-emerald-300 uppercase font-semibold">6. Real Profit Above Capital</div>
             <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="recon-net-profit">₹0.00</div>
             <div class="text-[10px] text-slate-400 mt-0.5" id="recon-booked-profit">Total Booked: ₹0.00</div>
           </div>
@@ -2220,14 +2225,16 @@
       };
 
       const initCap = Number(wal.initial_capital_inr !== undefined ? wal.initial_capital_inr : 50000);
+      const extDeposits = Number(wal.external_deposits_inr || 0);
+      const contributedCap = Number(wal.contributed_capital_inr !== undefined ? wal.contributed_capital_inr : (initCap + extDeposits));
       const futuresBal = Number(wal.balance_inr !== undefined ? wal.balance_inr : initCap);
       const fundingBal = Number(wal.funding_balance_inr !== undefined ? wal.funding_balance_inr : 0);
       const bankWithdrawn = Number(wal.bank_withdrawn_inr !== undefined ? wal.bank_withdrawn_inr : 0);
-      const capVar = Number(wal.capital_variance_inr !== undefined ? wal.capital_variance_inr : (futuresBal - initCap));
+      const capVar = Number(wal.capital_variance_inr !== undefined ? wal.capital_variance_inr : (futuresBal - contributedCap));
       const totalBooked = Number(wal.total_booked_profit_inr !== undefined ? wal.total_booked_profit_inr : (fundingBal + bankWithdrawn));
       const totalAccVal = Number(wal.total_account_value_inr !== undefined ? wal.total_account_value_inr : (futuresBal + fundingBal + bankWithdrawn));
 
-      // 1. Total Net Profit Apart From Base Capital (Futures + Funding + Bank Withdrawn + Floating - Initial)
+      // 1. Total Net Profit Apart From Contributed Capital (Futures + Funding + Bank Withdrawn + Floating - Initial - Deposits)
       const netProfit = sc.net_trade_pnl_inr !== undefined ? Number(sc.net_trade_pnl_inr) : Number(wal.net_trade_pnl_inr || 0);
       const isNetProf = netProfit >= 0;
       const netProfitEl = document.getElementById('live-net-profit');
@@ -2250,25 +2257,30 @@
 
       const formulaEl = document.getElementById('live-profit-formula');
       if (formulaEl) {
-        formulaEl.innerText = `Value ${fmtInr(totalAccVal, false)} − Base ₹${Math.round(initCap).toLocaleString('en-IN')}`;
+        formulaEl.innerText = extDeposits > 0
+          ? `Value ${fmtInr(totalAccVal, false)} − (Base ₹${Math.round(initCap).toLocaleString('en-IN')} + Added ₹${Math.round(extDeposits).toLocaleString('en-IN')})`
+          : `Value ${fmtInr(totalAccVal, false)} − Base ₹${Math.round(initCap).toLocaleString('en-IN')}`;
       }
 
-      // 2. Futures Margin & Capital Variance vs Base
+      // 2. Futures Margin & Capital Variance vs Contributed Capital
       const balEl = document.getElementById('live-wallet-balance');
       if (balEl) balEl.innerText = fmtInr(futuresBal, false);
 
       const varEl = document.getElementById('live-capital-variance');
       if (varEl) {
+        const capTag = extDeposits > 0 ? 'capital' : 'base';
         const varLabel = capVar >= 0
-          ? `${fmtInr(capVar, true)} above ₹${Math.round(initCap).toLocaleString('en-IN')} base`
-          : `${fmtInr(capVar, false)} below ₹${Math.round(initCap).toLocaleString('en-IN')} base`;
+          ? `${fmtInr(capVar, true)} above ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`
+          : `${fmtInr(capVar, false)} below ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`;
         varEl.className = 'text-xs font-semibold mt-1 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
         varEl.innerText = varLabel;
       }
 
       const walletStatusEl = document.getElementById('live-wallet-status');
       if (walletStatusEl) {
-        walletStatusEl.innerText = `Initial: ₹${Math.round(initCap).toLocaleString('en-IN')} | Funding: ${fmtInr(fundingBal, false)}`;
+        walletStatusEl.innerText = extDeposits > 0
+          ? `Base: ₹${Math.round(initCap).toLocaleString('en-IN')} + Added: ₹${Math.round(extDeposits).toLocaleString('en-IN')} | Fund: ${fmtInr(fundingBal, false)}`
+          : `Initial: ₹${Math.round(initCap).toLocaleString('en-IN')} | Funding: ${fmtInr(fundingBal, false)}`;
       }
 
       // 3. All-Time Win Rate & Closed Trades Scorecard
@@ -2315,9 +2327,10 @@
       setTxt('avm-live-pf-wr', `${Number(sc.win_rate_pct || 0).toFixed(1)}% • ${Number(sc.profit_factor || 0).toFixed(2)} PF`);
       setTxt('recon-total-value', 'Total Account Value: ' + fmtInr(totalAccVal, false));
       setTxt('recon-initial-capital', fmtInr(initCap, false));
+      setTxt('recon-external-deposits', fmtInr(extDeposits, false));
       setTxt('recon-futures-balance', fmtInr(futuresBal, false));
       setTxt('recon-futures-variance',
-        (capVar >= 0 ? `${fmtInr(capVar, true)} above base` : `${fmtInr(capVar, false)} vs base`),
+        (capVar >= 0 ? `${fmtInr(capVar, true)} above capital` : `${fmtInr(capVar, false)} vs capital`),
         'text-[10px] font-semibold mt-0.5 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300'));
       setTxt('recon-funding-balance', fmtInr(fundingBal, false));
       setTxt('recon-bank-withdrawn', fmtInr(bankWithdrawn, false));
@@ -2338,9 +2351,10 @@
 
       const expEl = document.getElementById('recon-explanation');
       if (expEl) {
+        const depNote = extDeposits > 0 ? ` + Added Deposits ${fmtInr(extDeposits, false)} (Total Capital ${fmtInr(contributedCap, false)}, excluded from profit)` : '';
         const capReason = capVar < 0
-          ? `Why Futures (${fmtInr(futuresBal, false)}) is ${fmtInr(Math.abs(capVar), false)} below ₹${Math.round(initCap).toLocaleString('en-IN')}: profits have been booked out into Funding/Bank (${fmtInr(totalBooked, false)}), leaving total net profit `
-          : `Futures margin (${fmtInr(futuresBal, false)}) is ${fmtInr(capVar, true)} above your ₹${Math.round(initCap).toLocaleString('en-IN')} base plus ${fmtInr(totalBooked, false)} booked in Funding/Bank, giving total net profit `;
+          ? `Why Futures (${fmtInr(futuresBal, false)}) is ${fmtInr(Math.abs(capVar), false)} below ₹${Math.round(contributedCap).toLocaleString('en-IN')}${depNote}: profits have been booked out into Funding/Bank (${fmtInr(totalBooked, false)}), leaving total net profit `
+          : `Futures margin (${fmtInr(futuresBal, false)}) is ${fmtInr(capVar, true)} above your ₹${Math.round(contributedCap).toLocaleString('en-IN')} capital${depNote} plus ${fmtInr(totalBooked, false)} booked in Funding/Bank, giving total net profit `;
         const roiVal = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_pct || 0));
         expEl.innerText = `${capReason}${fmtInr(netProfit, true)} (${roiVal >= 0 ? '+' : ''}${roiVal.toFixed(2)}% ROI) across ${sc.total_executed || 0} all-time closed trades.`;
       }

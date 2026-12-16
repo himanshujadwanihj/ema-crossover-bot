@@ -227,6 +227,8 @@ _ACCOUNT_LEDGER_SEEDS = {
     "1": {
         "initial_capital_inr": 50000.0,
         "bank_withdrawn_inr": 5365.0,  # ₹3,328 (Nov 21 sweep) + ₹2,037 (Dec 5-7 Funding -> Bank withdrawal)
+        "external_deposits_inr": 0.0,
+        "deposit_events": [],
         "withdrawal_events": [
             {"date": "2026-11-21", "amount_inr": 3328.0, "note": "Verified Nov 14-21 Profit Swept to Bank"},
             {"date": "2026-12-06", "amount_inr": 2037.0, "note": "Funding Wallet Withdrawal to Bank (₹2,037 → ₹0)"},
@@ -255,6 +257,8 @@ _ACCOUNT_LEDGER_SEEDS = {
     "2": {
         "initial_capital_inr": 50000.0,
         "bank_withdrawn_inr": 0.0,
+        "external_deposits_inr": 0.0,
+        "deposit_events": [],
         "withdrawal_events": [],
         "pre_archive_cutoff": "",
         "pre_archive_summary": None,
@@ -326,7 +330,7 @@ def _update_withdrawal_tracking(
     newly_closed_pnl: float,
     fees_paid_inr: float = None,
 ) -> bool:
-    """Auto-detects both 2-step Funding->Bank and fast 1-step Futures->Bank withdrawals safely."""
+    """Auto-detects external deposits plus Funding->Bank & Futures->Bank withdrawals safely."""
     dirty = False
     prev_fund = rec.get("last_funding_inr")
     prev_fut = rec.get("last_futures_inr")
@@ -340,10 +344,15 @@ def _update_withdrawal_tracking(
 
     if prev_fund is not None and prev_fut is not None:
         fund_drop = float(prev_fund) - eff_funding
+        fast_thresh = max(250.0, round(initial_cap_cur * 0.005, 2))
+        now_ts = time.time()
+        prev_total = float(prev_fut) + float(prev_fund)
+        curr_total = eff_futures + eff_funding
         if fund_drop >= 1.0:
-            if "pending_withdrawal_candidate" in rec:
-                rec.pop("pending_withdrawal_candidate", None)
-                dirty = True
+            for k_cand in ("pending_withdrawal_candidate", "pending_deposit_candidate"):
+                if k_cand in rec:
+                    rec.pop(k_cand, None)
+                    dirty = True
             fut_gain_non_trade = (eff_futures - float(prev_fut)) - newly_closed_pnl
             bank_out = max(0.0, round(fund_drop - max(0.0, fut_gain_non_trade), 2))
             if bank_out >= 1.0:
@@ -355,23 +364,22 @@ def _update_withdrawal_tracking(
                 })
                 dirty = True
         else:
-            fast_thresh = max(250.0, round(initial_cap_cur * 0.005, 2))
-            cand = rec.get("pending_withdrawal_candidate")
-            now_ts = time.time()
-            if isinstance(cand, dict):
-                cand["closed_pnl_acc"] = float(cand.get("closed_pnl_acc", 0.0)) + newly_closed_pnl
+            cand_w = rec.get("pending_withdrawal_candidate")
+            cand_d = rec.get("pending_deposit_candidate")
+            if isinstance(cand_w, dict):
+                cand_w["closed_pnl_acc"] = float(cand_w.get("closed_pnl_acc", 0.0)) + newly_closed_pnl
                 cand_fee_delta = (
-                    max(0.0, float(fees_paid_inr) - float(cand["fee_base"]))
-                    if (fees_paid_inr is not None and cand.get("fee_base") is not None)
+                    max(0.0, float(fees_paid_inr) - float(cand_w["fee_base"]))
+                    if (fees_paid_inr is not None and cand_w.get("fee_base") is not None)
                     else 0.0
                 )
-                verified_drop = (float(cand["prev_total"]) + float(cand["closed_pnl_acc"]) - cand_fee_delta) - (eff_futures + eff_funding)
-                elapsed = now_ts - float(cand.get("detected_at", now_ts))
+                verified_drop = (float(cand_w["prev_total"]) + float(cand_w["closed_pnl_acc"]) - cand_fee_delta) - curr_total
+                elapsed = now_ts - float(cand_w.get("detected_at", now_ts))
                 if elapsed < 5.0 and verified_drop >= fast_thresh:
                     advance_snapshot = False
                     dirty = True
                 else:
-                    if verified_drop >= fast_thresh and eff_funding <= float(cand.get("prev_fund", 0.0)) + 10.0:
+                    if verified_drop >= fast_thresh and eff_funding <= float(cand_w.get("prev_fund", 0.0)) + 10.0:
                         bank_out = round(verified_drop, 2)
                         rec["bank_withdrawn_inr"] = round(float(rec.get("bank_withdrawn_inr", 0.0)) + bank_out, 2)
                         rec.setdefault("withdrawal_events", []).append({
@@ -381,16 +389,48 @@ def _update_withdrawal_tracking(
                         })
                     rec.pop("pending_withdrawal_candidate", None)
                     dirty = True
+            elif isinstance(cand_d, dict):
+                cand_d["closed_pnl_acc"] = float(cand_d.get("closed_pnl_acc", 0.0)) + newly_closed_pnl
+                cand_fee_delta = (
+                    max(0.0, float(fees_paid_inr) - float(cand_d["fee_base"]))
+                    if (fees_paid_inr is not None and cand_d.get("fee_base") is not None)
+                    else 0.0
+                )
+                verified_gain = curr_total - (float(cand_d["prev_total"]) + float(cand_d["closed_pnl_acc"]) - cand_fee_delta)
+                elapsed = now_ts - float(cand_d.get("detected_at", now_ts))
+                if elapsed < 5.0 and verified_gain >= fast_thresh:
+                    advance_snapshot = False
+                    dirty = True
+                else:
+                    if verified_gain >= fast_thresh:
+                        ext_in = round(verified_gain, 2)
+                        rec["external_deposits_inr"] = round(float(rec.get("external_deposits_inr", 0.0)) + ext_in, 2)
+                        rec.setdefault("deposit_events", []).append({
+                            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                            "amount_inr": ext_in,
+                            "note": f"Auto-detected External Deposit (₹{ext_in:,.2f})",
+                        })
+                    rec.pop("pending_deposit_candidate", None)
+                    dirty = True
             else:
-                prev_total = float(prev_fut) + float(prev_fund)
-                curr_total = eff_futures + eff_funding
                 unexplained_drop = (prev_total + newly_closed_pnl - fee_delta) - curr_total
+                unexplained_gain = curr_total - (prev_total + newly_closed_pnl - fee_delta)
                 if (
                     unexplained_drop >= fast_thresh
                     and (float(prev_fut) - eff_futures) >= fast_thresh
                     and eff_funding <= float(prev_fund) + 10.0
                 ):
                     rec["pending_withdrawal_candidate"] = {
+                        "prev_total": round(prev_total, 2),
+                        "prev_fund": round(float(prev_fund), 2),
+                        "fee_base": float(fees_paid_inr) if fees_paid_inr is not None else prev_fees,
+                        "closed_pnl_acc": 0.0,
+                        "detected_at": now_ts,
+                    }
+                    advance_snapshot = False
+                    dirty = True
+                elif unexplained_gain >= fast_thresh:
+                    rec["pending_deposit_candidate"] = {
                         "prev_total": round(prev_total, 2),
                         "prev_fund": round(float(prev_fund), 2),
                         "fee_base": float(fees_paid_inr) if fees_paid_inr is not None else prev_fees,
@@ -422,8 +462,11 @@ def calibrate_account_ledger(
     add_withdrawal_inr: float = None,
     withdrawal_note: str = "",
     withdrawal_date: str = "",
+    external_deposits_inr: float = None,
+    add_deposit_inr: float = None,
+    event_kind: str = "",
 ) -> dict:
-    """Calibrates initial base capital or records/adjusts bank withdrawals cleanly in LEDGER_FILE."""
+    """Calibrates initial base capital, external deposits, or bank withdrawals cleanly in LEDGER_FILE."""
     ledger = _load_accounting_ledger()
     accounts_map = ledger.setdefault("accounts", {})
     seed = _ACCOUNT_LEDGER_SEEDS.get(ledger_acc_id, {})
@@ -432,7 +475,9 @@ def calibrate_account_ledger(
         rec = {
             "initial_capital_inr": float(seed.get("initial_capital_inr", 50000.0)),
             "bank_withdrawn_inr": float(seed.get("bank_withdrawn_inr", 0.0)),
+            "external_deposits_inr": float(seed.get("external_deposits_inr", 0.0)),
             "withdrawal_events": list(seed.get("withdrawal_events", [])),
+            "deposit_events": list(seed.get("deposit_events", [])),
             "closed_trades": {},
             "last_futures_inr": None,
             "last_funding_inr": None,
@@ -444,6 +489,11 @@ def calibrate_account_ledger(
         if init_val <= 0:
             raise ValueError("Initial base capital must be greater than 0.")
         rec["initial_capital_inr"] = round(init_val, 2)
+
+    kind_u = str(event_kind or "").strip().upper()
+    if kind_u == "EXTERNAL_DEPOSIT" and add_deposit_inr is None and add_withdrawal_inr is not None and str(add_withdrawal_inr).strip() != "":
+        add_deposit_inr = add_withdrawal_inr
+        add_withdrawal_inr = None
 
     today_str = (withdrawal_date or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if add_withdrawal_inr is not None and str(add_withdrawal_inr).strip() != "":
@@ -469,21 +519,47 @@ def calibrate_account_ledger(
                 "note": (withdrawal_note or "").strip() or f"Ledger Adjusted (₹{prev_val:,.2f} → ₹{set_val:,.2f})",
             })
 
+    if add_deposit_inr is not None and str(add_deposit_inr).strip() != "":
+        dep_val = round(float(add_deposit_inr), 2)
+        if dep_val <= 0:
+            raise ValueError("Deposit amount must be greater than 0.")
+        rec["external_deposits_inr"] = round(float(rec.get("external_deposits_inr", 0.0)) + dep_val, 2)
+        rec.setdefault("deposit_events", []).append({
+            "date": today_str,
+            "amount_inr": dep_val,
+            "note": (withdrawal_note or "").strip() or f"Added Capital Deposit (₹{dep_val:,.2f})",
+        })
+    elif external_deposits_inr is not None and str(external_deposits_inr).strip() != "":
+        set_dep = round(float(external_deposits_inr), 2)
+        if set_dep < 0:
+            raise ValueError("External deposits total cannot be negative.")
+        prev_dep = round(float(rec.get("external_deposits_inr", 0.0)), 2)
+        rec["external_deposits_inr"] = set_dep
+        if abs(set_dep - prev_dep) >= 0.01:
+            rec.setdefault("deposit_events", []).append({
+                "date": today_str,
+                "amount_inr": round(set_dep - prev_dep, 2),
+                "note": (withdrawal_note or "").strip() or f"Deposits Adjusted (₹{prev_dep:,.2f} → ₹{set_dep:,.2f})",
+            })
+
     rec.pop("pending_withdrawal_candidate", None)
+    rec.pop("pending_deposit_candidate", None)
     _save_accounting_ledger(ledger)
     _last_real_stats_cache.clear()
     return {
         "ledger_acc_id": ledger_acc_id,
         "initial_capital_inr": round(float(rec.get("initial_capital_inr", 50000.0)), 2),
+        "external_deposits_inr": round(float(rec.get("external_deposits_inr", 0.0)), 2),
         "bank_withdrawn_inr": round(float(rec.get("bank_withdrawn_inr", 0.0)), 2),
         "last_futures_inr": rec.get("last_futures_inr"),
         "last_funding_inr": rec.get("last_funding_inr"),
         "withdrawal_events": list(rec.get("withdrawal_events", []))[-10:][::-1],
+        "deposit_events": list(rec.get("deposit_events", []))[-10:][::-1],
     }
 
 
 def get_all_ledger_summaries() -> dict:
-    """Returns compact per-account ledger and bank withdrawal summaries from LEDGER_FILE."""
+    """Returns compact per-account ledger, deposit, and bank withdrawal summaries from LEDGER_FILE."""
     ledger = _load_accounting_ledger()
     out = {}
     for acc_k, rec in (ledger.get("accounts") or {}).items():
@@ -491,10 +567,12 @@ def get_all_ledger_summaries() -> dict:
             continue
         out[str(acc_k)] = {
             "initial_capital_inr": round(float(rec.get("initial_capital_inr", 50000.0)), 2),
+            "external_deposits_inr": round(float(rec.get("external_deposits_inr", 0.0)), 2),
             "bank_withdrawn_inr": round(float(rec.get("bank_withdrawn_inr", 0.0)), 2),
             "last_futures_inr": rec.get("last_futures_inr"),
             "last_funding_inr": rec.get("last_funding_inr"),
             "withdrawal_events": list(rec.get("withdrawal_events", []))[-10:][::-1],
+            "deposit_events": list(rec.get("deposit_events", []))[-10:][::-1],
         }
     return out
 
@@ -524,12 +602,19 @@ def _reconcile_shark_account_state(
         rec = {
             "initial_capital_inr": float(seed.get("initial_capital_inr", 50000.0 if futures_balance_inr >= 1000.0 else max(1000.0, futures_balance_inr))),
             "bank_withdrawn_inr": float(seed.get("bank_withdrawn_inr", 0.0)),
+            "external_deposits_inr": float(seed.get("external_deposits_inr", 0.0)),
             "withdrawal_events": list(seed.get("withdrawal_events", [])),
+            "deposit_events": list(seed.get("deposit_events", [])),
             "closed_trades": {},
             "last_futures_inr": None,
             "last_funding_inr": None,
         }
         accounts_map[ledger_acc_id] = rec
+    else:
+        if "external_deposits_inr" not in rec:
+            rec["external_deposits_inr"] = float(seed.get("external_deposits_inr", 0.0))
+        if "deposit_events" not in rec:
+            rec["deposit_events"] = list(seed.get("deposit_events", []))
 
     dirty = is_new_rec
 
@@ -550,6 +635,16 @@ def _reconcile_shark_account_state(
             w_val = float(env_withdrawn)
             if w_val >= 0 and rec.get("bank_withdrawn_inr") != w_val:
                 rec["bank_withdrawn_inr"] = w_val
+                dirty = True
+        except ValueError:
+            pass
+
+    env_deposits = os.getenv(f"SHARK_ACC{ledger_acc_id}_DEPOSITS_INR")
+    if env_deposits:
+        try:
+            d_val = float(env_deposits)
+            if d_val >= 0 and rec.get("external_deposits_inr") != d_val:
+                rec["external_deposits_inr"] = d_val
                 dirty = True
         except ValueError:
             pass
@@ -626,16 +721,20 @@ def _reconcile_shark_account_state(
     all_time_closed_pnl = round(g_wins - g_losses + be_fric, 2)
 
     initial_cap = float(rec.get("initial_capital_inr") or 50000.0)
+    external_deposits = round(float(rec.get("external_deposits_inr") or 0.0), 2)
+    contributed_cap = round(initial_cap + external_deposits, 2)
     bank_withdrawn = round(float(rec.get("bank_withdrawn_inr") or 0.0), 2)
-    capital_variance = round(eff_futures - initial_cap, 2)
+    capital_variance = round(eff_futures - contributed_cap, 2)
     total_booked_swept = round(eff_funding + bank_withdrawn, 2)
     live_equity = round(eff_futures + eff_funding + float(unrealized_pnl_inr), 2)
     total_account_value = round(live_equity + bank_withdrawn, 2)
-    net_profit_above_cap = round(total_account_value - initial_cap, 2)
-    roi_pct = round((net_profit_above_cap / initial_cap) * 100.0, 2) if initial_cap > 0 else 0.0
+    net_profit_above_cap = round(total_account_value - contributed_cap, 2)
+    roi_pct = round((net_profit_above_cap / contributed_cap) * 100.0, 2) if contributed_cap > 0 else 0.0
 
     return {
         "initial_capital_inr": round(initial_cap, 2),
+        "external_deposits_inr": external_deposits,
+        "contributed_capital_inr": contributed_cap,
         "futures_balance_inr": round(eff_futures, 2),
         "capital_variance_inr": capital_variance,
         "funding_balance_inr": round(eff_funding, 2),
@@ -647,6 +746,7 @@ def _reconcile_shark_account_state(
         "net_profit_above_capital_usd": round(net_profit_above_cap / usd_inr_rate, 2),
         "roi_pct": roi_pct,
         "withdrawal_events": list(rec.get("withdrawal_events", []))[-10:][::-1],
+        "deposit_events": list(rec.get("deposit_events", []))[-10:][::-1],
         "wins": wins,
         "losses": losses,
         "breakevens": bes,
@@ -1102,6 +1202,8 @@ async def get_real_live_dashboard_payload_async(
         )
 
         initial_cap = acc_summary["initial_capital_inr"]
+        external_deposits = acc_summary["external_deposits_inr"]
+        contributed_cap = acc_summary["contributed_capital_inr"]
         eff_futures = acc_summary["futures_balance_inr"]
         eff_funding = acc_summary["funding_balance_inr"]
         bank_withdrawn = acc_summary["bank_withdrawn_inr"]
@@ -1118,10 +1220,11 @@ async def get_real_live_dashboard_payload_async(
         cb_status = get_circuit_breaker_status()
 
         var_desc = (
-            f"+₹{cap_var:,.2f} above ₹{initial_cap:,.0f}"
+            f"+₹{cap_var:,.2f} above ₹{contributed_cap:,.0f}"
             if cap_var >= 0
-            else f"-₹{abs(cap_var):,.2f} below ₹{initial_cap:,.0f}"
+            else f"-₹{abs(cap_var):,.2f} below ₹{contributed_cap:,.0f}"
         )
+        dep_seg = f" | Deposits: ₹{external_deposits:,.2f} (Base+Added: ₹{contributed_cap:,.0f})" if external_deposits > 0 else ""
 
         payload = {
             "status": "online",
@@ -1143,6 +1246,8 @@ async def get_real_live_dashboard_payload_async(
                 "balance_inr": eff_futures,
                 "funding_balance_inr": eff_funding,
                 "bank_withdrawn_inr": bank_withdrawn,
+                "external_deposits_inr": external_deposits,
+                "contributed_capital_inr": contributed_cap,
                 "total_booked_profit_inr": acc_summary["total_booked_profit_inr"],
                 "capital_variance_inr": cap_var,
                 "equity_inr": live_equity_inr,
@@ -1158,10 +1263,11 @@ async def get_real_live_dashboard_payload_async(
                 "total_roi_trade_pct": roi_pct,
                 "fees_paid_inr": total_fees_inr,
                 "withdrawal_events": acc_summary["withdrawal_events"],
+                "deposit_events": acc_summary["deposit_events"],
                 "withdrawal_note": (
-                    f"Initial: ₹{initial_cap:,.0f} | Futures: ₹{eff_futures:,.2f} ({var_desc}) | "
+                    f"Initial: ₹{initial_cap:,.0f}{dep_seg} | Futures: ₹{eff_futures:,.2f} ({var_desc}) | "
                     f"Funding: ₹{eff_funding:,.2f} | Bank Withdrawn: ₹{bank_withdrawn:,.2f} | "
-                    f"Total Net Profit Above ₹{initial_cap:,.0f}: {'+' if net_trade_pnl_inr >= 0 else ''}₹{net_trade_pnl_inr:,.2f}"
+                    f"Total Net Profit Above ₹{contributed_cap:,.0f}: {'+' if net_trade_pnl_inr >= 0 else ''}₹{net_trade_pnl_inr:,.2f}"
                 ),
             },
             "scorecard": {
@@ -1191,7 +1297,7 @@ async def get_real_live_dashboard_payload_async(
                 "resting_limits_waiting_count": len(formatted_resting),
                 "cancelled_30m_unfilled_count": 0,
                 "cancelled_signal_reversals_count": 0,
-                "truth_audit": "100% Transparent Ledger: Futures Margin + Funding Wallet + Verified Bank Withdrawals + Floating PnL minus Initial Capital, backed by persistent closed-trades archive on /data."
+                "truth_audit": "100% Transparent Ledger: Futures Margin + Funding Wallet + Verified Bank Withdrawals + Floating PnL minus (Initial Capital + External Deposits), backed by persistent closed-trades archive on /data."
             },
             "active_positions": formatted_active,
             "resting_orders": formatted_resting,
@@ -1572,6 +1678,9 @@ async def api_admin_ledger_handler(request: web.Request) -> web.Response:
             add_withdrawal_inr=body.get("add_withdrawal_inr"),
             withdrawal_note=str(body.get("note") or ""),
             withdrawal_date=str(body.get("date") or ""),
+            external_deposits_inr=body.get("external_deposits_inr"),
+            add_deposit_inr=body.get("add_deposit_inr"),
+            event_kind=str(body.get("event_kind") or ""),
         )
     except (ValueError, TypeError) as e:
         return web.json_response({"error": str(e)}, status=400)
