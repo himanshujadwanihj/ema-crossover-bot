@@ -5127,5 +5127,148 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestPostMergeExecutionFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_filled_pending_entry_never_emits_false_cancel_or_pops_meta(self):
+        import time
+        from executor import SharkExchangeExecutor
+
+        # 1. Order status FILLED -> clears _pending_entry_orders ONLY, preserves _expected_trade_meta & state, no cancel alert
+        ex_f = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_f._pending_entry_orders["CLUSDT"] = {
+            "orderId": "67410507", "clientOrderId": "cid_cl_1",
+            "placed_at": time.time() - 40.0, "price": 76.32, "side": "SELL",
+        }
+        ex_f._expected_trade_meta["CLUSDT"] = {"direction": "SELL", "initial_sl": 77.47, "tp1": 74.02, "placed_ts": time.time()}
+        ex_f._session_active_symbols["CLUSDT"] = time.time() - 40.0
+        ex_f.get_open_positions = AsyncMock(return_value=[])
+        ex_f.get_open_orders = AsyncMock(return_value=[])
+        ex_f.shark_get = AsyncMock(return_value=(200, {"data": {"orderId": "67410507", "status": "FILLED"}}))
+        ex_f.send_alert = AsyncMock()
+        with patch("state.get_latest_symbol_state", return_value={"outcome": "PENDING", "limit_filled": False}), \
+             patch("state.update_latest_shark_state") as mock_upd, \
+             patch("state.release_unfilled_cooldowns") as mock_rel:
+            await ex_f.sync_and_manage_live_orders(MagicMock())
+        self.assertNotIn("CLUSDT", ex_f._pending_entry_orders)
+        self.assertIn("CLUSDT", ex_f._expected_trade_meta)
+        mock_upd.assert_not_called()
+        mock_rel.assert_not_called()
+        ex_f.send_alert.assert_not_awaited()
+
+        # 2. Order status OPEN -> keeps _pending_entry_orders & _expected_trade_meta untouched
+        ex_o = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_o._pending_entry_orders["CLUSDT"] = {
+            "orderId": "67410508", "clientOrderId": "cid_cl_2",
+            "placed_at": time.time() - 40.0, "price": 76.32, "side": "SELL",
+        }
+        ex_o._expected_trade_meta["CLUSDT"] = {"direction": "SELL", "initial_sl": 77.47, "tp1": 74.02, "placed_ts": time.time()}
+        ex_o.get_open_positions = AsyncMock(return_value=[])
+        ex_o.get_open_orders = AsyncMock(return_value=[])
+        ex_o.shark_get = AsyncMock(return_value=(200, {"data": {"orderId": "67410508", "status": "OPEN"}}))
+        ex_o.send_alert = AsyncMock()
+        with patch("state.update_latest_shark_state") as mock_upd2:
+            await ex_o.sync_and_manage_live_orders(MagicMock())
+        self.assertIn("CLUSDT", ex_o._pending_entry_orders)
+        self.assertIn("CLUSDT", ex_o._expected_trade_meta)
+        mock_upd2.assert_not_called()
+        ex_o.send_alert.assert_not_awaited()
+
+    async def test_closed_prior_state_never_reused_by_direction_matched_state(self):
+        from executor import SharkExchangeExecutor
+
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        for closed_st in (
+            {"direction": "SELL", "outcome": "LOSS", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "outcome": "CANCELLED_EXCHANGE", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "outcome": "WIN", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "status": "closed", "initial_sl": 82.9, "tp1": 79.9},
+        ):
+            with patch("state.get_latest_symbol_state", return_value=closed_st):
+                self.assertIsNone(ex._load_direction_matched_state("CLUSDT", "SELL"))
+
+        active_st = {"direction": "SELL", "outcome": "PENDING", "initial_sl": 77.47, "tp1": 66.49}
+        with patch("state.get_latest_symbol_state", return_value=active_st):
+            self.assertEqual(ex._load_direction_matched_state("CLUSDT", "SELL"), active_st)
+
+    async def test_tp1_reversal_protection_ignores_unprofitable_or_recalculated_tp1(self):
+        import time
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["CLUSDT"] = {"price_precision": 2, "qty_precision": 1, "min_qty": 0.1, "min_notional": 5.0}
+            # 1. Wrong-side / unprofitable stale TP1 (79.90 on SELL @ 76.32) must NEVER trigger TP1 REVERSAL PROTECTION
+            ex1 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex1._known_live_positions = {"CLUSDT": {"positionId": "p1", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 1.0, "entryPrice": 76.32}}
+            ex1._tp_touch_timer["CLUSDT"] = time.time() - 25.0
+            ex1._tp_touch_target["CLUSDT"] = 79.90
+            ex1.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "p1", "symbol": "CLUSDT", "positionType": "SHORT",
+                "quantity": 1.0, "entryPrice": 76.32, "markPrice": 76.31,
+            }])
+            ex1.get_open_orders = AsyncMock(return_value=[
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 1.0},
+                {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 66.49, "quantity": 1.0},
+            ])
+            ex1.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex1.close_position_market = AsyncMock(return_value=True)
+            with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 66.49}), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=76.31)):
+                await ex1.sync_and_manage_live_orders(MagicMock())
+            ex1.close_position_market.assert_not_awaited()
+            self.assertNotIn("CLUSDT", ex1._tp_touch_timer)
+
+            # 2. Genuine profitable reversal after TP1 touch DOES trigger TP1 REVERSAL PROTECTION
+            ex2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex2._known_live_positions = {"CLUSDT": {"positionId": "p2", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 1.0, "entryPrice": 76.32}}
+            ex2._tp_touch_timer["CLUSDT"] = time.time() - 25.0
+            ex2._tp_touch_target["CLUSDT"] = 66.49
+            ex2.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "p2", "symbol": "CLUSDT", "positionType": "SHORT",
+                "quantity": 1.0, "entryPrice": 76.32, "markPrice": 68.00,
+            }])
+            ex2.get_open_orders = AsyncMock(return_value=[
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 1.0},
+                {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 66.49, "quantity": 1.0},
+            ])
+            ex2.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex2.close_position_market = AsyncMock(return_value=True)
+            with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 66.49}), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=68.00)):
+                await ex2.sync_and_manage_live_orders(MagicMock())
+            ex2.close_position_market.assert_awaited_once()
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+    async def test_execute_fill_protection_skips_duplicate_sl_when_valid_prefetched_exists(self):
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["XAUUSDT"] = {"price_precision": 2, "qty_precision": 2, "min_qty": 0.01, "min_notional": 5.0}
+            ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex.shark_get = AsyncMock(return_value=(200, []))
+            ex.shark_delete = AsyncMock(return_value=(200, {}))
+            ex.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "tp_1"}}))
+            ex.send_alert = AsyncMock()
+            existing_orders = [
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "XAUUSDT", "side": "BUY", "stopLossPrice": 4650.0, "quantity": 0.08}
+            ]
+            with patch("state.get_latest_symbol_state", return_value={"tp1": 4500.0}):
+                await ex.execute_fill_protection(
+                    MagicMock(), "XAUUSDT", "SELL", "pos_xau", 0.08,
+                    sl=4650.0, tp1=4500.0, tp2=4500.0, fill_price=4600.0,
+                    prefetched_open_orders=existing_orders,
+                )
+            posted_types = [c.args[2].get("type") for c in ex.shark_post.call_args_list]
+            self.assertNotIn("STOP_MARKET", posted_types)
+            self.assertIn("LIMIT", posted_types)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
 if __name__ == "__main__":
     unittest.main()
