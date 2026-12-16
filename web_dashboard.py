@@ -1898,8 +1898,11 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
 
     from config import PAPER_TRADING_ENABLED
     from executor import executor
+    is_web_only = str(os.getenv("SAAS_WEB_ONLY") or "").strip().lower() in ("1", "true", "yes")
+    worker_url_set = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
+    use_worker_proxy = bool(worker_url_set and (is_web_only or not executor.is_configured()))
     status_code = 200
-    if not PAPER_TRADING_ENABLED and executor.is_configured():
+    if not PAPER_TRADING_ENABLED and not use_worker_proxy and executor.is_configured():
         async with aiohttp.ClientSession() as s:
             data = await get_real_live_dashboard_payload_async(
                 s,

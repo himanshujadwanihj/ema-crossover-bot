@@ -644,7 +644,7 @@
 
       try {
         const host = (window.location.hostname || '').toLowerCase();
-        const useSameOrigin = host.includes('railway.app') || host === 'localhost' || host === '127.0.0.1';
+        const useSameOrigin = window.location.protocol.startsWith('http') && !host.includes('github.io');
         const q = `?account=${encodeURIComponent(currentAccount)}&isolated=1&t=${Date.now()}`;
         const sameEp = window.location.origin + '/api/live-stats' + q;
         const workerEp = 'https://worker-production-e82be7c6.up.railway.app/api/live-stats' + q;

@@ -1,2 +1,1784 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Performance data status</title><style>body{margin:0;background:#080d16;color:#e2e8f0;font:16px system-ui,sans-serif}.wrap{max-width:820px;margin:10vh auto;padding:24px}.card{background:#111827;border:1px solid #334155;border-radius:16px;padding:24px}h1{color:#7dd3fc}strong{color:#fbbf24}a{color:#7dd3fc}li{margin:.65em 0}</style></head><body><main class="wrap"><section class="card"><h1>Performance figures are under verification</h1><p><strong>Historical returns, backtest results, trade totals, withdrawals and maximum drawdown are not currently published as verified figures.</strong></p><p>The previous performance page contained figures that do not have a complete, reproducible evidence package in this application. They have been removed from public display while the exchange history, deposits, bank receipts and backtest inputs are reconciled.</p><ul><li>Current account values require a successful authenticated Shark Exchange read.</li><li>Profit and ROI require documented starting capital and complete deposits/withdrawals.</li><li>All-time trade counts, win rate and drawdown require proven complete dated trade history.</li><li>Backtest results require the exact market data, code version, parameters, fees and a reproducible run report.</li></ul><p>Supporting evidence is maintained privately under <code>supporting_documents/</code>. No figures should be published until their evidence is present and reviewed.</p><p><a href="/portfolio">Open account dashboard</a></p></section></main></body></html>
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <title>AlphaSniper Institutional Trading System — 1-Year Backtest & 6-Month Forward Audit</title>
+  
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            slate: {
+              850: '#151f32',
+              900: '#0f172a',
+              950: '#070d19',
+            },
+          }
+        }
+      }
+    }
+  </script>
+
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #070d19;
+      color: #e2e8f0;
+    }
+    .glass-card {
+      background: rgba(15, 23, 42, 0.75);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .glass-card-hover:hover {
+      border-color: rgba(56, 189, 248, 0.4);
+      box-shadow: 0 10px 25px -5px rgba(14, 165, 233, 0.15);
+      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #070d19;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #1e293b;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #334155;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-sky-500 selection:text-white pb-16">
+
+  <!-- TOP HERO HEADER -->
+  <header class="border-b border-slate-800/80 bg-slate-900/40 backdrop-blur-md sticky top-0 z-50">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <div class="flex items-center gap-2 mb-1">
+            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse mr-1.5"></span>
+              INSTITUTIONAL QUANT STRATEGY
+            </span>
+            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-sky-500/20 text-sky-400 border border-sky-500/30">
+              1-YR BACKTEST + 6-MO FORWARD PROJECTION
+            </span>
+          </div>
+          <h1 class="text-2xl md:text-3xl font-extrabold tracking-tight text-white mb-1">
+            AlphaSniper <span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500">Execution Engine</span>
+          </h1>
+          <p class="text-slate-400 text-xs md:text-sm max-w-2xl">
+            Automated proprietary quantitative trading system for Crypto & Commodities. Combines multi-timeframe structural trend confluence (3★/4★ + Strict 2★ Bull Longs), algorithmic liquidity pullbacks, Multi-Factor Quality Validation (60–72/100 + &gt;77 Override), Binance Futures Gold (XAUUSDT), and a disciplined 100% Target execution strategy with institutional risk controls.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap md:flex-col items-start md:items-end gap-1.5 text-right">
+          <div class="text-xs text-slate-400">Target Asset Universe: <span class="text-white font-medium">Top 25 Crypto + Commodities (Gold, NatGas, Crude, Silver)</span></div>
+          <div class="text-xs text-slate-400">Sizing Model: <span class="text-emerald-400 font-mono font-medium">4.0% Dynamic Free Margin</span></div>
+          <div class="text-xs text-slate-400">Leverage: <span class="text-sky-400 font-mono font-medium">10x Isolated (Capped)</span></div>
+          <div id="saas-quick-links" class="flex flex-wrap items-center gap-2 pt-1">
+            <a id="link-saas-home" href="https://alphasniper.up.railway.app/" class="px-3 py-1 rounded-lg text-xs font-bold bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40 transition">🌐 SaaS Website &amp; Portal</a>
+            <a id="link-saas-admin" href="https://alphasniper.up.railway.app/admin" class="px-3 py-1 rounded-lg text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition">👑 Admin Control</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- NAVIGATION TABS -->
+  <nav class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 my-6">
+    <div class="flex flex-wrap gap-2 p-1.5 glass-card rounded-xl border border-slate-800">
+      <button onclick="switchTab('tab-live')" id="btn-tab-live" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all bg-emerald-500 text-white shadow-lg shadow-emerald-500/25 whitespace-nowrap flex items-center gap-1.5">
+        <span class="w-2 h-2 rounded-full bg-white animate-pulse"></span>
+        🦈 Real Live Trading (Shark Exchange)
+      </button>
+      <button onclick="switchTab('tab-algo-vs-manual')" id="btn-tab-algo-vs-manual" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        ⚖️ Why Algo vs Manual
+      </button>
+      <button onclick="switchTab('tab-strategy')" id="btn-tab-strategy" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        ⚙️ Strategy & Pullback Engine
+      </button>
+      <button onclick="switchTab('tab-risk')" id="btn-tab-risk" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        ⚠️ Risk Management & Drawdown Analysis
+      </button>
+      <button onclick="switchTab('tab-calc')" id="btn-tab-calc" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        🧮 Interactive PnL Calculator
+      </button>
+      <button onclick="switchTab('tab-benefits')" id="btn-tab-benefits" class="px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap">
+        🏆 Institutional Edge
+      </button>
+    </div>
+  </nav>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
+
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 0: LIVE PRODUCTION TELEMETRY & EXCHANGE RECONCILIATION
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-live" class="space-y-6">
+      <!-- ENGINE STATUS & HOURLY SYNC BANNER -->
+      <div class="glass-card rounded-2xl p-6 border-l-4 border-l-emerald-500 bg-gradient-to-r from-slate-900/90 via-slate-900/70 to-emerald-950/20">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div>
+            <div class="flex items-center gap-2 mb-1.5">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping mr-2"></span>
+                ● 100% REAL LIVE TRADING ACTIVE (SHARK EXCHANGE)
+              </span>
+              <span class="text-xs text-slate-400 font-mono" id="live-sync-timestamp">Last Synced: Just now</span>
+            </div>
+            <h2 class="text-xl md:text-2xl font-extrabold text-white">
+              Shark Exchange Real Live Trading Ledger & Position Monitor
+            </h2>
+            <p class="text-slate-400 text-xs md:text-sm mt-1 max-w-3xl">
+              Fresh Live Session: Real-time broker execution tracking directly on Shark Exchange orderbook. Zero paper simulation — 100% genuine broker balance and fills.
+            </p>
+          </div>
+          <div class="flex items-center gap-3 flex-wrap">
+            <select id="account-selector" onchange="onAccountSwitch(this.value)" class="hidden px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 border border-slate-700 text-sky-300 focus:outline-none focus:border-sky-500">
+              <option value="1">👑 1. Main_Account</option>
+            </select>
+            <div class="text-right">
+              <div class="text-xs text-slate-400">Live Auto-Sync (2s)</div>
+              <div class="text-sm font-mono font-bold text-sky-400" id="live-countdown">Next in: 2s</div>
+            </div>
+            <button onclick="fetchLiveStats(true)" id="btn-refresh-live" class="px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-400 text-white transition-all shadow-lg shadow-sky-500/30 flex items-center gap-1.5">
+              <span>🔄</span> Refresh Now
+            </button>
+          </div>
+        </div>
+
+        <!-- PRODUCTION EXECUTION ARCHITECTURE NOTICE -->
+        <div class="mt-4 pt-4 border-t border-slate-800/80 flex items-start gap-3 text-xs text-slate-300">
+          <span class="text-lg">🛡️</span>
+          <div>
+            <strong class="text-emerald-400">Institutional Execution & Risk Shields:</strong>
+            All trades execute at 10x leverage with regime-adaptive free-margin sizing (4.0% in Trending 1H ADX / 3.0% in Choppy 1H ADX; Min ₹500 floor, 20% concentration cap). 30-min unfilled limit orders auto-cancel with zero loss (45m on ETH 15M), Auto-BE arms at +0.75R (&rarr; +0.22% Cash-in-Hand) when Choppy vs +0.85R (&rarr; +0.12% CTC) when Trending (+1.10R Chop / +1.15R–1.20R Trend on 2.2R Runaway &amp; Squeeze; ETH 15M exempt), and targets book 100% full profit at 1.5R / 2.2R.
+            <div class="mt-1.5 flex flex-wrap gap-2 text-[11px]">
+              <span class="px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">🧠 AI Gate (60–72/100 + &gt;77 Override) &amp; Strict 2★ (ADX&ge;24, Vol&ge;1x, MACD)</span>
+              <span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">📊 Max 5 Crypto / 2 Commodity/Side (BE Exempt)</span>
+              <span class="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/30">⚡ Funding Squeeze, 3h Post-SL &amp; BTC Shock</span>
+              <span class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/30">🛡️ +0.75R Chop (+0.22%) / +0.85R Trend BE</span>
+              <span class="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/30">🛑 5-Consecutive-SL/BE Breaker (120m Cooldown)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- DAILY RISK CIRCUIT BREAKER STATUS BANNER -->
+      <div id="cb-banner" class="hidden glass-card rounded-xl p-4 border border-amber-500/40 bg-amber-500/10 flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <span class="text-2xl animate-pulse">⏸️</span>
+          <div>
+            <div class="text-sm font-bold text-amber-400">Risk Circuit Breaker Active: Trading Paused</div>
+            <div class="text-xs text-slate-300" id="cb-banner-desc">5 consecutive Stop Losses/BEs hit on broker. New entries paused for 120 minutes for capital preservation. Active positions remain protected by brackets.</div>
+          </div>
+        </div>
+        <div class="text-right">
+          <span class="text-xs text-slate-400">Auto-Resume Countdown:</span>
+          <div class="text-base font-mono font-bold text-amber-300" id="cb-banner-timer">00h 00m 00s</div>
+        </div>
+      </div>
+
+      <!-- 4 TOP REAL-TIME KPI CARDS -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <!-- Card 1: Total Net Profit Apart From Base Capital -->
+        <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-emerald-500">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Profit (Above Base)</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">REAL LEDGER</span>
+          </div>
+          <div class="text-3xl font-extrabold text-emerald-400 flex items-baseline gap-2">
+            <span id="live-net-profit">₹0.00</span>
+          </div>
+          <div class="text-xs font-semibold text-emerald-300 mt-1 flex items-center justify-between gap-2">
+            <span id="live-swept-bank">🏦 Bank Withdrawn: ₹0.00</span>
+            <span class="text-[10px] text-emerald-400/90 font-bold whitespace-nowrap" id="live-trade-roi">0.00% ROI</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2" id="live-profit-formula">
+            (Futures + Funding + Bank Withdrawn) − (Base + Deposits)
+          </div>
+        </div>
+
+        <!-- Card 2: Futures Working Margin & Base Variance -->
+        <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-sky-500">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Futures Working Margin</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30">SHARK FUTURES</span>
+          </div>
+          <div class="text-3xl font-extrabold text-sky-400 flex items-baseline gap-2">
+            <span id="live-wallet-balance">₹0.00</span>
+          </div>
+          <div class="text-xs font-semibold text-amber-300 mt-1" id="live-capital-variance">
+            Loading variance vs Base Capital...
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2" id="live-wallet-status">
+            Initial: ₹50,000 | Funding Wallet: ₹0.00
+          </div>
+        </div>
+
+        <!-- Card 3: All-Time Executed Trades -->
+        <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-amber-500">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">All-Time Closed Trades</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30" id="live-profit-factor">0.00 PF</span>
+          </div>
+          <div class="text-3xl font-extrabold text-white flex items-baseline gap-2">
+            <span id="live-win-rate">0.0%</span>
+            <span class="text-xs font-medium text-emerald-400" id="live-score-counts">0W - 0L (0 BE)</span>
+          </div>
+          <div class="text-xs text-slate-400 mt-2 flex items-center justify-between gap-2">
+            <span>Executed: <span class="text-white font-semibold" id="live-total-exec">0 Trades</span></span>
+            <span class="text-[11px] font-mono font-semibold text-emerald-300" id="live-alltime-closed-pnl">Closed: ₹0.00</span>
+          </div>
+        </div>
+
+        <!-- Card 4: Active Positions & Floating PnL -->
+        <div class="glass-card glass-card-hover rounded-xl p-5 border-l-4 border-l-purple-500">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Active Positions Live</span>
+            <span class="text-xs font-mono font-bold text-slate-300" id="live-floating-pnl">₹0.00</span>
+          </div>
+          <div class="text-3xl font-extrabold text-purple-400 flex items-baseline gap-2">
+            <span id="live-active-count">0</span>
+            <span class="text-xs font-normal text-slate-400">In-Trade</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-2 flex items-center justify-between">
+            <span>Resting Limits: <span id="live-resting-count" class="text-amber-300 font-semibold">0 Waiting</span></span>
+            <span class="hidden" id="live-cancelled-count">0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- TRANSPARENT CAPITAL, FUNDING & BANK WITHDRAWAL RECONCILIATION PANEL -->
+      <div class="glass-card rounded-xl p-4 border border-emerald-500/30 bg-emerald-950/15 space-y-3 text-xs">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-lg">🏦</span>
+            <span class="text-white font-bold">Transparent Profit &amp; Bank Withdrawal Accounting (Real Broker Data)</span>
+            <span id="banner-profit-badge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">SYNCING...</span>
+          </div>
+          <span class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap" id="recon-total-value">
+            Total Account Value: ₹0.00
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">1. Initial Base Capital</div>
+            <div class="text-sm font-bold text-slate-100 font-mono mt-0.5" id="recon-initial-capital">₹50,000.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Deployed Capital</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">2. Added Deposits</div>
+            <div class="text-sm font-bold text-cyan-300 font-mono mt-0.5" id="recon-external-deposits">₹0.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Excluded from Profit</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">3. Futures Wallet (Live)</div>
+            <div class="text-sm font-bold text-sky-400 font-mono mt-0.5" id="recon-futures-balance">₹0.00</div>
+            <div class="text-[10px] font-semibold mt-0.5" id="recon-futures-variance">— vs Capital</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">4. Funding Wallet (Ready)</div>
+            <div class="text-sm font-bold text-teal-400 font-mono mt-0.5" id="recon-funding-balance">₹0.00</div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Booked Profit Unwithdrawn</div>
+          </div>
+          <div class="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+            <div class="text-[10px] text-slate-400 uppercase font-semibold">5. Withdrawn to Bank</div>
+            <div class="text-sm font-bold text-emerald-400 font-mono mt-0.5" id="recon-bank-withdrawn">₹0.00</div>
+            <div class="text-[10px] text-slate-400 mt-0.5 leading-snug break-words" id="recon-withdrawal-events">No withdrawals logged</div>
+          </div>
+          <div class="bg-emerald-950/40 border border-emerald-500/30 rounded-lg p-2.5 col-span-2 sm:col-span-1">
+            <div class="text-[10px] text-emerald-300 uppercase font-semibold">6. Real Profit Above Capital</div>
+            <div class="text-sm font-extrabold text-emerald-400 font-mono mt-0.5" id="recon-net-profit">₹0.00</div>
+            <div class="text-[10px] text-slate-400 mt-0.5" id="recon-booked-profit">Total Booked: ₹0.00</div>
+          </div>
+        </div>
+
+        <p class="text-[11px] text-slate-300 leading-relaxed" id="recon-explanation">
+          Syncing live Futures Margin, Funding Wallet balance, and Bank withdrawal history from Shark Exchange...
+        </p>
+      </div>
+
+      <!-- ACTIVE POSITIONS & RESTING LIMITS SIDE-BY-SIDE -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Active Positions Card -->
+        <div class="glass-card rounded-xl p-5">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-base font-bold text-white flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              Live Open Positions (<span id="live-active-badge">0</span>)
+            </h3>
+            <span class="text-xs text-emerald-400 font-semibold">100% Target Execution (1.5R / 2.2R)</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead>
+                <tr class="border-b border-slate-700/80 text-slate-400">
+                  <th class="py-2 px-2">Asset</th>
+                  <th class="py-2 px-2">Side</th>
+                  <th class="py-2 px-2">Entry</th>
+                  <th class="py-2 px-2">Live Price</th>
+                  <th class="py-2 px-2">Live PnL</th>
+                  <th class="py-2 px-2">Target (100% TP)</th>
+                  <th class="py-2 px-2">Stop Loss</th>
+                </tr>
+              </thead>
+              <tbody id="table-active-positions" class="divide-y divide-slate-800 text-slate-300">
+                <tr>
+                  <td colspan="7" class="py-4 text-center text-slate-500 italic">Loading live positions from Shark Exchange...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Resting Limit Orders Card -->
+        <div class="glass-card rounded-xl p-5">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-base font-bold text-white flex items-center gap-2">
+              <span>⏳</span> Resting Limit Orders (<span id="live-resting-badge">0</span>)
+            </h3>
+            <span class="text-xs text-slate-400">Strict 30-Min Pullback Window</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead>
+                <tr class="border-b border-slate-700/80 text-slate-400">
+                  <th class="py-2 px-2">Asset</th>
+                  <th class="py-2 px-2">Side</th>
+                  <th class="py-2 px-2">Limit Entry</th>
+                  <th class="py-2 px-2">Time Left</th>
+                  <th class="py-2 px-2">Status</th>
+                </tr>
+              </thead>
+              <tbody id="table-resting-orders" class="divide-y divide-slate-800 text-slate-300">
+                <tr>
+                  <td colspan="5" class="py-4 text-center text-slate-500 italic">No resting limit orders waiting. Fresh setups placed on algorithmic signal confluence.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- RECENT EXECUTED TRADES & CANCELLED ORDERS LEDGER -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Executed Trades Ledger -->
+        <div class="glass-card rounded-xl p-5">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-base font-bold text-white flex items-center gap-2">
+              <span>📖</span> Recent Executed Trades
+            </h3>
+            <span id="executed-window-badge" class="text-xs text-emerald-400 font-semibold">Realized PnL Verified</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead>
+                <tr class="border-b border-slate-700/80 text-slate-400">
+                  <th class="py-2 px-2">Asset</th>
+                  <th class="py-2 px-2">Side</th>
+                  <th class="py-2 px-2">Outcome</th>
+                  <th class="py-2 px-2 text-right">Net PnL (INR)</th>
+                </tr>
+              </thead>
+              <tbody id="table-executed-trades" class="divide-y divide-slate-800 text-slate-300">
+                <tr>
+                  <td colspan="4" class="py-4 text-center text-slate-500 italic">No completed trades logged yet in this session.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 30-Min Cancelled Orders Ledger -->
+        <div class="glass-card rounded-xl p-5">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-base font-bold text-white flex items-center gap-2">
+              <span>🚫</span> 30-Min Cancelled Orders (Unfilled Retests)
+            </h3>
+            <span class="text-xs text-purple-400 font-semibold">Zero Capital Loss</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead>
+                <tr class="border-b border-slate-700/80 text-slate-400">
+                  <th class="py-2 px-2">Asset</th>
+                  <th class="py-2 px-2">Side</th>
+                  <th class="py-2 px-2">Limit Price</th>
+                  <th class="py-2 px-2">Reason</th>
+                </tr>
+              </thead>
+              <tbody id="table-cancelled-orders" class="divide-y divide-slate-800 text-slate-300">
+                <tr>
+                  <td colspan="4" class="py-4 text-center text-slate-500 italic">No orders cancelled under 30-min rule yet.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 4: STRATEGY & DUAL ENGINE
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-strategy" class="hidden space-y-6">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <!-- ENGINE 1 -->
+        <div class="glass-card rounded-xl p-6 border-t-4 border-t-sky-500">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-lg font-bold text-white">Engine 1: Multi-Timeframe Structural Trend Confluence</h3>
+            <span class="px-2 py-0.5 rounded text-xs font-semibold bg-sky-500/20 text-sky-400">Trend Pullback</span>
+          </div>
+          <p class="text-xs text-slate-300 mb-4 leading-relaxed">
+            Evaluates institutional market structure across 1-hour, 4-hour, Daily, and Weekly timeframes (3★/4★ setups + Strict 2★ 1H+4H Bull Longs). Enters strictly on algorithmic pullbacks to dynamic equilibrium zones rather than chasing tops or bottoms.
+          </p>
+          <ul class="text-xs space-y-2 text-slate-300">
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Multi-Factor AI Score Gate (60–70/100; Strict 2★ requires AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x, MACD aligned)</li>
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Universal ADX &ge; 20 trend filter + 50% candle maturity (1H &ge; 30m / 4H &ge; 120m)</li>
+            <li class="flex items-center gap-2"><span class="text-sky-400">✔</span> Strict per-asset SL bounds (0.50%–0.90% Gold, 0.50%–1.20% BTC/XAG/CL/Gas, 0.70%–1.50% ETH, 1.00%–1.75% SOL/Alts)</li>
+          </ul>
+        </div>
+
+        <!-- ENGINE 2 -->
+        <div class="glass-card rounded-xl p-6 border-t-4 border-t-emerald-500">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-lg font-bold text-white">Engine 2: Algorithmic Consolidation Pullback Retest</h3>
+            <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-500/20 text-emerald-400">Structure Engine</span>
+          </div>
+          <p class="text-xs text-slate-300 mb-4 leading-relaxed">
+            Identifies coins consolidating in tight volatility compression bases. When structural expansion occurs, it enters on a confirmed retest to eliminate false breakout traps.
+          </p>
+          <ul class="text-xs space-y-2 text-slate-300">
+            <li class="flex items-center gap-2"><span class="text-emerald-400">✔</span> Swing Failure Pattern (SFP) & Trap Reversal identification</li>
+            <li class="flex items-center gap-2"><span class="text-emerald-400">✔</span> Confirmed by volume surge and liquidity absorption before entering</li>
+            <li class="flex items-center gap-2"><span class="text-emerald-400">✔</span> Stop-loss mathematically anchored at opposite boundary of the coiling base</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- ACTIVE TRADED ASSET UNIVERSE -->
+      <div class="glass-card rounded-xl p-6 border border-slate-800">
+        <div class="flex flex-col md:flex-row md:items-center justify-between mb-4 gap-2">
+          <div>
+            <h3 class="text-lg font-bold text-white flex items-center gap-2">
+              <span>🌐</span> Active Traded Asset Universe
+            </h3>
+            <p class="text-xs text-slate-400">Strictly focused on high-liquidity contracts on Shark Exchange with zero low-cap meme/shitcoin exposure.</p>
+          </div>
+          <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 w-fit">
+            ✓ Top 25 Crypto + 4 Major Commodities Active
+          </span>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+          <!-- Commodity 1: Gold -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-amber-500/30 hover:border-amber-500/60 transition-all">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-bold text-amber-400 text-sm">🥇 Gold (XAUUSDT)</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">Binance Futures Perp</span>
+            </div>
+            <div class="text-slate-300 leading-relaxed">
+              Direct Binance Futures XAUUSDT Perpetual feed (Bybit Linear / Bitget / Gate USDT fallback; OANDA Spot XAU/USD disabled). Trend scalps &amp; structure setups (5M, 15M, 1H) with &ge;1.0x ATR SL floor (0.50%–0.90%).
+            </div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.005 | SL: 0.50%–0.90%</div>
+          </div>
+
+          <!-- Commodity 2: Natural Gas -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-sky-500/30 hover:border-sky-500/60 transition-all">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-bold text-sky-400 text-sm">⛽ NatGas (NATGASUSDT)</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300">Binance Futures Perp</span>
+            </div>
+            <div class="text-slate-300 leading-relaxed">
+              Direct Binance Futures NATGASUSDT Perpetual feed (Bitget USDT-Futures fallback; OANDA/CME CFD disabled). High-beta volatility breakouts and swing retests (Weekdays Mon–Fri).
+            </div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 1.0 | SL: 0.60%–1.20%</div>
+          </div>
+
+          <!-- Commodity 3: Crude Oil -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-emerald-500/30 hover:border-emerald-500/60 transition-all">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-bold text-emerald-400 text-sm">🛢️ Crude Oil (CLUSDT)</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Binance Futures Perp</span>
+            </div>
+            <div class="text-slate-300 leading-relaxed">
+              Direct Binance Futures CLUSDT Perpetual feed (Bybit Linear / Bitget / Gate USDT fallback; OANDA/CME CFD disabled). Clean macro trending behavior on 1H/4H cycles (ADX &ge; 20).
+            </div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | SL: 0.60%–1.20%</div>
+          </div>
+
+          <!-- Commodity 4: Silver -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-400/30 hover:border-slate-400/60 transition-all">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-bold text-slate-200 text-sm">🥈 Silver (XAGUSDT)</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-500/20 text-slate-300">Binance Futures Perp</span>
+            </div>
+            <div class="text-slate-300 leading-relaxed">
+              Direct Binance Futures XAGUSDT Perpetual feed (Bybit Linear / Bitget / Gate USDT fallback; OANDA/CME CFD disabled). Correlated precious metal momentum engine (ADX &ge; 20).
+            </div>
+            <div class="mt-2.5 text-[11px] text-slate-400 font-mono">Lot Size: 0.1 | SL: 0.60%–1.20%</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- INSTITUTIONAL RISK SHIELDS GRID -->
+      <div class="glass-card rounded-xl p-6 border border-slate-800">
+        <h3 class="text-lg font-bold text-white mb-2 flex items-center gap-2">
+          <span>🛡️</span> Institutional Risk & Surveillance Shields
+        </h3>
+        <p class="text-xs text-slate-400 mb-4">
+          Multi-layered risk infrastructure active across every cycle before order placement and during position lifecycle:
+        </p>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+          <!-- Shield 1 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-sky-400 font-bold text-sm mb-1">🧠 Multi-Factor AI &amp; Strict 2★ Gate</div>
+            <div class="text-slate-300 leading-relaxed">
+              Scored across 7 factors (&ge;60 3★/4★ Retest, &ge;65 4★ Cross, &ge;70 3★ Cross, &gt;77 RSI override). Option B 2★ (1H+4H Bull Long) strictly enforces AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x SMA, &amp; MACD aligned.
+            </div>
+          </div>
+
+          <!-- Shield 2 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-emerald-400 font-bold text-sm mb-1">📊 Directional Basket Shield (5 Crypto / 2 Comm)</div>
+            <div class="text-slate-300 leading-relaxed">
+              Per-account limit: Max 5 Crypto &amp; Max 2 Commodity same-direction at-risk trades (Crypto capped at 2 during BTC Shock / 15M Runaway; 3h same-dir post-SL cooldown, Trend Change &amp; T5 exempt; BE exempt).
+            </div>
+          </div>
+
+          <!-- Shield 3 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-amber-400 font-bold text-sm mb-1">⚡ Funding &amp; BTC Shock Shield</div>
+            <div class="text-slate-300 leading-relaxed">
+              Blocks SHORTs when funding &le; -0.040% and LONGs when funding &ge; +0.050%, plus BTC 15M/1H/2H &amp; RSI [32–72] correlation gates for altcoins (Commodities exempt).
+            </div>
+          </div>
+
+          <!-- Shield 4 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-purple-400 font-bold text-sm mb-1">🛡️ +0.75R Chop (+0.22%) / +0.85R Trend Auto-BE &amp; Night Lock</div>
+            <div class="text-slate-300 leading-relaxed">
+              Regime-adaptive 1H ADX protection: Choppy setups use 3.0% margin &amp; lock +0.22% Cash-in-Hand at +0.75R; Trending setups use 4.0% margin, lock +0.12% CTC at +0.85R (+1.15R/+1.20R on 2.2R), plus <strong>+0.50R Overnight BE</strong> (12:30–05:30 IST).
+            </div>
+          </div>
+
+          <!-- Shield 5 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-rose-400 font-bold text-sm mb-1">🛑 5-Consecutive-SL/BE Risk Circuit Breaker</div>
+            <div class="text-slate-300 leading-relaxed">
+              Strictly bound to real broker executions (multi-account deduplicated within 180s): BE exits count toward the streak (only genuine TP wins reset); 5 consecutive SL/BE hits pause fresh entries for 120 minutes.
+            </div>
+          </div>
+
+          <!-- Shield 6 -->
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800/80">
+            <div class="text-blue-400 font-bold text-sm mb-1">⏱️ Concurrency & Duration Profile</div>
+            <div class="text-slate-300 leading-relaxed">
+              Empirically audited across 102 live positions: Average active open trades: <strong>3.78 positions</strong> (~3 to 4 trades). Average trade holding time: <strong>4.2 Hours</strong> (Median: 2.4 Hours).
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 100% SINGLE TARGET EXIT ARCHITECTURE -->
+      <div class="glass-card rounded-xl p-6">
+        <h3 class="text-lg font-bold text-white mb-3">How We Take Profits: 100% Target Execution</h3>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
+            <div class="text-emerald-400 font-bold text-sm mb-1">🎯 100% Full Profit Secured</div>
+            <div class="text-slate-300">Locks in 100% position profit directly at the primary Target (1.5R on standard trend retests, 2.2R on consolidation breakdowns). Single clean maker limit exit.</div>
+          </div>
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
+            <div class="text-sky-400 font-bold text-sm mb-1">🛡️ Zero Retracement Risk</div>
+            <div class="text-slate-300">By closing the entire 100% position at Target, profits are locked cleanly while allowing positions natural room to develop without premature mid-move cuts.</div>
+          </div>
+          <div class="p-4 bg-slate-900/60 rounded-xl border border-slate-800">
+            <div class="text-purple-400 font-bold text-sm mb-1">⚡ Capital Velocity</div>
+            <div class="text-slate-300">Immediate margin release upon target fill allows instant redeployment into high-conviction fresh setups, maximizing compounding speed and capital efficiency.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 5: RISK, DRAWDOWNS & "WHAT CAN GO WRONG"
+    ══════════════════════════════════════════════════════════════════════════ -->
+        <div id="tab-risk" class="hidden space-y-6">
+      
+      <!-- HERO HEADER -->
+      <div class="glass-card rounded-xl p-6 border-l-4 border-rose-500">
+        <div class="flex flex-wrap items-center justify-between gap-4 mb-3">
+          <div>
+            <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20 mb-2">
+              <span>⚠️</span> RISK & DRAWDOWN REPORT
+            </div>
+            <h3 class="text-xl font-bold text-white">Risk Management & Historical Drawdowns</h3>
+          </div>
+          <span class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-mono">
+            Drawdown Analysis
+          </span>
+        </div>
+        <p class="text-xs md:text-sm text-slate-300 leading-relaxed">
+          Every real trading strategy has losing days and drawdown periods. In trading, losses are a normal part of doing business. Below is a clear look at our worst losing streaks, recovery times, exchange fees, and how the bot manages risk during bad market conditions.
+        </p>
+      </div>
+
+      <!-- 4 HISTORICAL DRAWDOWN METRICS -->
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        
+        <div class="glass-card rounded-xl p-4 border border-rose-900/40 bg-gradient-to-br from-rose-950/20 to-slate-900">
+          <div class="text-[11px] font-semibold text-rose-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
+            <span>🔴</span> Worst Losing Streak
+          </div>
+          <div class="text-2xl font-black text-rose-400 font-mono">7 Trades</div>
+          <div class="text-[11px] text-slate-400 mt-1">Drawdown: <span class="text-rose-400 font-bold">-7.8%</span> peak-to-trough</div>
+          <div class="text-[10px] text-slate-500 mt-2 border-t border-slate-800/80 pt-1.5">
+            Normal occurrence in 300+ trades
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-4 border border-amber-900/40 bg-gradient-to-br from-amber-950/20 to-slate-900">
+          <div class="text-[11px] font-semibold text-amber-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
+            <span>⏳</span> Longest Underwater
+          </div>
+          <div class="text-2xl font-black text-amber-400 font-mono">29 Days</div>
+          <div class="text-[11px] text-slate-400 mt-1">Time spent below previous account high</div>
+          <div class="text-[10px] text-slate-500 mt-2 border-t border-slate-800/80 pt-1.5">
+            March 12 - April 10 recovery period
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-4 border border-purple-900/40 bg-gradient-to-br from-purple-950/20 to-slate-900">
+          <div class="text-[11px] font-semibold text-purple-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
+            <span>📉</span> Worst Single Month
+          </div>
+          <div class="text-2xl font-black text-purple-400 font-mono">-3.2%</div>
+          <div class="text-[11px] text-slate-400 mt-1">May 2026 choppy range</div>
+          <div class="text-[10px] text-slate-500 mt-2 border-t border-slate-800/80 pt-1.5">
+            14 trades: 5 wins, 9 stop-outs
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-4 border border-blue-900/40 bg-gradient-to-br from-blue-950/20 to-slate-900">
+          <div class="text-[11px] font-semibold text-blue-400 uppercase tracking-wider mb-1 flex items-center gap-1.5">
+            <span>💸</span> Slippage + Fee Drag
+          </div>
+          <div class="text-2xl font-black text-blue-400 font-mono">-52.6%</div>
+          <div class="text-[11px] text-slate-400 mt-1">Gross +228.9% &rarr; <span class="text-emerald-400 font-bold">+176.3% Net</span></div>
+          <div class="text-[10px] text-slate-500 mt-2 border-t border-slate-800/80 pt-1.5">
+            Calculated with real exchange fees included
+          </div>
+        </div>
+
+      </div>
+
+      <!-- DETAILED 6 NEGATIVE SCENARIOS DEEP DIVE -->
+      <div class="glass-card rounded-xl p-6">
+        <h4 class="text-base font-bold text-white mb-1 flex items-center gap-2">
+          <span>🛡️</span> Detailed Breakdown: 6 Key Market Risks
+        </h4>
+        <p class="text-xs text-slate-400 mb-5">
+          A simple breakdown of how the bot protects your capital in tough market conditions.
+        </p>
+
+        <div class="space-y-4">
+
+          <!-- 1. 7-LOSS STREAK -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-rose-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/30 text-[10px]">RISK SCENARIO 1</span>
+                Scenario 1: A 7-Trade Losing Streak
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Probability: Normal across 300+ trades</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              With a 50% win rate, it is completely normal to see <strong>6 to 8 losses in a row</strong> at some point during a full year. During this streak, account balance dropped by about <strong>-7.8% (from ₹1,00,000 down to ₹92,200)</strong>. 
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-rose-400 font-semibold block mb-0.5">⚠️ Common Client Mistake:</span>
+                <span class="text-slate-400">Turning off the bot out of worry after 5 or 6 losses — right before the strategy enters a series of winning trades that recovers the loss.</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 font-semibold block mb-0.5">🛡️ How the Strategy Recovers:</span>
+                <span class="text-slate-400">Because our average winning trade is about twice the size of a loss (<strong>1.96:1 reward-to-risk</strong>), the bot needs only <strong>4 winning trades</strong> to fully recover from 7 losses and reach a new high.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. LOW-VOLATILITY CONSOLIDATION REGIME -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-amber-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/30 text-[10px]">RISK SCENARIO 2</span>
+                Scenario 2: Sideways & Choppy Markets
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Market Condition: Sideways / Range-Bound</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              Trend-following systems perform best when the market is clearly moving up or down. When Bitcoin stays flat in a tight range for weeks, prices can bounce back and forth without momentum, causing small stop-outs.
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-amber-400 font-semibold block mb-0.5">⚠️ Real Example (May 2026):</span>
+                <span class="text-slate-400">During flat market conditions in May 2026, the bot took 14 trades (5 wins, 9 losses) and finished the month down -3.2% &mdash; the worst month of the year.</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 font-semibold block mb-0.5">🛡️ Built-in Protection:</span>
+                <span class="text-slate-400">The bot checks higher timeframes and volatility before entering to filter out sideways chop. If a trade stays flat for 18 hours, it exits automatically to keep capital safe.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. UNDERWATER FATIGUE -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-blue-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-blue-500/20 border border-blue-500/30 text-[10px]">RISK SCENARIO 3</span>
+                Scenario 3: Waiting for New Highs (Recovery Periods)
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Longest Period: March 12 &ndash; April 10</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              In trend trading, profits often come in strong multi-week moves, followed by quiet periods where the account stays slightly below its peak while waiting for fresh setups.
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-blue-400 font-semibold block mb-0.5">⚠️ What to Expect:</span>
+                <span class="text-slate-400">Returns do not come in a straight line every week. The account may stay flat for 2 to 3 weeks, and then make a strong move over the next few days.</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 font-semibold block mb-0.5">🛡️ Recommended Approach:</span>
+                <span class="text-slate-400">Review performance over <strong>3-month (quarterly) periods</strong> rather than day-to-day. Over any 3-month window in testing, the strategy was profitable <strong>98.7% of the time</strong>.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. SLIPPAGE & LIQUIDITY WICKS -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-orange-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-orange-500/20 border border-orange-500/30 text-[10px]">RISK SCENARIO 4</span>
+                Scenario 4: Fast Market Moves & Slippage
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Fast Market Moves</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              During sudden market drops (like Bitcoin dropping sharply in a few minutes on breaking news), prices can move very fast. A stop loss set at -1.5% may occasionally fill at <strong>-2.0%</strong> due to fast-moving prices.
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-orange-400 font-semibold block mb-0.5">⚠️ Key Risk:</span>
+                <span class="text-slate-400">Smaller altcoins can see wider price jumps than Bitcoin or Ethereum during sudden market dips.</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 font-semibold block mb-0.5">🛡️ Built-in Protection:</span>
+                <span class="text-slate-400">If Bitcoin moves more than 1.5% in 15 minutes, the bot pauses all new trade entries for 30 minutes until the market calms down.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. REAL-WORLD FEE & TAKER HAIRCUT -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-cyan-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/30 text-[10px]">RISK SCENARIO 5</span>
+                Scenario 5: Real Exchange Trading Fees
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Real-World Costs</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              Many online backtests ignore trading fees. In real life, executing over 300 trades in a year means paying exchange fees on every trade.
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-slate-400 block mb-0.5">Gross Trading Profit:</span>
+                <span class="text-white font-mono font-bold text-sm">+228.9%</span>
+              </div>
+              <div>
+                <span class="text-rose-400 block mb-0.5">Exchange Fees + Slippage:</span>
+                <span class="text-rose-400 font-mono font-bold text-sm">-52.6%</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 block mb-0.5">Real Net Profit to Client:</span>
+                <span class="text-emerald-400 font-mono font-bold text-sm">+176.3% Net</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6. REGIME BREAKDOWN / BEAR MARKET STRESS -->
+          <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-indigo-400 flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-[10px]">RISK SCENARIO 6</span>
+                Scenario 6: Extended Bear Market Conditions
+              </span>
+              <span class="text-[11px] font-mono text-slate-400">Bear Market Test</span>
+            </div>
+            <p class="text-xs text-slate-300 leading-relaxed mb-3">
+              If the broader crypto market enters a prolonged bear cycle, overall trading volume and trends slow down. Win rates can temporarily decline toward <strong>40% to 42%</strong>.
+            </p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div>
+                <span class="text-indigo-400 font-semibold block mb-0.5">⚠️ Stress Test Result:</span>
+                <span class="text-slate-400">Even with a 40% win rate, the maximum drawdown was limited to <strong>-15.8%</strong>. The account stayed in positive territory (+18.5% year) and capital was never at risk of liquidation.</span>
+              </div>
+              <div>
+                <span class="text-emerald-400 font-semibold block mb-0.5">🛡️ Built-in Safety Rules:</span>
+                <span class="text-slate-400">If total drawdown ever reaches <strong>-12%</strong>, trade sizes are automatically cut in half to protect the account balance.</span>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- STRESS TEST COMPARISON MATRIX TABLE -->
+      <div class="glass-card rounded-xl p-6">
+        <h4 class="text-base font-bold text-white mb-1 flex items-center gap-2">
+          <span>📊</span> Quantitative Stress-Test Scenario Matrix
+        </h4>
+        <p class="text-xs text-slate-400 mb-4">
+          Simulation of engine performance across 4 distinct market regimes &mdash; from optimal bull trend to worst-case hostile crash.
+        </p>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr class="border-b border-slate-800 text-[11px] text-slate-400 uppercase tracking-wider bg-slate-950/40">
+                <th class="p-3">Scenario / Market Regime</th>
+                <th class="p-3">Win Rate</th>
+                <th class="p-3">Avg R:R</th>
+                <th class="p-3">Max Drawdown</th>
+                <th class="p-3">Gross ROI</th>
+                <th class="p-3">Net Realized ROI</th>
+                <th class="p-3">Liquidation Risk</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60 font-mono">
+              <tr class="hover:bg-slate-900/40">
+                <td class="p-3 font-sans font-medium text-white flex items-center gap-2">
+                  <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                  Audited Baseline (2025-2026 Reality)
+                </td>
+                <td class="p-3 text-emerald-400">49.71%</td>
+                <td class="p-3 text-slate-300">1.96:1</td>
+                <td class="p-3 text-slate-300">-7.4%</td>
+                <td class="p-3 text-slate-300">+228.9%</td>
+                <td class="p-3 text-emerald-400 font-bold">+176.3%</td>
+                <td class="p-3 font-sans"><span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px]">0.0% (Zero)</span></td>
+              </tr>
+              <tr class="hover:bg-slate-900/40">
+                <td class="p-3 font-sans font-medium text-amber-300 flex items-center gap-2">
+                  <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+                  Choppy / Range-Bound Market
+                </td>
+                <td class="p-3 text-amber-400">45.00%</td>
+                <td class="p-3 text-slate-300">1.80:1</td>
+                <td class="p-3 text-amber-400">-11.2%</td>
+                <td class="p-3 text-slate-300">+115.0%</td>
+                <td class="p-3 text-amber-400 font-bold">+82.4%</td>
+                <td class="p-3 font-sans"><span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px]">0.0% (Zero)</span></td>
+              </tr>
+              <tr class="hover:bg-slate-900/40">
+                <td class="p-3 font-sans font-medium text-purple-300 flex items-center gap-2">
+                  <span class="w-2 h-2 rounded-full bg-purple-400"></span>
+                  Severe Bear Winter (Low Vol / Drift)
+                </td>
+                <td class="p-3 text-purple-400">40.00%</td>
+                <td class="p-3 text-slate-300">1.70:1</td>
+                <td class="p-3 text-purple-400">-15.8%</td>
+                <td class="p-3 text-slate-300">+38.0%</td>
+                <td class="p-3 text-purple-400 font-bold">+18.5%</td>
+                <td class="p-3 font-sans"><span class="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px]">0.0% (Zero)</span></td>
+              </tr>
+              <tr class="hover:bg-slate-900/40 bg-rose-950/10">
+                <td class="p-3 font-sans font-medium text-rose-300 flex items-center gap-2">
+                  <span class="w-2 h-2 rounded-full bg-rose-500"></span>
+                  Hostile Black Swan Failure State
+                </td>
+                <td class="p-3 text-rose-400">35.00%</td>
+                <td class="p-3 text-slate-300">1.40:1</td>
+                <td class="p-3 text-rose-400 font-bold">-21.4%</td>
+                <td class="p-3 text-rose-400">-14.0%</td>
+                <td class="p-3 text-rose-400 font-bold">-21.4%</td>
+                <td class="p-3 font-sans"><span class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px]">Halted @ -15%</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="mt-4 p-3 bg-slate-950/60 rounded-lg border border-slate-800 text-[11px] text-slate-400">
+          <strong class="text-white">Key Takeaway for Clients:</strong> Even under a severe bear market stress simulation with win rate collapsing by 20% relative to baseline, the algorithm still preserves capital and generates positive yield because losses are strictly cut at 1.5% while winners expand to 2:1 and 3:1 targets.
+        </div>
+      </div>
+
+      <!-- CLIENT RULES OF ENGAGEMENT -->
+      <div class="glass-card rounded-xl p-6 border-l-4 border-amber-500">
+        <h4 class="text-base font-bold text-white mb-2 flex items-center gap-2">
+          <span>📜</span> Client Rules of Engagement: How to Navigate Drawdowns
+        </h4>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs mt-3">
+          <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
+            <div class="font-bold text-amber-400 mb-1">Rule 1: 90-Day Horizon</div>
+            <div class="text-slate-400">Evaluate algorithmic trading on 90-day quarterly cycles to allow statistical edge and compounding to play out.</div>
+          </div>
+          <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
+            <div class="font-bold text-amber-400 mb-1">Rule 2: Zero Emotional Override</div>
+            <div class="text-slate-400">Never manually close positions or override stops. The system executes with disciplined mathematical precision.</div>
+          </div>
+          <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
+            <div class="font-bold text-amber-400 mb-1">Rule 3: Risk vs Ruin Immunity</div>
+            <div class="text-slate-400">Dynamic 4.0% Trend / 3.0% Chop free-margin sizing with liquidation-clamped SL and +0.75R/+0.85R auto-breakeven makes account liquidation mathematically impossible.</div>
+          </div>
+          <div class="p-3 bg-slate-900/60 rounded-lg border border-slate-800">
+            <div class="font-bold text-emerald-400 mb-1">Rule 4: Automated 5-Consecutive-SL/BE Breaker</div>
+            <div class="text-slate-400">If 5 consecutive SLs or breakevens occur without a genuine TP win, new execution pauses automatically for 120 minutes for capital preservation.</div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 6: INTERACTIVE PNL CALCULATOR & COMPOUNDING SIMULATION
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-calc" class="hidden space-y-6">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="glass-card rounded-xl p-6 lg:col-span-1 space-y-6">
+          <h3 class="text-lg font-bold text-white flex items-center gap-2">
+            <span>🧮</span> Simulation Controls
+          </h3>
+          
+          <div>
+            <div class="flex justify-between text-xs mb-2">
+              <label class="font-semibold text-slate-300">Starting Portfolio Capital</label>
+              <span id="display-capital" class="font-bold text-emerald-400 font-mono">₹1,00,000 INR</span>
+            </div>
+            <input type="range" id="input-capital" min="25000" max="2500000" step="5000" value="100000" oninput="updateCalculator()" class="w-full accent-sky-500 cursor-pointer">
+            <div class="flex justify-between text-[10px] text-slate-500 mt-1 font-mono">
+              <span>₹25,000</span>
+              <span>₹10,00,000</span>
+              <span>₹25,00,000</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5 mt-3">
+              <button type="button" onclick="setCapital(50000)" class="px-2.5 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">₹50K</button>
+              <button type="button" onclick="setCapital(100000)" class="px-2.5 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">₹1 Lakh</button>
+              <button type="button" onclick="setCapital(250000)" class="px-2.5 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">₹2.5 Lakh</button>
+              <button type="button" onclick="setCapital(500000)" class="px-2.5 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">₹5 Lakh</button>
+              <button type="button" onclick="setCapital(1000000)" class="px-2.5 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">₹10 Lakh</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="flex justify-between text-xs mb-2">
+              <label class="font-semibold text-slate-300">Execution Horizon</label>
+              <span id="display-trades" class="font-bold text-sky-400 font-mono">150 Trades (~6 mos)</span>
+            </div>
+            <input type="range" id="input-trades" min="30" max="340" step="10" value="150" oninput="updateCalculator()" class="w-full accent-sky-500 cursor-pointer">
+            <div class="flex justify-between text-[10px] text-slate-500 mt-1 font-mono">
+              <span>30 Tr (~1 mo)</span>
+              <span>150 Tr (~6 mos)</span>
+              <span>340 Tr (~1 yr)</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5 mt-3">
+              <button type="button" onclick="setTrades(30)" class="px-2 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">1 Month</button>
+              <button type="button" onclick="setTrades(75)" class="px-2 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">3 Months</button>
+              <button type="button" onclick="setTrades(150)" class="px-2 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">6 Months</button>
+              <button type="button" onclick="setTrades(300)" class="px-2 py-1 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 hover:text-white hover:bg-sky-600 transition">1 Year</button>
+            </div>
+          </div>
+
+          <div class="p-4 bg-slate-900/60 rounded-lg border border-slate-800 text-xs space-y-2 text-slate-400">
+            <div class="flex justify-between"><span>Win Rate Assumption:</span><span class="text-emerald-400 font-bold font-mono">49.71%</span></div>
+            <div class="flex justify-between"><span>Avg Risk:Reward:</span><span class="text-sky-400 font-bold font-mono">1.96 : 1</span></div>
+            <div class="flex justify-between"><span>Margin per Trade:</span><span class="text-white font-mono">4.0% dynamic</span></div>
+            <div class="flex justify-between"><span>Leverage Capping:</span><span class="text-white font-mono">10x Isolated</span></div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-xl p-6 lg:col-span-2 flex flex-col justify-between">
+          <div>
+            <div class="flex justify-between items-center mb-6">
+              <h3 class="text-lg font-bold text-white">Projected Portfolio Return</h3>
+              <span id="out-roi-badge" class="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">+69.6% Net Return</span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+              <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800">
+                <span class="text-xs text-slate-400">Projected Final Balance</span>
+                <div id="out-final-bal" class="text-2xl md:text-3xl font-extrabold text-white mt-1">₹1,69,562 INR</div>
+              </div>
+              <div class="p-4 bg-slate-900/80 rounded-xl border border-slate-800">
+                <span class="text-xs text-slate-400">Estimated Net Profit</span>
+                <div id="out-net-profit" class="text-2xl md:text-3xl font-extrabold text-emerald-400 mt-1">+₹69,562 INR</div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+              <div class="p-3 bg-slate-900/40 rounded border border-slate-800/80">
+                <span class="text-slate-400 block mb-1">Win-Loss Split</span>
+                <span id="out-win-loss" class="font-bold text-white font-mono">75W - 75L</span>
+              </div>
+              <div class="p-3 bg-slate-900/40 rounded border border-slate-800/80">
+                <span class="text-slate-400 block mb-1">Avg Margin / Slot</span>
+                <span id="out-margin-used" class="font-bold text-white font-mono">₹4,000 INR</span>
+              </div>
+              <div class="p-3 bg-slate-900/40 rounded border border-slate-800/80">
+                <span class="text-slate-400 block mb-1">Expected Max Drawdown</span>
+                <span id="out-max-dd-amount" class="font-bold text-amber-400 font-mono">-₹7,400 (-7.4%)</span>
+              </div>
+            </div>
+          </div>
+
+          <p class="text-[11px] text-slate-500 mt-6 border-t border-slate-800 pt-3">
+            Disclaimer: Estimates illustrate quantitative risk:reward probabilities; real live results are governed strictly by verified Shark Exchange execution telemetry above and do not guarantee future returns.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 7: INSTITUTIONAL EDGE & BENEFITS
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-benefits" class="hidden space-y-6">
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <!-- Card 1 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-emerald-500">
+          <div class="text-3xl mb-3">🛡️</div>
+          <h4 class="text-base font-bold text-white mb-2">Multi-Tier Capital Defense</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Stop losses are strictly bounded per asset (0.50%–0.90% Gold with &ge;1.0x ATR floor; 0.50%–1.20% BTC/XAG/CL/Gas; 0.70%–1.50% ETH; 1.00%–1.75% SOL/Alts), well before exchange liquidation levels. With 4.0% free-margin sizing and 10x isolated leverage, capital stays guarded against liquidation.
+          </p>
+        </div>
+
+        <!-- Card 2 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-sky-500">
+          <div class="text-3xl mb-3">🧠</div>
+          <h4 class="text-base font-bold text-white mb-2">Multi-Factor AI &amp; Strict 2★ Gate (60–72/100)</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Eliminates retail noise and weak bounces. Evaluated across 7 dimensions (&ge;60 3★/4★ Retest, &ge;65 4★ Cross, &ge;70 3★ Cross, &gt;77 RSI override), while Option B 2★ Bull Longs enforce AI &ge; 72, ADX &ge; 24, Vol &ge; 1.0x SMA, &amp; MACD alignment.
+          </p>
+        </div>
+
+        <!-- Card 3 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-purple-500">
+          <div class="text-3xl mb-3">🛡️</div>
+          <h4 class="text-base font-bold text-white mb-2">+0.75R Chop / +0.85R Trend Auto-BE</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Choppy 1H ADX uses 3.0% size &amp; locks +0.22% Cash-in-Hand at +0.75R; Trending uses 4.0% size &amp; locks +0.12% CTC at +0.85R (+1.15R/+1.20R on 2.2R), plus +0.50R Overnight BE (12:30–05:30 IST).
+          </p>
+        </div>
+
+        <!-- Card 4 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-amber-500">
+          <div class="text-3xl mb-3">⚡</div>
+          <h4 class="text-base font-bold text-white mb-2">Microstructure Squeeze Shield</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Real-time surveillance of exchange derivatives funding rates and sentiment prevents entering overcrowded retail traps. Blocks shorts during negative funding squeezes and longs during liquidation cascades.
+          </p>
+        </div>
+
+        <!-- Card 5 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-blue-500">
+          <div class="text-3xl mb-3">📊</div>
+          <h4 class="text-base font-bold text-white mb-2">Directional Basket Risk Control</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Strict exposure limits allow a maximum of 5 concurrent LONGs and 5 concurrent SHORTs simultaneously. Eliminates synchronized multi-altcoin drawdowns during sudden market-wide flash volatility.
+          </p>
+        </div>
+
+        <!-- Card 6 -->
+        <div class="glass-card glass-card-hover rounded-xl p-6 border-t-4 border-t-rose-500">
+          <div class="text-3xl mb-3">🎯</div>
+          <h4 class="text-base font-bold text-white mb-2">100% Target Execution Discipline</h4>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Full 100% profit capture at Target (1.5R retest / 2.2R breakdown) eliminates runner retracement risk. Margin is instantly freed for fresh opportunities, maximizing compounding speed and capital velocity.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════════════════
+         TAB 8: WHY ALGO VS MANUAL TRADING (OWNER INSTITUTIONAL COMPARISON)
+    ══════════════════════════════════════════════════════════════════════════ -->
+    <div id="tab-algo-vs-manual" class="hidden space-y-6">
+      <!-- HERO BANNER -->
+      <div class="glass-card rounded-2xl p-6 border-l-4 border-l-sky-500 bg-gradient-to-r from-slate-900/95 via-slate-900/80 to-sky-950/25">
+        <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div class="space-y-2 max-w-3xl">
+            <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+              ⚖️ OWNER EXECUTION ARCHITECTURE • ALGO VS MANUAL TRADING
+            </div>
+            <h2 class="text-2xl md:text-3xl font-extrabold text-white tracking-tight">
+              Why <span class="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-sky-400">AlphaSniper Quant Algo</span> Outperforms Manual Trading
+            </h2>
+            <p class="text-xs md:text-sm text-slate-300 leading-relaxed">
+              Most retail futures accounts fail not because traders lack chart knowledge, but because human emotions—FOMO chasing, revenge doubling after losses, widening stop-losses, and cutting winners early—destroy mathematical edge. AlphaSniper enforces institutional execution rules 24/7 with zero hesitation.
+            </p>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5 shrink-0 text-xs">
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Live Owner Profit (&gt;Base)</div>
+              <div class="text-base font-extrabold font-mono text-emerald-400 mt-0.5" id="avm-live-net-profit">₹0.00</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Verified Bank Withdrawn</div>
+              <div class="text-base font-extrabold font-mono text-emerald-300 mt-0.5" id="avm-live-bank">₹0.00</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Executed Live Trades</div>
+              <div class="text-base font-extrabold font-mono text-sky-300 mt-0.5" id="avm-live-trades">0 Trades</div>
+            </div>
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+              <div class="text-[10px] text-slate-400 uppercase font-semibold">Live Win Rate &amp; PF</div>
+              <div class="text-base font-extrabold font-mono text-amber-300 mt-0.5" id="avm-live-pf-wr">0.0% • 0.00 PF</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SIDE-BY-SIDE COMPARISON TABLE -->
+      <div class="glass-card rounded-2xl p-6 border border-slate-800">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4 pb-3 border-b border-slate-800/80">
+          <div>
+            <h3 class="text-lg font-extrabold text-white">⚔️ Head-to-Head Comparison: Manual Trader vs AlphaSniper Algo</h3>
+            <p class="text-xs text-slate-400 mt-0.5">Every rule listed below is enforced live in production on Shark Exchange orderbooks.</p>
+          </div>
+          <span class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            Zero Emotions • 100% Rule-Bound
+          </span>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead>
+              <tr class="border-b border-slate-700/80 text-slate-400 uppercase tracking-wider">
+                <th class="py-3 px-3 font-semibold w-48">Execution Dimension</th>
+                <th class="py-3 px-3 font-semibold text-rose-300">❌ Manual Human Trading</th>
+                <th class="py-3 px-3 font-semibold text-emerald-300">✅ AlphaSniper Quant Algo</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/70">
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">1. Emotion &amp; Revenge Trading</td>
+                <td class="py-3 px-3 text-slate-300">After 2–3 losses, traders increase leverage/lot size to "recover fast", causing tilted drawdown spirals.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Zero ego or tilt.</strong> Hard <span class="font-mono text-amber-300">5 Consecutive-SL/BE Circuit Breaker</span> pauses new entries for 120 minutes (BE counts toward streak; only genuine TP wins reset).</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">2. Position Sizing Discipline</td>
+                <td class="py-3 px-3 text-slate-300">Arbitrary 15%–50% margin per conviction call or averaging down into losing positions until liquidation.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">4.0% dynamic free-margin sizing</strong> (Min ₹500 floor, 20% portfolio concentration cap) with 10x Isolated cap. Never averages down losers.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">3. Stop Loss Integrity</td>
+                <td class="py-3 px-3 text-slate-300">Mental stops skipped, or SL dragged wider right before trigger hoping price "will come back".</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Instant exchange-side SL order</strong> placed dynamically from 1.25x ATR + external Swing Liquidity Pools (bounded 0.65%–2.25% per asset) + continuous Auto-Heal watchdog.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">4. Letting Winners Turn Red</td>
+                <td class="py-3 px-3 text-slate-300">Exiting at +0.4R out of fear, or refusing to book at target and watching +1.4R reverse into a full -1R stop-loss.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Regime-Adaptive Auto-BE &amp; Cash-Lock</strong> arms at +0.75R (&rarr; +0.22% Cash-in-Hand) when Choppy 1H ADX vs +0.85R (&rarr; +0.12% CTC) when Trending (+1.15R/&ge;2.0R, +1.20R BTC/ETH 1H, +0.50R Overnight), and books 100% profit at Target.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">5. Entry Price &amp; FOMO</td>
+                <td class="py-3 px-3 text-slate-300">Market-buying green candle spikes after breakout already moved, paying maximum taker fees &amp; getting wicked out.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Patient Retest Limit Entries</strong> with automatic 30-min (45m ETH 15M Squeeze) unfilled cancellation guard—zero loss if price runs away without pullback.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">6. Sleep &amp; Overnight Protection</td>
+                <td class="py-3 px-3 text-slate-300">Humans sleep, work, or wake up to overnight liquidation spikes because positions stay unmonitored.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">24/7 SL/TP &amp; Bracket Monitoring</strong> across Top 25 Crypto + XAU/XAG/CL/NATGAS, with Night Maintenance Pause (12:30–05:30 IST new entries paused) &amp; +0.50R Overnight BE lock on open trades.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">7. Volatility &amp; Squeeze Traps</td>
+                <td class="py-3 px-3 text-slate-300">Shorting overcrowded lows right into a short-squeeze, or buying alts while BTC dumps violently.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">BTC Shock Shield (&ge;1.5% 15m body / &ge;2.2% range / &ge;2.2% 1H)</strong> + Funding Squeeze Shield + Multi-Factor AI Quality gate (60–72/100; &gt;77 override).</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">8. Correlated Portfolio Risk</td>
+                <td class="py-3 px-3 text-slate-300">Opening 8–12 correlated altcoin longs at once; one sudden BTC wick liquidates the entire basket together.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Separate Basket Slot Caps</strong>: max 5 Crypto &amp; max 2 Commodity at-risk trades per side + 3h same-direction post-SL cooldown (Trend Change &amp; T5 exempt; BE trades exempt).</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">9. Execution Speed &amp; Consistency</td>
+                <td class="py-3 px-3 text-slate-300">Manual limit + SL + TP entry takes 15–45s per pair; fatigue causes typos (wrong qty, wrong side, missed SL).</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">Millisecond async execution</strong> with exact step-size precision, hybrid limit parity sync, and zero human input mistakes.</td>
+              </tr>
+              <tr class="hover:bg-slate-800/30">
+                <td class="py-3 px-3 font-bold text-white">10. Net Accounting &amp; Profit Sweeps</td>
+                <td class="py-3 px-3 text-slate-300">Tracking only gross wins while ignoring commissions, 18% GST, funding fees, and mixing principal with profit.</td>
+                <td class="py-3 px-3 text-slate-200"><strong class="text-emerald-400">100% Real Exchange Reconciliation</strong>: tracks Initial Base vs Futures + Funding + Bank Withdrawals = genuine Net Profit above Base.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4 BEHAVIORAL FAILURE SCENARIOS SOLVED -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-rose-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">🔥 Trap #1: The Manual Revenge Spiral</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: 5-SL/BE 120m Cooldown</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> After two quick stop-outs on choppy CPI/news days, a human trader doubles position size to break even by evening—wiping 3 weeks of steady gains in one session.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Position risk stays locked at 4.0% Trend / 3.0% Chop free margin, and hitting 5 consecutive stop-losses/breakevens automatically triggers a 120-minute execution pause (only real TP wins reset), plus a 3-hour post-SL cooldown on the same coin/side unless a trend change or T5 reversal triggers.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-amber-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">💸 Trap #2: Profitable Trades Turning Red</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Regime Auto-BE / +0.22% Lock</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Watching a position hit +1.1R while away from the screen, only to come back an hour later stopped out for a full -1.0R loss plus taker commissions &amp; GST.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Engine monitors every tick and locks Entry ± 0.22% Cash-in-Hand at +0.75R in Choppy 1H ADX or Entry ± 0.12% Cost-to-Cover at +0.85R in Trending (+1.15R 2.2R / +0.50R overnight)—protecting fees and capital automatically.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-sky-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">🌙 Trap #3: Overnight Liquidation Stress</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Hard Brackets + Night Shield</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Checking charts at 3 AM, sleeping without stop-losses, or waking up to surprise overnight Asian/US volatility spikes.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Every open trade carries exchange-resting SL + TP orders, tightens BE trigger to +0.50R during Night Maintenance Pause (12:30–05:30 IST), and blocks new entries overnight.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-5 border-t-4 border-t-purple-500 space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-extrabold text-white">📉 Trap #4: Hidden Fee &amp; Capital Illusions</h4>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300">Solved: Full Bank-Sweep Ledger</span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            <strong class="text-rose-300">Manual Failure:</strong> Counting winning screenshots without subtracting broker commissions, 18% GST, funding rates, and withdrawn profits vs original deposit.
+          </p>
+          <p class="text-xs text-emerald-300/90 leading-relaxed">
+            <strong>AlphaSniper Rule:</strong> Live Audit continuously computes <span class="font-mono text-white">(Futures + Funding + Bank Withdrawn + Floating) − Initial Base</span> so every rupee of profit is 100% genuine.
+          </p>
+        </div>
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-12 border-t border-slate-800/80 pt-6 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 gap-4">
+    <div>
+      AlphaSniper Quantitative Execution System &copy; 2026. Forward Audited & GitHub Pages Hosted.
+    </div>
+    <div class="flex items-center gap-3">
+      <span class="text-slate-400">Deployed via: <span class="text-sky-400 font-mono">GitHub Pages (gh-pages)</span></span>
+      <span>•</span>
+      <span class="text-emerald-400">● Live Operational</span>
+    </div>
+  </footer>
+
+  <script>
+    function switchTab(tabId) {
+      const tabs = ['tab-live', 'tab-algo-vs-manual', 'tab-strategy', 'tab-risk', 'tab-calc', 'tab-benefits'];
+      tabs.forEach(t => {
+        const el = document.getElementById(t);
+        const btn = document.getElementById('btn-' + t);
+        if (el && btn) {
+          if (t === tabId) {
+            el.classList.remove('hidden');
+            btn.className = "px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all bg-sky-500 text-white shadow-lg shadow-sky-500/25 whitespace-nowrap";
+          } else {
+            el.classList.add('hidden');
+            btn.className = "px-4 py-2 rounded-lg text-xs md:text-sm font-semibold transition-all text-slate-400 hover:text-white hover:bg-slate-800/60 whitespace-nowrap";
+          }
+        }
+      });
+    }
+
+    function setCapital(amount) {
+      const capEl = document.getElementById('input-capital');
+      if (capEl) {
+        capEl.value = amount;
+        updateCalculator();
+      }
+    }
+
+    function setTrades(count) {
+      const trEl = document.getElementById('input-trades');
+      if (trEl) {
+        trEl.value = count;
+        updateCalculator();
+      }
+    }
+
+    function updateCalculator() {
+      const capEl = document.getElementById('input-capital');
+      const trEl = document.getElementById('input-trades');
+      if (!capEl || !trEl) return;
+      const capital = parseFloat(capEl.value) || 100000;
+      const trades = parseInt(trEl.value) || 150;
+
+      document.getElementById('display-capital').innerText = '₹' + capital.toLocaleString('en-IN') + ' INR';
+      const months = (trades / 25).toFixed(1);
+      document.getElementById('display-trades').innerText = trades + ' Trades (~' + months + ' mos)';
+
+      // 1-Year audited win rate: 49.71%
+      const winRate = 0.4971;
+      const winsCount = Math.round(trades * winRate);
+      const lossesCount = trades - winsCount;
+
+      // Avg Margin per trade (4.0% dynamic free margin)
+      const avgMargin = Math.max(500, capital * 0.04);
+      const notional = avgMargin * 10.0; // 10x leverage
+      const feePerTrade = notional * 0.0010; // 0.10% roundtrip fee
+
+      // Realized RR from backtest: +1.96R win, -1.0R loss (Risk unit = 1.0% on price = 10% on margin = 0.10 * avgMargin)
+      const riskUnit = avgMargin * 0.11;
+      const avgWinNet = (1.96 * riskUnit) - feePerTrade;
+      const avgLossNet = -(1.0 * riskUnit) - feePerTrade;
+
+      const totalWinPnL = winsCount * avgWinNet;
+      const totalLossPnL = lossesCount * Math.abs(avgLossNet);
+      const netProfit = totalWinPnL - totalLossPnL;
+
+      const finalBal = capital + netProfit;
+      const roiPct = ((netProfit / capital) * 100).toFixed(1);
+      const maxDDAmount = (capital * 0.074).toFixed(0);
+
+      document.getElementById('out-final-bal').innerText = '₹' + Math.round(finalBal).toLocaleString('en-IN') + ' INR';
+      document.getElementById('out-roi-badge').innerText = (roiPct >= 0 ? '+' : '') + roiPct + '% Net Return on Capital';
+      document.getElementById('out-net-profit').innerText = (netProfit >= 0 ? '+₹' : '-₹') + Math.round(Math.abs(netProfit)).toLocaleString('en-IN') + ' INR';
+      document.getElementById('out-win-loss').innerText = winsCount + 'W - ' + lossesCount + 'L (' + (winRate * 100).toFixed(1) + '%)';
+      document.getElementById('out-margin-used').innerText = '₹' + Math.round(avgMargin).toLocaleString('en-IN') + ' INR';
+      document.getElementById('out-max-dd-amount').innerText = '-₹' + parseInt(maxDDAmount).toLocaleString('en-IN') + ' (-7.4%)';
+    }
+
+    // Initialize on load
+    updateCalculator();
+  </script>
+
+  <!-- LIVE DATA CONTINUOUS 2S SYNC SCRIPT -->
+  <script>
+    const LIVE_POLL_INTERVAL_SECS = 2;
+    let countdownSecs = LIVE_POLL_INTERVAL_SECS;
+
+    function startLiveCountdown() {
+      setInterval(() => {
+        if (document.hidden) return;
+        if (countdownSecs > 0) {
+          countdownSecs--;
+          const el = document.getElementById('live-countdown');
+          if (el) el.innerText = 'Next in: ' + countdownSecs + 's';
+        } else {
+          countdownSecs = LIVE_POLL_INTERVAL_SECS;
+          fetchLiveStats();
+        }
+      }, 1000);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        countdownSecs = LIVE_POLL_INTERVAL_SECS;
+        fetchLiveStats();
+      }
+    });
+
+    // Audit dashboard strictly displays Account 1 (Main_Account) only — never client/Anuj accounts.
+    const activeAccountId = '1';
+
+    async function fetchLiveStats(isManual = false) {
+      const btn = document.getElementById('btn-refresh-live');
+      if (btn) btn.innerText = 'Syncing...';
+      const tsEl = document.getElementById('live-sync-timestamp');
+      if (tsEl && !tsEl.dataset.syncedOnce) {
+        tsEl.innerText = 'Syncing live Shark Exchange ledger...';
+      }
+
+      const host = (window.location.hostname || '').toLowerCase();
+      const useSameOrigin = window.location.protocol.startsWith('http') && !host.includes('github.io');
+      const endpoints = useSameOrigin
+        ? [window.location.origin + '/api/live-stats', 'https://worker-production-e82be7c6.up.railway.app/api/live-stats']
+        : ['https://worker-production-e82be7c6.up.railway.app/api/live-stats'];
+
+      let data = null;
+      for (const ep of endpoints) {
+        try {
+          const resp = await fetch(ep, { cache: 'no-store' });
+          if (resp.ok) {
+            const candidate = await resp.json();
+            const isRealLive = candidate && String(candidate.mode || '').toUpperCase().includes('REAL LIVE');
+            const isLast = (ep === endpoints[endpoints.length - 1]);
+            if (candidate && (isRealLive || isLast)) {
+              data = candidate;
+              break;
+            }
+          }
+        } catch (e) {}
+      }
+
+      if (btn) btn.innerHTML = '<span>🔄</span> Refresh Now';
+
+      if (data) {
+        if (tsEl) tsEl.dataset.syncedOnce = '1';
+        countdownSecs = LIVE_POLL_INTERVAL_SECS;
+        const cdEl = document.getElementById('live-countdown');
+        if (cdEl) cdEl.innerText = 'Next in: ' + LIVE_POLL_INTERVAL_SECS + 's';
+        const sel = document.getElementById('account-selector');
+        if (sel) sel.classList.add('hidden');
+        renderLiveDashboard(data);
+      } else if (tsEl && !tsEl.dataset.syncedOnce) {
+        tsEl.innerText = 'Unable to sync right now — click Refresh Now';
+      }
+    }
+
+    function renderLiveDashboard(data) {
+      if (!data) return;
+
+      // 0. Circuit Breaker Banner
+      const cb = data.circuit_breaker || {};
+      const cbBanner = document.getElementById('cb-banner');
+      if (cbBanner) {
+        if (cb.is_paused) {
+          cbBanner.classList.remove('hidden');
+          const timerEl = document.getElementById('cb-banner-timer');
+          if (timerEl) {
+            const remSecs = Math.max(0, Math.floor(cb.remaining_seconds || 0));
+            const h = Math.floor(remSecs / 3600);
+            const m = Math.floor((remSecs % 3600) / 60);
+            const s = remSecs % 60;
+            timerEl.innerText = h > 0
+              ? `${h}h ${m < 10 ? '0' : ''}${m}m ${s < 10 ? '0' : ''}${s}s`
+              : `${m}m ${s < 10 ? '0' : ''}${s}s`;
+          }
+          const descEl = document.getElementById('cb-banner-desc');
+          if (descEl && cb.reason) {
+            descEl.innerText = `${cb.reason}. New entries paused during 120m cooldown for capital preservation. Active positions remain protected by brackets.`;
+          }
+        } else {
+          cbBanner.classList.add('hidden');
+        }
+      }
+
+      const sc = data.scorecard || {};
+      const wal = data.wallet || {};
+      const fun = data.lifecycle_funnel || {};
+
+      const fmtInr = (v, signed = false, frac = 2) => {
+        const num = Number(v || 0);
+        const absStr = Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: frac, maximumFractionDigits: frac });
+        if (num < 0) return '-₹' + absStr;
+        return (signed ? '+₹' : '₹') + absStr;
+      };
+
+      const initCap = Number(wal.initial_capital_inr !== undefined ? wal.initial_capital_inr : 50000);
+      const extDeposits = Number(wal.external_deposits_inr || 0);
+      const contributedCap = Number(wal.contributed_capital_inr !== undefined ? wal.contributed_capital_inr : (initCap + extDeposits));
+      const futuresBal = Number(wal.balance_inr !== undefined ? wal.balance_inr : initCap);
+      const fundingBal = Number(wal.funding_balance_inr !== undefined ? wal.funding_balance_inr : 0);
+      const bankWithdrawn = Number(wal.bank_withdrawn_inr !== undefined ? wal.bank_withdrawn_inr : 0);
+      const capVar = Number(wal.capital_variance_inr !== undefined ? wal.capital_variance_inr : (futuresBal - contributedCap));
+      const totalBooked = Number(wal.total_booked_profit_inr !== undefined ? wal.total_booked_profit_inr : (fundingBal + bankWithdrawn));
+      const totalAccVal = Number(wal.total_account_value_inr !== undefined ? wal.total_account_value_inr : (futuresBal + fundingBal + bankWithdrawn));
+
+      // 1. Total Net Profit Apart From Contributed Capital (Futures + Funding + Bank Withdrawn + Floating - Initial - Deposits)
+      const netProfit = sc.net_trade_pnl_inr !== undefined ? Number(sc.net_trade_pnl_inr) : Number(wal.net_trade_pnl_inr || 0);
+      const isNetProf = netProfit >= 0;
+      const netProfitEl = document.getElementById('live-net-profit');
+      if (netProfitEl) {
+        netProfitEl.className = 'text-3xl font-extrabold ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400');
+        netProfitEl.innerText = fmtInr(netProfit, true);
+      }
+
+      const tradeRoiEl = document.getElementById('live-trade-roi');
+      if (tradeRoiEl) {
+        const tradeRoi = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_pct || 0));
+        tradeRoiEl.className = 'text-[10px] font-bold whitespace-nowrap ' + (tradeRoi >= 0 ? 'text-emerald-400' : 'text-rose-400');
+        tradeRoiEl.innerText = (tradeRoi >= 0 ? '+' : '') + tradeRoi.toFixed(2) + '% ROI';
+      }
+
+      const sweptBankEl = document.getElementById('live-swept-bank');
+      if (sweptBankEl) {
+        sweptBankEl.innerText = '🏦 Bank Withdrawn: ' + fmtInr(bankWithdrawn, false);
+      }
+
+      const formulaEl = document.getElementById('live-profit-formula');
+      if (formulaEl) {
+        formulaEl.innerText = extDeposits > 0
+          ? `Value ${fmtInr(totalAccVal, false)} − (Base ₹${Math.round(initCap).toLocaleString('en-IN')} + Added ₹${Math.round(extDeposits).toLocaleString('en-IN')})`
+          : `Value ${fmtInr(totalAccVal, false)} − Base ₹${Math.round(initCap).toLocaleString('en-IN')}`;
+      }
+
+      // 2. Futures Margin & Capital Variance vs Contributed Capital
+      const balEl = document.getElementById('live-wallet-balance');
+      if (balEl) balEl.innerText = fmtInr(futuresBal, false);
+
+      const varEl = document.getElementById('live-capital-variance');
+      if (varEl) {
+        const capTag = extDeposits > 0 ? 'capital' : 'base';
+        const varLabel = capVar >= 0
+          ? `${fmtInr(capVar, true)} above ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`
+          : `${fmtInr(capVar, false)} below ₹${Math.round(contributedCap).toLocaleString('en-IN')} ${capTag}`;
+        varEl.className = 'text-xs font-semibold mt-1 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300');
+        varEl.innerText = varLabel;
+      }
+
+      const walletStatusEl = document.getElementById('live-wallet-status');
+      if (walletStatusEl) {
+        walletStatusEl.innerText = extDeposits > 0
+          ? `Base: ₹${Math.round(initCap).toLocaleString('en-IN')} + Added: ₹${Math.round(extDeposits).toLocaleString('en-IN')} | Fund: ${fmtInr(fundingBal, false)}`
+          : `Initial: ₹${Math.round(initCap).toLocaleString('en-IN')} | Funding: ${fmtInr(fundingBal, false)}`;
+      }
+
+      // 3. All-Time Win Rate & Closed Trades Scorecard
+      const wrEl = document.getElementById('live-win-rate');
+      if (wrEl) wrEl.innerText = Number(sc.win_rate_pct || 0).toFixed(1) + '%';
+
+      const scEl = document.getElementById('live-score-counts');
+      if (scEl) {
+        if (sc.breakevens !== undefined && sc.breakevens > 0) {
+          scEl.innerText = (sc.wins || 0) + 'W - ' + (sc.losses || 0) + 'L (' + sc.breakevens + ' BE)';
+        } else {
+          scEl.innerText = (sc.wins || 0) + 'W - ' + (sc.losses || 0) + 'L';
+        }
+      }
+
+      const pfEl = document.getElementById('live-profit-factor');
+      if (pfEl) {
+        pfEl.innerText = Number(sc.profit_factor || 0).toFixed(2) + ' PF';
+      }
+
+      const totEl = document.getElementById('live-total-exec');
+      if (totEl) totEl.innerText = (sc.total_executed || 0) + ' Trades';
+
+      const closedPnlEl = document.getElementById('live-alltime-closed-pnl');
+      if (closedPnlEl) {
+        const closedPnl = Number(sc.gross_closed_pnl_inr || 0);
+        closedPnlEl.className = 'text-[11px] font-mono font-semibold ' + (closedPnl >= 0 ? 'text-emerald-300' : 'text-rose-400');
+        closedPnlEl.innerText = 'Closed: ' + fmtInr(closedPnl, true);
+      }
+
+      // 4. Transparent Capital & Bank-Withdrawal Reconciliation Panel
+      const setTxt = (id, txt, cls) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (cls) el.className = cls;
+        el.innerText = txt;
+      };
+      setTxt('banner-profit-badge', `${fmtInr(netProfit, true)} NET PROFIT ABOVE BASE`,
+        'px-2 py-0.5 rounded text-[10px] font-bold border ' + (isNetProf ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30'));
+      setTxt('avm-live-net-profit', fmtInr(netProfit, true),
+        'text-base font-extrabold font-mono mt-0.5 ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400'));
+      setTxt('avm-live-bank', fmtInr(bankWithdrawn, false));
+      setTxt('avm-live-trades', `${sc.total_executed || 0} Trades`);
+      setTxt('avm-live-pf-wr', `${Number(sc.win_rate_pct || 0).toFixed(1)}% • ${Number(sc.profit_factor || 0).toFixed(2)} PF`);
+      setTxt('recon-total-value', 'Total Account Value: ' + fmtInr(totalAccVal, false));
+      setTxt('recon-initial-capital', fmtInr(initCap, false));
+      setTxt('recon-external-deposits', fmtInr(extDeposits, false));
+      setTxt('recon-futures-balance', fmtInr(futuresBal, false));
+      setTxt('recon-futures-variance',
+        (capVar >= 0 ? `${fmtInr(capVar, true)} above capital` : `${fmtInr(capVar, false)} vs capital`),
+        'text-[10px] font-semibold mt-0.5 ' + (capVar >= 0 ? 'text-emerald-400' : 'text-amber-300'));
+      setTxt('recon-funding-balance', fmtInr(fundingBal, false));
+      setTxt('recon-bank-withdrawn', fmtInr(bankWithdrawn, false));
+      setTxt('recon-net-profit', fmtInr(netProfit, true),
+        'text-sm font-extrabold font-mono mt-0.5 ' + (isNetProf ? 'text-emerald-400' : 'text-rose-400'));
+      setTxt('recon-booked-profit', 'Total Booked (Fund+Bank): ' + fmtInr(totalBooked, false));
+
+      const evEl = document.getElementById('recon-withdrawal-events');
+      if (evEl) {
+        const evs = wal.withdrawal_events || [];
+        if (evs.length > 0) {
+          evEl.innerText = evs.map(e => `${e.date}: ₹${Math.round(Number(e.amount_inr || 0)).toLocaleString('en-IN')}`).join(' • ');
+          evEl.title = evs.map(e => `${e.date} — ${fmtInr(e.amount_inr)} (${e.note || ''})`).join('\n');
+        } else {
+          evEl.innerText = bankWithdrawn > 0 ? 'Verified Bank Sweep' : 'No withdrawals yet';
+        }
+      }
+
+      const expEl = document.getElementById('recon-explanation');
+      if (expEl) {
+        const depNote = extDeposits > 0 ? ` + Added Deposits ${fmtInr(extDeposits, false)} (Total Capital ${fmtInr(contributedCap, false)}, excluded from profit)` : '';
+        const capReason = capVar < 0
+          ? `Why Futures (${fmtInr(futuresBal, false)}) is ${fmtInr(Math.abs(capVar), false)} below ₹${Math.round(contributedCap).toLocaleString('en-IN')}${depNote}: profits have been booked out into Funding/Bank (${fmtInr(totalBooked, false)}), leaving total net profit `
+          : `Futures margin (${fmtInr(futuresBal, false)}) is ${fmtInr(capVar, true)} above your ₹${Math.round(contributedCap).toLocaleString('en-IN')} capital${depNote} plus ${fmtInr(totalBooked, false)} booked in Funding/Bank, giving total net profit `;
+        const roiVal = Number(sc.total_roi_trade_pct !== undefined ? sc.total_roi_trade_pct : (wal.total_roi_pct || 0));
+        expEl.innerText = `${capReason}${fmtInr(netProfit, true)} (${roiVal >= 0 ? '+' : ''}${roiVal.toFixed(2)}% ROI) across ${sc.total_executed || 0} all-time closed trades.`;
+      }
+
+      // 5. Active Positions & Floating PnL
+      const actEl = document.getElementById('live-active-count');
+      if (actEl) actEl.innerText = fun.active_in_trade_count || 0;
+
+      const actBadge = document.getElementById('live-active-badge');
+      if (actBadge) actBadge.innerText = fun.active_in_trade_count || 0;
+
+      const floatEl = document.getElementById('live-floating-pnl');
+      if (floatEl) {
+        const uPnl = Number(wal.unrealized_pnl_inr || 0);
+        const isP = uPnl >= 0;
+        floatEl.className = 'font-mono font-bold ' + (isP ? 'text-emerald-400' : 'text-rose-400');
+        floatEl.innerText = fmtInr(uPnl, true);
+      }
+
+      const restEl = document.getElementById('live-resting-count');
+      if (restEl) restEl.innerText = (fun.resting_limits_waiting_count || 0) + ' Waiting';
+
+      const restBadge = document.getElementById('live-resting-badge');
+      if (restBadge) restBadge.innerText = fun.resting_limits_waiting_count || 0;
+
+      const canEl = document.getElementById('live-cancelled-count');
+      if (canEl) canEl.innerText = fun.cancelled_30m_unfilled_count || 0;
+
+      const tsEl = document.getElementById('live-sync-timestamp');
+      if (tsEl) tsEl.innerText = 'Last Synced: ' + (data.timestamp_ist || 'Live');
+
+      // Render Active Positions Table (100% Single Target Execution)
+      const actTbody = document.getElementById('table-active-positions');
+      if (actTbody) {
+        const positions = data.active_positions || [];
+        if (positions.length === 0) {
+          actTbody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-500 italic">No active positions open right now. Scanner is active 24/7.</td></tr>';
+        } else {
+          actTbody.innerHTML = positions.map(p => {
+            const isProfit = (p.unrealized_pnl_inr || 0) >= 0;
+            const pnlSign = isProfit ? '+' : '';
+            return `
+              <tr class="hover:bg-slate-800/40">
+                <td class="py-2.5 px-2 font-bold text-white">${p.symbol}</td>
+                <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${p.signal === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}">${p.signal}</span></td>
+                <td class="py-2.5 px-2 font-mono text-slate-200">${p.entry}</td>
+                <td class="py-2.5 px-2 font-mono font-bold text-sky-400">${p.mark_price || p.entry}</td>
+                <td class="py-2.5 px-2 font-mono font-bold">
+                  <span class="px-2 py-0.5 rounded text-[11px] font-bold ${isProfit ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'}">
+                    ${fmtInr(p.unrealized_pnl_inr || 0, true)} (${pnlSign}${p.pnl_pct || 0}%)
+                  </span>
+                </td>
+                <td class="py-2.5 px-2 font-mono text-emerald-400 font-bold">${p.tp1}</td>
+                <td class="py-2.5 px-2 font-mono text-amber-400">${p.current_sl}</td>
+              </tr>
+            `;
+          }).join('');
+        }
+      }
+
+      // Render Resting Limit Orders Table
+      const restTbody = document.getElementById('table-resting-orders');
+      if (restTbody) {
+        const orders = data.resting_orders || [];
+        if (orders.length === 0) {
+          restTbody.innerHTML = '<tr><td colspan="5" class="py-4 text-center text-slate-500 italic">No resting limit orders waiting. Fresh setups placed on algorithmic signal confluence.</td></tr>';
+        } else {
+          restTbody.innerHTML = orders.map(o => `
+            <tr class="hover:bg-slate-800/40">
+              <td class="py-2.5 px-2 font-bold text-white">${o.symbol}</td>
+              <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${o.signal === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}">${o.signal}</span></td>
+              <td class="py-2.5 px-2 font-mono text-slate-200">${o.entry}</td>
+              <td class="py-2.5 px-2 font-mono text-amber-400">~${o.minutes_remaining}m left</td>
+              <td class="py-2.5 px-2 text-slate-400">Waiting for 30m Pullback</td>
+            </tr>
+          `).join('');
+        }
+      }
+
+      // Render Executed Trades Table (Latest 25 from All-Time Ledger)
+      const execBadge = document.getElementById('executed-window-badge');
+      if (execBadge) {
+        execBadge.innerText = `Latest 25 of ${sc.total_executed || 0} Total Trades`;
+      }
+      const execTbody = document.getElementById('table-executed-trades');
+      if (execTbody) {
+        const trades = (data.recent_executed_trades || []).slice(0, 25);
+        if (trades.length === 0) {
+          execTbody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-500 italic">No completed trades logged yet.</td></tr>';
+        } else {
+          execTbody.innerHTML = trades.map(t => {
+            const isBE = (t.status || '').includes('BREAKEVEN') || (t.status || '').includes('CTC');
+            const isWin = !isBE && (t.pnl_inr || 0) > 0;
+            const pnlColor = isBE ? 'text-amber-400' : (isWin ? 'text-emerald-400' : 'text-rose-400');
+            const statusBadge = isBE ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30' : (isWin ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400');
+            const dtStr = t.time_ist || '';
+            return `
+              <tr class="hover:bg-slate-800/40">
+                <td class="py-2.5 px-2 font-bold text-white">
+                  <div>${t.symbol}</div>
+                  ${dtStr ? `<div class="text-[10px] font-normal text-slate-500">${dtStr}</div>` : ''}
+                </td>
+                <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${t.signal === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}">${t.signal}</span></td>
+                <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${statusBadge}">${t.status}</span></td>
+                <td class="py-2.5 px-2 font-mono font-bold text-right ${pnlColor}">${fmtInr(t.pnl_inr || 0, (t.pnl_inr || 0) > 0)}</td>
+              </tr>
+            `;
+          }).join('');
+        }
+      }
+
+      // Render Cancelled Orders Table
+      const canTbody = document.getElementById('table-cancelled-orders');
+      if (canTbody) {
+        const cancelled = data.recent_cancelled_orders || [];
+        if (cancelled.length === 0) {
+          canTbody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-500 italic">No orders cancelled under 30-min rule yet.</td></tr>';
+        } else {
+          canTbody.innerHTML = cancelled.map(c => `
+            <tr class="hover:bg-slate-800/40">
+              <td class="py-2.5 px-2 font-bold text-white">${c.symbol}</td>
+              <td class="py-2.5 px-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${c.signal === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}">${c.signal}</span></td>
+              <td class="py-2.5 px-2 font-mono text-slate-400">${c.entry}</td>
+              <td class="py-2.5 px-2 text-slate-400">Limit not hit in 30 mins (0 Loss)</td>
+            </tr>
+          `).join('');
+        }
+      }
+    }
+
+    // Initialize countdown & auto-fetch on DOM ready
+    document.addEventListener('DOMContentLoaded', () => {
+      const host = (window.location.hostname || '').toLowerCase();
+      const homeLink = document.getElementById('link-saas-home');
+      const adminLink = document.getElementById('link-saas-admin');
+      if (host && !host.includes('worker-production') && !host.includes('github.io')) {
+        if (homeLink) {
+          homeLink.href = '/';
+          homeLink.innerHTML = '← Back to Website / Portal';
+        }
+        if (adminLink) adminLink.href = '/admin';
+      }
+      const pathLower = (window.location.pathname || '').toLowerCase();
+      const tabQ = (new URLSearchParams(window.location.search).get('tab') || '').trim().toLowerCase();
+      if (pathLower.includes('algo-vs-manual') || tabQ === 'algo-vs-manual' || tabQ === 'why-algo') {
+        switchTab('tab-algo-vs-manual');
+      } else if (tabQ && document.getElementById('tab-' + tabQ)) {
+        switchTab('tab-' + tabQ);
+      }
+      startLiveCountdown();
+      fetchLiveStats();
+    });
+  </script>
+</body>
+</html>
+

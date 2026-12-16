@@ -3498,6 +3498,16 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
                     d_adm_all = json.loads(resp_adm_all.text)
                     self.assertEqual(len(d_adm_all["account"]["all_accounts"]), 2)
                     self.assertEqual(calls[-1][1], {"account": "1", "all_accounts": "1"})
+
+                    # 4. SAAS_WEB_ONLY=true proxies LIVE_WORKER_URL even when executor.is_configured() is True
+                    executor.is_configured = lambda: True
+                    wd._worker_proxy_cache.clear()
+                    with patch.dict(os.environ, {"SAAS_WEB_ONLY": "true"}):
+                        resp_web_only = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats"))
+                        self.assertEqual(resp_web_only.status, 200)
+                        d_wo = json.loads(resp_web_only.text)
+                        self.assertEqual(d_wo["wallet"]["balance_inr"], 48460.82)
+                        self.assertEqual(d_wo["evidence"]["status"], "archived")
         finally:
             executor.is_configured = orig_configured
             wd._worker_proxy_cache.clear()
@@ -3656,11 +3666,13 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         self.assertIn("recon-withdrawal-pills", r_anuj.text)
                         self.assertIn("rawStatus.includes('BREAKEVEN')", r_anuj.text)
 
-                    # 5. Evidence-policy status page served cleanly on /audit and /algo-vs-manual without deleted DOM refs
+                    # 5. Live Shark audit dashboard served cleanly on /audit and /algo-vs-manual (no verification stub or paper ledger)
                     r_audit_idx = await wd.index_handler(make_mocked_request("GET", "/algo-vs-manual"))
                     self.assertEqual(r_audit_idx.status, 200)
-                    self.assertIn("Performance figures are under verification", r_audit_idx.text)
-                    self.assertIn("supporting_documents/", r_audit_idx.text)
+                    self.assertIn("Real Live Trading (Shark Exchange)", r_audit_idx.text)
+                    self.assertIn("/api/live-stats", r_audit_idx.text)
+                    self.assertNotIn("Performance figures are under verification", r_audit_idx.text)
+                    self.assertNotIn("paper_wallet.json", r_audit_idx.text)
                     app_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
                     self.assertIn("/algo-vs-manual", app_routes)
                     with open("portal.html", "r", encoding="utf-8") as fh:
