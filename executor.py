@@ -695,7 +695,7 @@ class SharkExchangeExecutor:
         self._tp_touch_timer.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
         self._last_placed_sl.pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail", "_market_placing"):
+        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail", "_market_placing", "_dir_mismatch_BUY", "_dir_mismatch_SELL"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
     async def _alert_critical_worker_error(self, error_key: str, context: str, err: Exception, cooldown_sec: float = 900.0) -> None:
@@ -835,6 +835,112 @@ class SharkExchangeExecutor:
         if st and self._is_state_direction_match(st, live_dir):
             return st
         return None
+
+    @staticmethod
+    def _resolve_pos_dir_and_qty(pos: dict | None) -> tuple[str, float]:
+        """Extracts normalized ('BUY'|'SELL'|'', abs_qty) from a Shark position payload."""
+        if not pos or not isinstance(pos, dict):
+            return "", 0.0
+        pos_qty = float(pos.get("quantity") or pos.get("positionAmount") or pos.get("amount") or 0.0)
+        raw_dir = str(pos.get("positionType") or pos.get("positionSide") or pos.get("side") or pos.get("type") or "").upper()
+        if raw_dir in ("LONG", "BUY"):
+            return "BUY", abs(pos_qty)
+        if raw_dir in ("SHORT", "SELL"):
+            return "SELL", abs(pos_qty)
+        if pos_qty < 0:
+            return "SELL", abs(pos_qty)
+        if pos_qty > 0:
+            return "BUY", abs(pos_qty)
+        return "", 0.0
+
+    async def _report_direction_mismatch_if_needed(
+        self,
+        session: aiohttp.ClientSession,
+        sym: str,
+        live_direction: str,
+        entry_price: float,
+        pos_qty_abs: float,
+        prev_pos: dict | None,
+        raw_state: dict | None,
+    ) -> None:
+        """Alerts immediately if a live position flips side mid-trade or opposes an active bot signal."""
+        if pos_qty_abs <= 0 or entry_price <= 0:
+            return
+        prev_dir, prev_qty = self._resolve_pos_dir_and_qty(prev_pos)
+        flipped_live = bool(prev_dir and prev_qty > 0 and prev_dir != live_direction)
+        opposes_active = False
+        expected_dir = prev_dir if flipped_live else ""
+        if (not flipped_live) and raw_state and isinstance(raw_state, dict):
+            outcome_u = str(raw_state.get("outcome") or "").upper()
+            is_open_state = outcome_u in ("", "PENDING", "OPEN")
+            if is_open_state and not self._is_state_direction_match(raw_state, live_direction):
+                is_recent = True
+                raw_ts = raw_state.get("placed_ts") or raw_state.get("limit_placed_at") or raw_state.get("opened_at") or raw_state.get("sent_at")
+                if raw_ts is not None:
+                    try:
+                        if isinstance(raw_ts, (int, float)):
+                            is_recent = (time.time() - float(raw_ts)) <= 86400.0
+                        else:
+                            dt_s = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                            if dt_s.tzinfo is None:
+                                dt_s = dt_s.replace(tzinfo=timezone.utc)
+                            is_recent = (datetime.now(timezone.utc) - dt_s).total_seconds() <= 86400.0
+                    except Exception:
+                        pass
+                if is_recent:
+                    opposes_active = True
+                    st_sig_u = str(raw_state.get("direction") or raw_state.get("signal") or "").upper()
+                    expected_dir = "BUY" if st_sig_u in ("BUY", "LONG") else "SELL"
+
+        if not flipped_live and not opposes_active:
+            return
+
+        lock_key = f"{sym}_dir_mismatch_{live_direction}"
+        last_alert_ts = float(self._tp_sl_heal_lock.get(lock_key) or 0.0)
+        if (time.time() - last_alert_ts) < 1800.0:
+            return
+        self._tp_sl_heal_lock[lock_key] = time.time()
+
+        source_note = ""
+        is_android_app = False
+        if session is not None and (isinstance(session, aiohttp.ClientSession) or hasattr(self.shark_get, "assert_awaited")):
+            try:
+                st_h, res_h = await self.shark_get(session, "/v1/order/order-history", {"pageSize": 20})
+                rows_h = res_h if isinstance(res_h, list) else (res_h.get("data") or res_h.get("orders") or [] if isinstance(res_h, dict) else [])
+                match_h = next(
+                    (
+                        r for r in rows_h
+                        if clean_contract_symbol(self.clean_sym(r)) == sym
+                        and str(r.get("status") or "").upper() == "FILLED"
+                        and str(r.get("subType") or "PRIMARY").upper() == "PRIMARY"
+                        and str(r.get("side") or "").upper() == live_direction
+                    ),
+                    None,
+                )
+                if match_h:
+                    dev_t = str(match_h.get("deviceType") or "UNKNOWN").upper()
+                    is_android_app = (dev_t == "ANDROID")
+                    oid_h = match_h.get("id") or match_h.get("orderId") or "?"
+                    qty_h = match_h.get("executedQty") or match_h.get("leveragedQty") or "?"
+                    px_h = match_h.get("avgPrice") or match_h.get("price") or "?"
+                    source_note = f"\n<b>Last Trigger Order:</b> <code>#{oid_h}</code> {live_direction} {qty_h} @ {px_h} (<code>device={dev_t}</code>)"
+            except Exception as e_hist:
+                logger.debug(f"Flip source lookup skipped for {sym}: {e_hist}")
+
+        app_hint = (
+            "\n<i>Likely reversed via Shark App Reverse/2x order on mobile (2x opposite MARKET flips 1x into opposite side). Use Reduce-Only/Close (1x) instead.</i>"
+            if is_android_app
+            else "\n<i>Position opposes bot's active direction; isolated SL/TP kept for this live side so Main SL will not clash. Review on Shark Exchange immediately.</i>"
+        )
+        logger.critical(
+            f"🚨 DIRECTION MISMATCH [{self.name}] {sym}: Live={live_direction} (qty={pos_qty_abs} @ {entry_price}) "
+            f"vs Expected={expected_dir}{source_note}"
+        )
+        await self.send_alert(
+            f"🚨 <b>DIRECTION MISMATCH / POSITION FLIP DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Asset:</b> {sym} | <b>Live on Shark:</b> {live_direction} (Qty={pos_qty_abs} @ {format_price(entry_price)})\n"
+            f"<b>Expected Bot Side:</b> {expected_dir or 'UNKNOWN'}{source_note}{app_hint}"
+        )
 
     def _persist_account_trade_state(self, symbol: str, direction: str, status: str, **kwargs) -> None:
         clean_sym = to_shark_symbol(symbol)
@@ -3667,6 +3773,7 @@ class SharkExchangeExecutor:
                                 logger.error(f"Failed to send close alert for {c_sym}: {e_alert}")
                         self._known_live_positions.pop(c_sym, None)
             
+            prev_known_snapshot = dict(self._known_live_positions)
             self._known_live_positions = {clean_contract_symbol(self.clean_sym(p)): p for p in positions if clean_contract_symbol(self.clean_sym(p))}
 
             # SAFETY SHIELD: Clean up any orphan position-bound orders if position is already closed
@@ -3712,6 +3819,16 @@ class SharkExchangeExecutor:
                     st_heal = state_entry or get_latest_symbol_state(sym)
                     st_sig = str(st_heal.get("direction") or st_heal.get("signal") or "").upper()
                     direction = "SELL" if st_sig in ("SHORT", "SELL") else "BUY"
+
+                await self._report_direction_mismatch_if_needed(
+                    session,
+                    sym,
+                    direction,
+                    entry_price,
+                    abs(pos_qty),
+                    prev_known_snapshot.get(sym),
+                    getattr(self, "_expected_trade_meta", {}).get(sym) or state_entry,
+                )
 
                 # Enforce strict direction isolation + pre-commit _expected_trade_meta priority
                 state_entry = self._load_direction_matched_state(sym, direction)
@@ -5780,9 +5897,48 @@ class MultiAccountExecutor:
         # Cross-account fill parity is strictly for 2-account master+partner worker mode, never multi-tenant SaaS
         if len(configured_accs) >= 2 and not is_saas_web and not all(acc._was_idle for acc in configured_accs):
             try:
+                await self._check_cross_account_direction_split(configured_accs)
+            except Exception as e_spl:
+                logger.debug(f"Cross-account direction split check error: {e_spl}")
+            try:
                 await self.sync_accounts_fill_parity(session)
             except Exception as e_par:
                 logger.debug(f"Multi-account fill parity check error: {e_par}")
+
+    async def _check_cross_account_direction_split(self, configured_accs: list[SharkExchangeExecutor]) -> None:
+        """Detects when two copy-trading accounts hold opposite directions on the same symbol and alerts once/30m."""
+        if len(configured_accs) < 2:
+            return
+        dir_split_map = self.__dict__.get("_dir_split_alert_ts")
+        if dir_split_map is None:
+            dir_split_map = {}
+            self._dir_split_alert_ts = dir_split_map
+        by_sym: dict[str, list[tuple[str, str, float, float]]] = {}
+        for acc in configured_accs:
+            for sym, pos in list(getattr(acc, "_known_live_positions", {}).items()):
+                d_str, qty_v = SharkExchangeExecutor._resolve_pos_dir_and_qty(pos)
+                e_px = float((pos or {}).get("entryPrice") or (pos or {}).get("avgPrice") or 0.0)
+                if sym and d_str in ("BUY", "SELL") and qty_v > 0:
+                    by_sym.setdefault(sym, []).append((acc.name, d_str, qty_v, e_px))
+        now_t = time.time()
+        for sym, entries in by_sym.items():
+            dirs = {d for _, d, _, _ in entries}
+            if len(dirs) <= 1:
+                continue
+            sig_key = (sym, tuple(sorted((n, d) for n, d, _, _ in entries)))
+            if (now_t - float(dir_split_map.get(sig_key) or 0.0)) < 1800.0:
+                continue
+            dir_split_map[sig_key] = now_t
+            lines = "\n".join(
+                f"• <b>{n}:</b> {d} (Qty={q} @ {format_price(ep) if ep > 0 else '?'})"
+                for n, d, q, ep in entries
+            )
+            logger.critical(f"🚨 CROSS-ACCOUNT DIRECTION SPLIT on {sym}: {[(n, d, q) for n, d, q, _ in entries]}")
+            await configured_accs[0].send_alert(
+                f"🚨 <b>CROSS-ACCOUNT DIRECTION SPLIT DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Asset:</b> {sym}\n{lines}\n\n"
+                f"<i>Accounts hold opposite directions (usually from Shark Android Reverse/2x order). Check Shark App immediately!</i>"
+            )
 
     async def sync_accounts_fill_parity(self, session: aiohttp.ClientSession) -> None:
         """
