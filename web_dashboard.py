@@ -217,6 +217,7 @@ _last_real_stats_time = 0
 _live_px_cache = {}
 _closed_pagination_cache = {}
 _tx_pagination_cache = {}
+_tx_full_backfill_cache = {}
 _ledger_file_lock = threading.RLock()
 _account_sync_locks: dict = {}
 
@@ -230,7 +231,7 @@ def _get_account_sync_lock(ledger_acc_id: str) -> asyncio.Lock:
 
 
 _EXPLICIT_CASHFLOW_TX_TYPES = ("DEPOSIT", "WITHDRAW", "WITHDRAWAL", "BANK_DEPOSIT", "BANK_WITHDRAWAL")
-_MAX_SEEN_TX_IDS = 1500
+_MAX_SEEN_TX_IDS = 25000
 _MAX_RECENT_TX_ROWS = 100
 
 LEDGER_FILE = (
@@ -244,12 +245,12 @@ LEDGER_FILE = (
 _ACCOUNT_LEDGER_SEEDS = {
     "1": {
         "initial_capital_inr": 50000.0,
-        "bank_withdrawn_inr": 5365.0,  # ₹3,328 (Nov 21 sweep) + ₹2,037 (Dec 5-7 Funding -> Bank withdrawal)
+        "bank_withdrawn_inr": 5365.0,  # ₹3,328 (Nov 29 bank withdrawal) + ₹2,037 (Dec 6 bank withdrawal)
         "external_deposits_inr": 0.0,
         "deposit_events": [],
         "withdrawal_events": [
-            {"date": "2026-11-21", "amount_inr": 3328.0, "note": "Verified Nov 14-21 Profit Swept to Bank"},
-            {"date": "2026-12-06", "amount_inr": 2037.0, "note": "Funding Wallet Withdrawal to Bank (₹2,037 → ₹0)"},
+            {"date": "2026-11-29", "amount_inr": 3328.0, "note": "Verified Withdrawal - BANK (₹3,328.00)"},
+            {"date": "2026-12-06", "amount_inr": 2037.0, "note": "Verified Withdrawal - BANK (₹2,037.00)"},
         ],
         "pre_archive_cutoff": "2026-11-22T00:00:00Z",
         "pre_archive_summary": {
@@ -362,16 +363,16 @@ def _summarize_tx_rows(summary: dict, rows: list) -> bool:
         tx_time = str(tx.get("time") or tx.get("createdAt") or "")
         summary["total_tx_count"] = int(summary.get("total_tx_count") or 0) + 1
         if tx_type == "REALIZED_PNL":
-            summary["realized_pnl_inr"] = round(float(summary.get("realized_pnl_inr") or 0.0) + amt, 2)
+            summary["realized_pnl_inr"] = round(float(summary.get("realized_pnl_inr") or 0.0) + amt, 4)
             has_realized = True
         elif tx_type == "COMMISSION":
-            summary["commission_inr"] = round(float(summary.get("commission_inr") or 0.0) + amt, 2)
-        elif tx_type == "GST_ON_COMMISSION":
-            summary["gst_inr"] = round(float(summary.get("gst_inr") or 0.0) + amt, 2)
+            summary["commission_inr"] = round(float(summary.get("commission_inr") or 0.0) + amt, 4)
+        elif tx_type in ("GST_ON_COMMISSION", "GST_ON_FUNDING_FEE"):
+            summary["gst_inr"] = round(float(summary.get("gst_inr") or 0.0) + amt, 4)
         elif tx_type == "FUNDING_FEE":
-            summary["funding_fee_inr"] = round(float(summary.get("funding_fee_inr") or 0.0) + amt, 2)
+            summary["funding_fee_inr"] = round(float(summary.get("funding_fee_inr") or 0.0) + amt, 4)
         elif not any(k in tx_type for k in _EXPLICIT_CASHFLOW_TX_TYPES):
-            summary["other_inr"] = round(float(summary.get("other_inr") or 0.0) + amt, 2)
+            summary["other_inr"] = round(float(summary.get("other_inr") or 0.0) + amt, 4)
         if tx_time and tx_time >= str(summary.get("latest_tx_time") or ""):
             summary["latest_tx_time"] = tx_time
             summary["latest_tx_id"] = tx_id
@@ -1004,8 +1005,27 @@ def _extract_tx_time_ms(tx: dict) -> int:
         return 0
 
 
+def _session_archive_start_ms(ledger_acc_id: str, rec: dict = None) -> int:
+    """Returns canonical epoch ms from which an account's session history should be archived."""
+    if isinstance(rec, dict) and rec.get("tx_archive_start_ms"):
+        try:
+            return int(rec["tx_archive_start_ms"])
+        except (ValueError, TypeError):
+            pass
+    env_iso = os.getenv(f"SHARK_ACC{ledger_acc_id}_START_ISO") or os.getenv("BOT_SESSION_START_ISO") or ""
+    if env_iso.strip():
+        try:
+            dt = datetime.fromisoformat(env_iso.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except Exception:
+            pass
+    return int(datetime(2026, 11, 14, 0, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
+
+
 async def _fetch_transaction_history_with_catchup_async(target_acc, session, seen_tx_ids: set = None) -> tuple:
-    """Fetches /v1/user-data/transaction-history and safely steps back via endTimestamp if >100 unseen rows occurred."""
+    """Fetches /v1/user-data/transaction-history and safely steps back via endTimestamp (+1ms overlap) if >100 unseen rows occurred."""
     st_tx, raw_tx = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
     if st_tx != 200 or not isinstance(raw_tx, list):
         return st_tx, []
@@ -1022,15 +1042,16 @@ async def _fetch_transaction_history_with_catchup_async(target_acc, session, see
     ):
         cursor_rows = raw_tx
         got_older = False
-        for _ in range(4):
+        for _ in range(10):
             oldest_ms = min((_extract_tx_time_ms(tx) for tx in cursor_rows if isinstance(tx, dict)), default=0)
             if oldest_ms <= 0:
                 break
-            st_p, p_rows = await target_acc.shark_get(
+            st_p, resp_p = await target_acc.shark_get(
                 session,
                 "/v1/user-data/transaction-history",
-                {"endTimestamp": str(oldest_ms - 1), "sortOrder": "desc"},
+                {"endTimestamp": str(oldest_ms + 1), "pageSize": "100"},
             )
+            p_rows = resp_p.get("data") if isinstance(resp_p, dict) else resp_p
             if st_p != 200 or not isinstance(p_rows, list) or not p_rows:
                 break
             added = 0
@@ -1048,12 +1069,89 @@ async def _fetch_transaction_history_with_catchup_async(target_acc, session, see
             if added == 0:
                 break
             got_older = True
-            if hit_known or len(p_rows) < 95:
+            if hit_known or len(p_rows) < 90:
                 break
             cursor_rows = p_rows
         if not got_older:
             _tx_pagination_cache[acc_cache_k] = False
     return st_tx, combined
+
+
+async def _ensure_full_tx_archive_async(target_acc, session, ledger_acc_id: str, live_txs: list | None) -> bool:
+    """One-time complete historical transaction backfill per account so archived_tx_summary covers 100% of session history."""
+    if not isinstance(live_txs, list) or len(live_txs) < 95:
+        return False
+    cache_k = str(ledger_acc_id)
+    if _tx_full_backfill_cache.get(cache_k):
+        return False
+    with _ledger_file_lock:
+        ledger_chk = _load_accounting_ledger()
+        rec_chk = (ledger_chk.get("accounts") or {}).get(cache_k) or {}
+        if int(rec_chk.get("full_tx_archive_version") or 0) >= 2:
+            _tx_full_backfill_cache[cache_k] = True
+            return False
+        start_ms = _session_archive_start_ms(cache_k, rec_chk)
+
+    now_ms = int(time.time() * 1000)
+    st_all, all_rows = await _fetch_paginated_shark_history_async(
+        target_acc, session, "/v1/user-data/transaction-history", start_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=100
+    )
+    if st_all != 200 or not all_rows:
+        return False
+
+    merged = {}
+    for row in list(all_rows) + list(live_txs):
+        if not isinstance(row, dict):
+            continue
+        tid = _tx_dedup_id(row)
+        if tid not in merged:
+            merged[tid] = row
+    ordered = sorted(merged.values(), key=lambda tx: (str(tx.get("time") or tx.get("createdAt") or ""), _tx_dedup_id(tx)))
+
+    rebuilt_summary = {
+        "realized_pnl_inr": 0.0,
+        "commission_inr": 0.0,
+        "gst_inr": 0.0,
+        "funding_fee_inr": 0.0,
+        "other_inr": 0.0,
+        "total_tx_count": 0,
+        "latest_tx_time": "",
+        "latest_tx_id": "",
+    }
+    _summarize_tx_rows(rebuilt_summary, ordered)
+    for k_f in ("realized_pnl_inr", "commission_inr", "gst_inr", "funding_fee_inr", "other_inr"):
+        rebuilt_summary[k_f] = round(float(rebuilt_summary[k_f]), 2)
+
+    recent_fmt = []
+    for tx in ordered[-_MAX_RECENT_TX_ROWS:]:
+        tx_t = str(tx.get("time") or tx.get("createdAt") or "")
+        recent_fmt.append({
+            "id": _tx_dedup_id(tx),
+            "trade_id": tx.get("tradeId"),
+            "symbol": str(tx.get("symbol") or "").upper(),
+            "type": str(tx.get("type") or tx.get("transactionType") or "").upper(),
+            "amount": round(float(tx.get("amount") or 0.0), 4),
+            "asset": str(tx.get("asset") or "INR"),
+            "time": tx_t,
+            "time_ist": _format_ts_ist(tx_t),
+        })
+
+    with _ledger_file_lock:
+        ledger = _load_accounting_ledger()
+        accounts = ledger.setdefault("accounts", {})
+        rec = accounts.get(cache_k)
+        if isinstance(rec, dict):
+            rec["archived_tx_summary"] = rebuilt_summary
+            rec["seen_tx_ids"] = [_tx_dedup_id(tx) for tx in ordered][-_MAX_SEEN_TX_IDS:]
+            rec["recent_transactions"] = recent_fmt
+            rec["tx_sync_initialized"] = True
+            rec["full_tx_archive_version"] = 2
+            _save_accounting_ledger(ledger)
+            _tx_full_backfill_cache[cache_k] = True
+            _last_real_stats_cache.clear()
+            logger.info(f"📒 Full tx archive backfilled for {target_acc.name} ({cache_k}): {rebuilt_summary['total_tx_count']} transactions")
+            return True
+    return False
 
 
 async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll_closed: bool = True) -> dict | None:
@@ -1072,6 +1170,12 @@ async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll
             _fetch_transaction_history_with_catchup_async(target_acc, session, prior_seen),
         )
         live_txs = tx_rows if (st_tx == 200 and isinstance(tx_rows, list)) else None
+        if await _ensure_full_tx_archive_async(target_acc, session, ledger_acc_id, live_txs):
+            with _ledger_file_lock:
+                ledger_pre2 = _load_accounting_ledger()
+                rec_pre2 = (ledger_pre2.get("accounts") or {}).get(ledger_acc_id) or {}
+                prior_seen = set(str(x) for x in (rec_pre2.get("seen_tx_ids") or []))
+            live_txs = [tx for tx in (live_txs or []) if _tx_dedup_id(tx) not in prior_seen]
         has_unseen_realized = bool(
             live_txs
             and prior_seen
@@ -1164,11 +1268,12 @@ async def ledger_sync_worker_loop(session) -> None:
         await asyncio.sleep(interval)
 
 
-def _extract_history_row_ms(row: dict) -> int:
+def _extract_history_row_ms(row: dict, prefer_created: bool = False) -> int:
     """Extracts epoch milliseconds from a Shark transaction or closed-position row."""
     if not isinstance(row, dict):
         return 0
-    for k in ("time", "updatedAt", "createdAt", "timestamp"):
+    order = ("createdAt", "updatedAt", "time", "timestamp") if prefer_created else ("time", "updatedAt", "createdAt", "timestamp")
+    for k in order:
         v = row.get(k)
         if v is None or v == "":
             continue
@@ -1203,6 +1308,7 @@ async def _fetch_paginated_shark_history_async(
     seen_ids = set()
     cur_start = int(start_ms)
     last_status = 200
+    prefer_created = ("/CLOSED" in str(endpoint).upper())
     base_extra = dict(extra_params or {})
     if "pageSize" not in base_extra:
         base_extra["pageSize"] = "100"
@@ -1232,7 +1338,7 @@ async def _fetch_paginated_shark_history_async(
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            r_ms = _extract_history_row_ms(row)
+            r_ms = _extract_history_row_ms(row, prefer_created=prefer_created)
             if r_ms > page_max_ms:
                 page_max_ms = r_ms
             rk = str(
@@ -2326,6 +2432,11 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
             st_pre_cl, pre_cl = await _fetch_paginated_shark_history_async(
                 target_acc, s, "/v1/positions/CLOSED", 0, nov14_ist_ms - 1, extra_params={"pageSize": "100"}, max_pages=30
             )
+            st_all_th, all_th = await _fetch_paginated_shark_history_async(
+                target_acc, s, "/v1/user-data/trade-history", nov14_ist_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=60
+            )
+            st_mh, r_mh = await target_acc.shark_get(s, "/v1/order/fetch-margin-history")
+            st_op, r_op = await target_acc.shark_get(s, "/v1/positions/OPEN")
             st_recent_cl, recent_cl = await target_acc.shark_get(s, "/v1/positions/CLOSED")
             bwd_ids = {str(rb.get("id")) for rb in bwd_txs if rb.get("id") is not None}
             fwd_ids = {str(rf.get("id")) for rf in all_txs if rf.get("id") is not None}
@@ -2381,6 +2492,11 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
                 "closed_positions_pnl_sum_inr": cl_sum,
                 "closed_earliest": _row_ts_iso(all_cl[0].get("updatedAt") or all_cl[0].get("createdAt")) if all_cl else None,
                 "closed_latest": _row_ts_iso(all_cl[-1].get("updatedAt") or all_cl[-1].get("createdAt")) if all_cl else None,
+                "trade_history_fetched": len(all_th),
+                "trade_history_fee_sum_inr": round(sum(float(t.get("feeInMarginAsset") or 0.0) for t in all_th), 2),
+                "trade_history_pnl_sum_inr": round(sum(float(t.get("realizedProfitInMarginAsset") or 0.0) for t in all_th), 2),
+                "open_positions_count": len(r_op) if isinstance(r_op, list) else r_op,
+                "margin_history_count": len(r_mh) if isinstance(r_mh, list) else r_mh,
                 "closed_paginated_sample": all_cl[:2],
                 "closed_recent_sample": recent_cl[:2] if isinstance(recent_cl, list) else recent_cl,
                 "live_futures_inr": round(fut_bal, 2),

@@ -5928,6 +5928,44 @@ class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(summary["withdrawal_events"]), 2)
                 self.assertEqual(len(summary["deposit_events"]), 2)
 
+                # 4. _extract_history_row_ms prefers createdAt on /CLOSED & _ensure_full_tx_archive_async backfills >=95 tx
+                closed_out_of_order = {
+                    "createdAt": "2026-11-14T17:22:59.598Z",
+                    "updatedAt": "2026-11-15T11:16:14.608Z",
+                }
+                ms_c = web_dashboard._extract_history_row_ms(closed_out_of_order, prefer_created=True)
+                ms_u = web_dashboard._extract_history_row_ms(closed_out_of_order, prefer_created=False)
+                self.assertLess(ms_c, ms_u)
+
+                async def _tx_backfill_get(_s, ep, params=None):
+                    if "transaction-history" in ep:
+                        if params and "startTimestamp" in params:
+                            rows_b = [
+                                {"id": 5000 + i, "type": "COMMISSION", "amount": -2.0, "time": f"2026-12-0{(i % 9) + 1}T10:00:{i % 60:02d}.000Z"}
+                                for i in range(110)
+                            ]
+                            rows_b.append({"id": 5999, "type": "REALIZED_PNL", "amount": 500.0, "time": "2026-12-10T10:00:00.000Z"})
+                            rows_b.append({"id": 6000, "type": "GST_ON_FUNDING_FEE", "amount": -5.0, "time": "2026-12-10T11:00:00.000Z"})
+                            return 200, {"data": rows_b, "nextTimestamp": None}
+                        if params and "endTimestamp" in params:
+                            return 200, {"data": [{"id": 5000, "type": "COMMISSION", "amount": -2.0, "time": "2026-12-01T10:00:00.000Z"}]}
+                        return 200, [{"id": 5001 + j, "type": "COMMISSION", "amount": -2.0, "time": "2026-12-10T10:00:00.000Z"} for j in range(100)]
+                    return 200, []
+
+                acc.shark_get = _tx_backfill_get
+                web_dashboard._tx_full_backfill_cache.clear()
+                web_dashboard._tx_pagination_cache.clear()
+                st_cu, cu_rows = await web_dashboard._fetch_transaction_history_with_catchup_async(acc, MagicMock(), {"999999"})
+                self.assertEqual(st_cu, 200)
+                self.assertEqual(len(cu_rows), 101)
+                ran_bf = await web_dashboard._ensure_full_tx_archive_async(acc, MagicMock(), "1", cu_rows)
+                self.assertTrue(ran_bf)
+                sums_after = web_dashboard.get_all_ledger_summaries()["1"]
+                self.assertEqual(sums_after["archived_tx_summary"]["total_tx_count"], 112)
+                self.assertAlmostEqual(sums_after["archived_tx_summary"]["realized_pnl_inr"], 500.0, places=2)
+                self.assertAlmostEqual(sums_after["archived_tx_summary"]["commission_inr"], -220.0, places=2)
+                self.assertAlmostEqual(sums_after["archived_tx_summary"]["gst_inr"], -5.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
