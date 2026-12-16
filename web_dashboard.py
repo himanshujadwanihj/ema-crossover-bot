@@ -326,6 +326,73 @@ def _closed_trade_dedup_key(t: dict) -> str:
     return f"{sym}|{sig}|{ts}|{entry}|{pnl}"
 
 
+def _parse_ledger_ts_utc(value):
+    """Parses ISO timestamps or YYYY-MM-DD dates (defaulting naive values to IST) into UTC."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_cashflow_adjusted_drawdown(
+    initial_cap: float,
+    deposit_events: list,
+    withdrawal_events: list,
+    all_trades: list,
+    history_complete: bool,
+) -> tuple:
+    """Computes cashflow-adjusted HWM drawdown curve from verified cashflows and closed trades."""
+    if not history_complete or not initial_cap or initial_cap <= 0:
+        return False, None, None, []
+
+    timeline = []
+    for kind, events, sign in (
+        ("cashflow", deposit_events or [], 1.0),
+        ("cashflow", withdrawal_events or [], -1.0),
+    ):
+        for ev in events:
+            ts = _parse_ledger_ts_utc((ev or {}).get("date"))
+            if ts is None:
+                return False, None, None, []
+            amt = abs(float((ev or {}).get("amount_inr") or 0.0)) * sign
+            timeline.append((ts, 0, kind, amt))
+
+    for tr in all_trades or []:
+        ts = _parse_ledger_ts_utc((tr or {}).get("closed_at"))
+        if ts is None:
+            return False, None, None, []
+        timeline.append((ts, 1, "trade", float((tr or {}).get("pnl_inr") or 0.0)))
+
+    equity = float(initial_cap)
+    adjusted_peak = float(initial_cap)
+    max_dd_inr = 0.0
+    curve = []
+    for ts, _, kind, amount in sorted(timeline, key=lambda r: (r[0], r[1])):
+        equity += amount
+        if kind == "cashflow":
+            # Deposits/withdrawals shift capital and HWM equally without faking drawdown.
+            adjusted_peak += amount
+        else:
+            adjusted_peak = max(adjusted_peak, equity)
+        dd = max(0.0, adjusted_peak - equity)
+        max_dd_inr = max(max_dd_inr, dd)
+        dd_pct = round(dd / adjusted_peak * 100.0, 2) if adjusted_peak > 0 else 0.0
+        curve.append({
+            "time": ts.isoformat(),
+            "equity_inr": round(equity, 2),
+            "drawdown_inr": round(dd, 2),
+            "drawdown_pct": dd_pct,
+        })
+    max_dd_pct = max((pt["drawdown_pct"] or 0.0) for pt in curve) if curve else 0.0
+    return True, round(max_dd_inr, 2), max_dd_pct, curve
+
+
 def _resolve_ledger_account_id(target_acc, executor) -> str:
     acc_id = getattr(target_acc, "account_id", None)
     user_id = getattr(target_acc, "user_id", None)
@@ -868,13 +935,21 @@ def _reconcile_shark_account_state(
                 stored_trades[k] = dict(gt)
                 dirty = True
 
-        # Merge fresh API closed positions permanently
+        # Merge fresh API closed positions permanently and backfill missing exchange position_id
         for ct in live_closed_trades:
             k = _closed_trade_dedup_key(ct)
             if k not in stored_trades:
                 stored_trades[k] = dict(ct)
                 newly_closed_pnl += float(ct.get("pnl_inr") or 0.0)
                 dirty = True
+            else:
+                existing = stored_trades[k]
+                if ct.get("position_id") and not existing.get("position_id"):
+                    existing["position_id"] = str(ct["position_id"])
+                    dirty = True
+                if ct.get("time_ist") and not existing.get("time_ist"):
+                    existing["time_ist"] = str(ct["time_ist"])
+                    dirty = True
 
         # Safe fallback if funding API transiently failed: reuse last verified funding balance
         eff_funding = float(funding_balance_inr)
@@ -953,6 +1028,20 @@ def _reconcile_shark_account_state(
             2,
         )
 
+        archived_tx_count = int(tx_summary.get("total_tx_count") or 0)
+        history_complete = bool(
+            archived_tx_count > 0
+            and not pre_included
+            and all(_parse_ledger_ts_utc(t.get("closed_at")) is not None for t in all_trades)
+        )
+        dd_complete, max_dd_inr, max_dd_pct, eq_curve = _compute_cashflow_adjusted_drawdown(
+            initial_cap=initial_cap,
+            deposit_events=rec.get("deposit_events", []),
+            withdrawal_events=rec.get("withdrawal_events", []),
+            all_trades=all_trades,
+            history_complete=history_complete,
+        )
+
         return {
             "initial_capital_inr": round(initial_cap, 2),
             "external_deposits_inr": external_deposits,
@@ -971,7 +1060,7 @@ def _reconcile_shark_account_state(
             "deposit_events": list(rec.get("deposit_events", []))[-10:][::-1],
             "newly_detected_cashflows": newly_detected_cashflows,
             "archived_tx_summary": tx_summary,
-            "archived_tx_count": int(tx_summary.get("total_tx_count") or 0),
+            "archived_tx_count": archived_tx_count,
             "archived_fees_inr": archived_fees_inr,
             "recent_transactions": list(rec.get("recent_transactions") or [])[-25:][::-1],
             "last_snapshot_at": rec.get("last_snapshot_at"),
@@ -985,6 +1074,11 @@ def _reconcile_shark_account_state(
             "all_time_closed_pnl_inr": all_time_closed_pnl,
             "profit_factor": profit_factor,
             "pre_archive_included": pre_included,
+            "history_complete": history_complete,
+            "drawdown_complete": dd_complete,
+            "max_drawdown_inr": max_dd_inr,
+            "max_drawdown_pct": max_dd_pct,
+            "equity_curve": eq_curve,
             "all_trades": all_trades,
         }
 
@@ -1963,7 +2057,11 @@ async def get_real_live_dashboard_payload_async(
                 "profit_factor": acc_summary["profit_factor"],
                 "active_unrealized_pnl_inr": round(total_live_unrealized_inr, 2),
                 "pre_archive_included": acc_summary["pre_archive_included"],
-                "history_complete": bool(acc_summary.get("archived_tx_count", 0) > 0),
+                "history_complete": bool(acc_summary.get("history_complete", False)),
+                "drawdown_complete": bool(acc_summary.get("drawdown_complete", False)),
+                "max_drawdown_inr": acc_summary.get("max_drawdown_inr"),
+                "max_drawdown_pct": acc_summary.get("max_drawdown_pct"),
+                "equity_curve": acc_summary.get("equity_curve", []),
             },
             "lifecycle_funnel": {
                 "active_in_trade_count": len(formatted_active),
@@ -2584,7 +2682,10 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
 def setup_web_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", index_handler)
+    app.router.add_get("/audit", index_handler)
     app.router.add_get("/algo-vs-manual", index_handler)
+    app.router.add_get("/backtest", index_handler)
+    app.router.add_get("/presentation", index_handler)
     app.router.add_get("/index.html", index_handler)
     app.router.add_get("/client", client_dashboard_handler)
     app.router.add_get("/anuj", client_dashboard_handler)

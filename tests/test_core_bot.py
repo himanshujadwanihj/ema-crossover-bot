@@ -5966,6 +5966,57 @@ class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(sums_after["archived_tx_summary"]["commission_inr"], -220.0, places=2)
                 self.assertAlmostEqual(sums_after["archived_tx_summary"]["gst_inr"], -5.0, places=2)
 
+                # 5. Backfill position_id onto stored trades + compute cashflow-adjusted drawdown
+                import json as _json
+                with open(ledger_p, "r", encoding="utf-8") as lf:
+                    raw_l = _json.load(lf)
+                t_nov15 = {
+                    "symbol": "BTCUSDT",
+                    "signal": "BUY",
+                    "status": "TAKE PROFIT (WIN)",
+                    "entry": 90000.0,
+                    "quantity": 0.01,
+                    "pnl_inr": 500.0,
+                    "pnl_usd": 5.0,
+                    "closed_at": "2026-11-15T10:00:00.000Z",
+                }
+                t_old = {
+                    "symbol": "SOLUSDT",
+                    "signal": "BUY",
+                    "status": "STOP LOSS HIT",
+                    "entry": 100.0,
+                    "quantity": 1.0,
+                    "pnl_inr": -1000.0,
+                    "pnl_usd": -10.0,
+                    "closed_at": "2026-12-08T10:00:00.000Z",
+                }
+                raw_l["accounts"]["1"]["closed_trades"] = {
+                    web_dashboard._closed_trade_dedup_key(t_nov15): dict(t_nov15),
+                    web_dashboard._closed_trade_dedup_key(t_old): dict(t_old),
+                }
+                with open(ledger_p, "w", encoding="utf-8") as lf:
+                    _json.dump(raw_l, lf)
+                t_with_id = dict(t_old, position_id="pos-uuid-9001", time_ist="08 Dec 15:30 IST")
+                dd_sum = web_dashboard._reconcile_shark_account_state(
+                    ledger_acc_id="1",
+                    live_closed_trades=[t_with_id],
+                    futures_balance_inr=67135.0,
+                    funding_balance_inr=0.0,
+                    unrealized_pnl_inr=0.0,
+                    usd_inr_rate=100.0,
+                    wallet_api_ok=True,
+                    funding_api_ok=True,
+                )
+                self.assertTrue(dd_sum["drawdown_complete"])
+                self.assertGreaterEqual(dd_sum["max_drawdown_inr"], 1000.0)
+                self.assertEqual(len(dd_sum["equity_curve"]), 14)
+                sol_rows = [t for t in dd_sum["all_trades"] if t.get("symbol") == "SOLUSDT" and abs(float(t.get("pnl_inr") or 0) + 1000.0) < 0.01]
+                self.assertEqual(sol_rows[0]["position_id"], "pos-uuid-9001")
+
+                # 6. /audit route registered in worker web app
+                app_routes = {r.resource.canonical for r in web_dashboard.setup_web_app().router.routes()}
+                self.assertIn("/audit", app_routes)
+
 
 if __name__ == "__main__":
     unittest.main()
