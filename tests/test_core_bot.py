@@ -3664,7 +3664,81 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                     app_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
                     self.assertIn("/algo-vs-manual", app_routes)
                     with open("portal.html", "r", encoding="utf-8") as fh:
-                        self.assertNotIn("adm-led-set", fh.read())
+                        portal_html = fh.read()
+                        self.assertNotIn("adm-led-set", portal_html)
+                        self.assertIn("portfolioAutoPollTimer", portal_html)
+                        self.assertIn("unrecorded_cashflow_notice", portal_html)
+
+                    # 6. SaaS continuous tx-history archiving past 100 items & unrecorded deposit alert without fabricating ROI
+                    with patch.object(wd, "LEDGER_FILE", os.path.join(tmpdir, "saas_tx_ledger.json")), \
+                         patch.object(wd, "SUPPORTING_DOCS_DIR", docs_dir):
+                        tx_b1 = [
+                            {"id": 3000 + i, "tradeId": 900 + i, "type": "COMMISSION", "amount": -1.5, "symbol": "ETHUSDT", "time": f"2026-12-16T07:{i // 60:02d}:{i % 60:02d}Z"}
+                            for i in range(100)
+                        ]
+                        st0 = wd._reconcile_shark_account_state(
+                            ledger_acc_id="saas_99",
+                            live_closed_trades=[],
+                            futures_balance_inr=50000.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_b1,
+                        )
+                        self.assertEqual(st0["archived_tx_count"], 100)
+                        self.assertIsNone(st0["external_deposits_inr"])
+
+                        tx_b2 = tx_b1[25:] + [
+                            {"id": 4000 + j, "tradeId": 1100 + j, "type": "GST_ON_COMMISSION", "amount": 0.0, "symbol": "ETHUSDT", "time": f"2026-12-16T08:00:{j:02d}Z"}
+                            for j in range(25)
+                        ]
+                        st1 = wd._reconcile_shark_account_state(
+                            ledger_acc_id="saas_99",
+                            live_closed_trades=[],
+                            futures_balance_inr=70000.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_b2,
+                        )
+                        self.assertEqual(st1["archived_tx_count"], 125)
+                        with patch("web_dashboard.time.time", return_value=9999999999.0):
+                            st2 = wd._reconcile_shark_account_state(
+                                ledger_acc_id="saas_99",
+                                live_closed_trades=[],
+                                futures_balance_inr=70000.0,
+                                funding_balance_inr=0.0,
+                                unrealized_pnl_inr=0.0,
+                                usd_inr_rate=102.0,
+                                live_transactions=tx_b2,
+                            )
+                        self.assertIsNone(st2["external_deposits_inr"])
+                        self.assertEqual(st2["unrecorded_cashflow_notice"]["kind"], "EXTERNAL_DEPOSIT")
+                        self.assertAlmostEqual(st2["unrecorded_cashflow_notice"]["amount_inr"], 20000.0, places=2)
+
+                        wd.calibrate_account_ledger(
+                            ledger_acc_id="saas_99",
+                            initial_capital_inr=50000.0,
+                            initial_capital_date="2026-12-01",
+                            add_withdrawal_inr=20000.0,
+                            withdrawal_date="2026-12-16T10:00:00+05:30",
+                            event_kind="EXTERNAL_DEPOSIT",
+                            event_id="TXN-DEPOSIT-20000",
+                            evidence_ref="bank/init_30k.txt",
+                            cashflow_coverage_verified=True,
+                            cashflow_coverage_evidence_ref="bank/cov_saas.txt",
+                        )
+                        st3 = wd._reconcile_shark_account_state(
+                            ledger_acc_id="saas_99",
+                            live_closed_trades=[],
+                            futures_balance_inr=70000.0,
+                            funding_balance_inr=0.0,
+                            unrealized_pnl_inr=0.0,
+                            usd_inr_rate=102.0,
+                            live_transactions=tx_b2,
+                        )
+                        self.assertIsNone(st3["unrecorded_cashflow_notice"])
+                        self.assertAlmostEqual(st3["net_profit_above_capital_inr"], 0.0, places=2)
             finally:
                 sdb._saas_db_singleton = orig_singleton
 
@@ -7089,7 +7163,27 @@ class TestAnujManualCloseMirror(unittest.IsolatedAsyncioTestCase):
                     return acc
 
                 with patch.dict(os.environ, {"SAAS_WEB_ONLY": "false"}):
-                    # 1. Positive case: Anuj manually closes CLUSDT SHORT (Android MARKET close) -> Main closes too!
+                    # 0. Default OFF (User Directive): Anuj manual close MUST NOT monitor or close Main_Account
+                    acc_m0 = _make_acc("Main_Account", True)
+                    acc_m0._known_live_positions = {"CLUSDT": {"positionId": "pm_cl0", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32}}
+                    acc_m0.get_open_positions = AsyncMock(return_value=[{"positionId": "pm_cl0", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32, "markPrice": 75.80}])
+                    acc_m0.get_open_orders = AsyncMock(return_value=[])
+                    acc_m0.close_position_market = AsyncMock(return_value=True)
+
+                    acc_a0 = _make_acc("Anuj Sharma", False)
+                    acc_a0._known_live_positions = {"CLUSDT": {"positionId": "pa_cl0", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 2.5, "entryPrice": 76.32}}
+                    acc_a0.get_open_positions = AsyncMock(return_value=[])
+                    acc_a0.shark_get = AsyncMock(return_value=(200, [{"id": "man_cl_0", "symbol": "CLUSDT", "side": "BUY", "type": "MARKET", "status": "FILLED", "deviceType": "ANDROID"}]))
+                    me0 = _make_coord(acc_m0, acc_a0)
+                    os.environ.pop("MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN", None)
+                    with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32}), \
+                         patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=75.80)):
+                        await me0.sync_and_manage_live_orders(MagicMock())
+                    self.assertFalse(acc_a0._monitor_manual_close)
+                    acc_m0.close_position_market.assert_not_awaited()
+
+                with patch.dict(os.environ, {"SAAS_WEB_ONLY": "false", "MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN": "true"}):
+                    # 1. Explicit opt-in: Anuj manually closes CLUSDT SHORT (Android MARKET close) -> Main closes too!
                     acc_m1 = _make_acc("Main_Account", True)
                     acc_m1._known_live_positions = {"CLUSDT": {"positionId": "pm_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32}}
                     acc_m1.get_open_positions = AsyncMock(return_value=[{"positionId": "pm_cl", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 3.4, "entryPrice": 76.32, "markPrice": 75.80}])

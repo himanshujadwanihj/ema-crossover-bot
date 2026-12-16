@@ -657,7 +657,7 @@ class SharkExchangeExecutor:
         self._bot_closed_pos_ids = set()  # positionIds intentionally closed via close_position_market
         self._bot_closed_order_ids = set()  # orderIds/clientOrderIds created by close_position_market
         self._bot_closed_symbols_ts = {}  # clean_sym -> epoch ts of last bot-initiated market close
-        self._monitor_manual_close = False  # True on partner source account (Anuj) for 1-way mirror to Main
+        self._monitor_manual_close = False  # Disabled by default; only enabled when MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN=true
         self._pending_manual_close_events = []  # confirmed manual closes queued for MultiAccountExecutor mirror
         self._manual_close_probe_queue = {}  # clean_sym -> probe state for brief Shark order-history sync lag
         self._consumed_manual_exit_order_ids = set()  # exit order IDs already processed as manual closes
@@ -5687,12 +5687,12 @@ class MultiAccountExecutor:
         self._configure_manual_close_monitors(self.accounts)
 
     def _resolve_manual_close_mirror_pairs(self, configured_accs: list[SharkExchangeExecutor]) -> tuple[SharkExchangeExecutor | None, list[SharkExchangeExecutor]]:
-        """Resolves one-way mirror rule: partner (Anuj) manual closes mirror onto Main_Account only."""
+        """Resolves optional manual-close mirror pairs (disabled by default)."""
         if len(configured_accs) < 2:
             return None, []
         if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes"):
             return None, []
-        if os.getenv("MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN", "true").strip().lower() not in ("1", "true", "yes"):
+        if os.getenv("MIRROR_ANUJ_MANUAL_CLOSE_TO_MAIN", "false").strip().lower() not in ("1", "true", "yes"):
             return None, []
         all_accs = [a for a in (self.__dict__.get("accounts") or configured_accs) if a.is_configured()]
         if len(all_accs) < 2:
@@ -5718,7 +5718,15 @@ class MultiAccountExecutor:
         _, sources = self._resolve_manual_close_mirror_pairs(configured_accs)
         source_ids = {id(s) for s in sources}
         for acc in configured_accs:
-            acc._monitor_manual_close = (id(acc) in source_ids)
+            enabled = (id(acc) in source_ids)
+            acc._monitor_manual_close = enabled
+            if not enabled:
+                q = acc.__dict__.get("_manual_close_probe_queue")
+                if isinstance(q, dict):
+                    q.clear()
+                evs = acc.__dict__.get("_pending_manual_close_events")
+                if isinstance(evs, list):
+                    evs.clear()
 
     async def _process_mirrored_manual_closes(
         self,

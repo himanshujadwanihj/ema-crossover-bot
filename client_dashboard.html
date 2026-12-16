@@ -1094,10 +1094,13 @@
     configureHostLinks();
     fetchDashboardData(false);
 
-    // Auto-refresh continuously every 8 seconds
+    // Auto-refresh continuously every 2 seconds when visible
     setInterval(() => {
-      fetchDashboardData(false);
-    }, 8000);
+      if (!document.hidden) fetchDashboardData(false);
+    }, 2000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) fetchDashboardData(false);
+    });
   </script>
 </body>
 </html>

@@ -32,6 +32,7 @@ class SignalFanoutWorker:
         self._payment_task: Optional[asyncio.Task] = None
         self._shield_task: Optional[asyncio.Task] = None
         self._onboarding_task: Optional[asyncio.Task] = None
+        self._ledger_sync_task: Optional[asyncio.Task] = None
         self._max_queue_size = max_queue_size
         self._running = False
         self._processed_batches = 0
@@ -58,16 +59,34 @@ class SignalFanoutWorker:
         if enable_shield and (self._onboarding_task is None or self._onboarding_task.done()):
             self._onboarding_task = asyncio.create_task(self._onboarding_reminder_loop())
             logger.info("🔔 SaaS Onboarding Reminder Watcher started.")
+        if self._ledger_sync_task is None or self._ledger_sync_task.done():
+            self._ledger_sync_task = asyncio.create_task(self._ledger_sync_loop(session))
+            logger.info("📒 SaaS Continuous Shark Ledger & Transaction Sync Watcher started.")
 
     async def stop(self) -> None:
         self._running = False
-        for t in (self._task, self._expiry_task, self._payment_task, self._shield_task, self._onboarding_task):
+        for t in (self._task, self._expiry_task, self._payment_task, self._shield_task, self._onboarding_task, self._ledger_sync_task):
             if t and not t.done():
                 t.cancel()
                 try:
                     await t
                 except asyncio.CancelledError:
                     pass
+
+    async def _ledger_sync_loop(self, session: aiohttp.ClientSession) -> None:
+        """Continuously archives Shark transactions & closed trades and detects unlogged deposits/cashflows 24/7."""
+        interval = max(2.0, float(os.getenv("SHARK_LEDGER_SYNC_INTERVAL_SECONDS", "5.0")))
+        tick = 0
+        while self._running:
+            try:
+                from web_dashboard import sync_all_ledgers_background_once
+                await sync_all_ledgers_background_once(session, poll_closed=(tick % 4 == 0))
+                tick += 1
+            except asyncio.CancelledError:
+                break
+            except Exception as e_ls:
+                logger.warning(f"SaaS background ledger sync error: {e_ls}")
+            await asyncio.sleep(interval)
 
     async def _saas_shield_loop(self, session: aiohttp.ClientSession) -> None:
         """Runs SL/TP trailing, Auto-BE, bracket heal, and 30m sweeper for DB SaaS customer bots in SAAS_WEB_ONLY mode."""

@@ -24,8 +24,22 @@ logger = logging.getLogger("web_dashboard")
 _worker_proxy_cache = {}
 _last_real_stats_cache = {}
 _closed_history_coverage = {}
+_tx_pagination_cache = {}
 _live_px_cache = {}
 _live_px_inflight = {}
+_ledger_file_lock = threading.RLock()
+_account_sync_locks = {}
+_EXPLICIT_CASHFLOW_TX_TYPES = ("DEPOSIT", "WITHDRAW", "WITHDRAWAL", "BANK_DEPOSIT", "BANK_WITHDRAWAL")
+_MAX_SEEN_TX_IDS = 1500
+_MAX_RECENT_TX_ROWS = 100
+
+
+def _get_account_sync_lock(ledger_acc_id: str) -> asyncio.Lock:
+    lock = _account_sync_locks.get(str(ledger_acc_id))
+    if lock is None:
+        lock = asyncio.Lock()
+        _account_sync_locks[str(ledger_acc_id)] = lock
+    return lock
 
 # User-confirmed accounting baseline: include the full live-start calendar date.
 BOT_LIVE_START_IST = datetime.fromisoformat("2026-11-14T00:00:00+05:30")
@@ -84,7 +98,7 @@ async def _fetch_worker_live_stats_async(
     cache_key = f"{acc_str or '1'}:{scope_tag}"
     now_t = time.time()
     cached_entry = _worker_proxy_cache.get(cache_key)
-    if cached_entry and (now_t - cached_entry[0]) < 25.0:
+    if cached_entry and (now_t - cached_entry[0]) < 2.0:
         return cached_entry[1], 200
 
     params = {}
@@ -374,6 +388,8 @@ def calibrate_account_ledger(
         rec["cashflow_coverage_evidence_sha256"] = digest
         _register_private_evidence(ref, digest, "cash-flow coverage evidence", f"Complete cash-flow coverage assertion for account {ledger_acc_id}")
 
+    rec.pop("pending_cashflow_candidate", None)
+    rec.pop("unrecorded_cashflow_notice", None)
     if not _save_accounting_ledger(ledger):
         raise OSError("Could not save the evidence-backed ledger; no update was confirmed.")
     _last_real_stats_cache.clear()
@@ -435,6 +451,171 @@ def _parse_cashflow_event_timestamp(event: dict):
         return None
 
 
+def _tx_dedup_id(tx: dict) -> str:
+    raw_id = tx.get("id") if tx.get("id") is not None else tx.get("transactionId")
+    if raw_id is not None and str(raw_id).strip() != "":
+        return str(raw_id).strip()
+    return (
+        f"{tx.get('tradeId') or ''}|{tx.get('type') or tx.get('transactionType') or ''}|"
+        f"{tx.get('time') or tx.get('createdAt') or ''}|{round(float(tx.get('amount') or 0.0), 4)}|{tx.get('symbol') or ''}"
+    )
+
+
+def _ingest_live_transactions_saas(rec: dict, live_transactions: list | None) -> tuple[bool, float | None, bool, bool]:
+    """Continuously archives Shark transaction-history rows past the 100-item API cap without mutating evidence-backed cashflows."""
+    if not isinstance(live_transactions, list):
+        return False, None, False, False
+
+    seen_list = [str(x) for x in (rec.get("seen_tx_ids") or []) if str(x).strip()]
+    seen_set = set(seen_list)
+    summary = rec.setdefault("archived_tx_summary", {
+        "realized_pnl_inr": 0.0,
+        "commission_inr": 0.0,
+        "gst_inr": 0.0,
+        "funding_fee_inr": 0.0,
+        "other_inr": 0.0,
+        "total_tx_count": 0,
+        "latest_tx_time": "",
+        "latest_tx_id": "",
+    })
+    recent_txs = list(rec.get("recent_transactions") or [])
+    valid_rows = [tx for tx in live_transactions if isinstance(tx, dict)]
+    valid_rows.sort(key=lambda tx: (str(tx.get("time") or tx.get("createdAt") or ""), _tx_dedup_id(tx)))
+
+    unseen_rows = []
+    for tx in valid_rows:
+        tx_id = _tx_dedup_id(tx)
+        if tx_id not in seen_set:
+            seen_set.add(tx_id)
+            seen_list.append(tx_id)
+            unseen_rows.append(tx)
+
+    was_initialized = bool(rec.get("tx_sync_initialized"))
+    had_prior_snapshot = rec.get("last_futures_inr") is not None
+    dirty = False
+    has_realized = False
+    if unseen_rows:
+        for tx in unseen_rows:
+            tx_id = _tx_dedup_id(tx)
+            tx_type = str(tx.get("type") or tx.get("transactionType") or "").strip().upper()
+            try:
+                amt = float(tx.get("amount") or 0.0)
+            except (ValueError, TypeError):
+                amt = 0.0
+            tx_t = str(tx.get("time") or tx.get("createdAt") or "")
+            summary["total_tx_count"] = int(summary.get("total_tx_count") or 0) + 1
+            if tx_type == "REALIZED_PNL":
+                summary["realized_pnl_inr"] = round(float(summary.get("realized_pnl_inr") or 0.0) + amt, 2)
+                has_realized = True
+            elif tx_type == "COMMISSION":
+                summary["commission_inr"] = round(float(summary.get("commission_inr") or 0.0) + amt, 2)
+            elif tx_type == "GST_ON_COMMISSION":
+                summary["gst_inr"] = round(float(summary.get("gst_inr") or 0.0) + amt, 2)
+            elif tx_type == "FUNDING_FEE":
+                summary["funding_fee_inr"] = round(float(summary.get("funding_fee_inr") or 0.0) + amt, 2)
+            elif not any(k in tx_type for k in _EXPLICIT_CASHFLOW_TX_TYPES):
+                summary["other_inr"] = round(float(summary.get("other_inr") or 0.0) + amt, 2)
+            if tx_t and tx_t >= str(summary.get("latest_tx_time") or ""):
+                summary["latest_tx_time"] = tx_t
+                summary["latest_tx_id"] = tx_id
+            recent_txs.append({
+                "id": tx_id,
+                "trade_id": tx.get("tradeId"),
+                "symbol": str(tx.get("symbol") or "").upper(),
+                "type": tx_type,
+                "amount": round(amt, 4),
+                "asset": str(tx.get("asset") or "INR"),
+                "time": tx_t,
+                "time_ist": _format_ts_ist(tx_t),
+            })
+        rec["seen_tx_ids"] = seen_list[-_MAX_SEEN_TX_IDS:]
+        rec["recent_transactions"] = recent_txs[-_MAX_RECENT_TX_ROWS:]
+        dirty = True
+
+    if not was_initialized:
+        rec["tx_sync_initialized"] = True
+        rec.setdefault("seen_tx_ids", seen_list[-_MAX_SEEN_TX_IDS:])
+        dirty = True
+        if had_prior_snapshot:
+            return True, None, False, has_realized
+        return True, 0.0, True, has_realized
+
+    trading_delta = sum(
+        float(tx.get("amount") or 0.0)
+        for tx in unseen_rows
+        if not any(k in str(tx.get("type") or tx.get("transactionType") or "").strip().upper() for k in _EXPLICIT_CASHFLOW_TX_TYPES)
+    )
+    return dirty, round(trading_delta, 4), True, has_realized
+
+
+def _track_unrecorded_cashflow_notice(
+    rec: dict,
+    eff_futures: float | None,
+    eff_funding: float | None,
+    tx_trading_delta: float | None,
+    exact_tx_active: bool,
+) -> bool:
+    """Detects unexplained external deposits or withdrawals to prompt evidence logging without fabricating ROI."""
+    if eff_futures is None or eff_funding is None:
+        return False
+    dirty = False
+    curr_total = round(float(eff_futures) + float(eff_funding), 2)
+    prev_fut = rec.get("last_futures_inr")
+    prev_fund = rec.get("last_funding_inr")
+    advance = True
+
+    if exact_tx_active and tx_trading_delta is not None and prev_fut is not None and prev_fund is not None:
+        prev_total = float(prev_fut) + float(prev_fund)
+        now_ts = time.time()
+        thresh = 100.0
+        cand = rec.get("pending_cashflow_candidate")
+        if isinstance(cand, dict):
+            cand["tx_acc"] = float(cand.get("tx_acc", 0.0)) + float(tx_trading_delta)
+            net_diff = round(curr_total - (float(cand["prev_total"]) + float(cand["tx_acc"])), 2)
+            elapsed = now_ts - float(cand.get("detected_at", now_ts))
+            if abs(net_diff) < thresh:
+                rec.pop("pending_cashflow_candidate", None)
+                dirty = True
+            elif elapsed < 5.0:
+                advance = False
+                dirty = True
+            else:
+                kind = "EXTERNAL_DEPOSIT" if net_diff > 0 else "BANK_WITHDRAWAL"
+                rec["unrecorded_cashflow_notice"] = {
+                    "kind": kind,
+                    "amount_inr": round(abs(net_diff), 2),
+                    "detected_at": datetime.now(timezone.utc).isoformat(),
+                    "message": (
+                        f"Detected +₹{abs(net_diff):,.2f} wallet deposit on Shark not yet logged in Cash-Flow Ledger. "
+                        f"Log it via '+ Log Cash Flow' so it is not confused with trading profit."
+                        if net_diff > 0
+                        else f"Detected -₹{abs(net_diff):,.2f} wallet withdrawal on Shark not yet logged in Cash-Flow Ledger."
+                    ),
+                }
+                rec.pop("pending_cashflow_candidate", None)
+                dirty = True
+        else:
+            net_diff = round(curr_total - (prev_total + float(tx_trading_delta)), 2)
+            if abs(net_diff) >= thresh:
+                rec["pending_cashflow_candidate"] = {
+                    "prev_total": round(prev_total, 2),
+                    "tx_acc": round(float(tx_trading_delta), 4),
+                    "detected_at": now_ts,
+                }
+                advance = False
+                dirty = True
+
+    if advance:
+        if rec.get("last_futures_inr") is None or abs(float(rec["last_futures_inr"]) - float(eff_futures)) >= 0.01:
+            rec["last_futures_inr"] = round(float(eff_futures), 2)
+            dirty = True
+        if rec.get("last_funding_inr") is None or abs(float(rec["last_funding_inr"]) - float(eff_funding)) >= 0.01:
+            rec["last_funding_inr"] = round(float(eff_funding), 2)
+            dirty = True
+        rec["last_snapshot_at"] = datetime.now(timezone.utc).isoformat()
+    return dirty
+
+
 def _reconcile_shark_account_state(
     ledger_acc_id: str,
     live_closed_trades: list,
@@ -446,41 +627,57 @@ def _reconcile_shark_account_state(
     funding_api_ok: bool = True,
     fees_paid_inr: float = None,
     bot_start_utc: datetime = None,
+    live_transactions: list = None,
 ) -> dict:
-    """Merge exchange position records; never infer bank cash flows from wallet deltas."""
-    ledger = _load_accounting_ledger()
-    accounts_map = ledger.setdefault("accounts", {})
-    rec = accounts_map.get(ledger_acc_id)
-    if not isinstance(rec, dict):
-        rec = {
-            "initial_capital_inr": None,
-            "initial_capital_evidence_ref": None,
-            "cashflow_coverage_verified": False,
-            "cashflow_coverage_evidence_ref": None,
-            "cashflow_events": [],
-            "closed_trades": {},
-        }
-        accounts_map[ledger_acc_id] = rec
+    """Merge exchange position records & transaction history; never infer bank cash flows from wallet deltas."""
+    with _ledger_file_lock:
+        ledger = _load_accounting_ledger()
+        accounts_map = ledger.setdefault("accounts", {})
+        rec = accounts_map.get(ledger_acc_id)
+        if not isinstance(rec, dict):
+            rec = {
+                "initial_capital_inr": None,
+                "initial_capital_evidence_ref": None,
+                "cashflow_coverage_verified": False,
+                "cashflow_coverage_evidence_ref": None,
+                "cashflow_events": [],
+                "closed_trades": {},
+            }
+            accounts_map[ledger_acc_id] = rec
 
-    dirty = False
-    stored_trades = rec.setdefault("closed_trades", {})
-    for trade in live_closed_trades:
-        position_id = str(trade.get("position_id") or "").strip()
-        if not position_id:
-            continue
-        trade = dict(trade)
-        trade["source"] = "Shark Exchange GET /v1/positions/CLOSED"
-        trade["evidence_id"] = f"shark-position:{position_id}"
-        key = f"position:{position_id}"
-        old = stored_trades.get(key)
-        if old != trade:
-            stored_trades[key] = trade
+        dirty = False
+        tx_dirty, tx_trading_delta, exact_tx_active, _ = _ingest_live_transactions_saas(rec, live_transactions)
+        if tx_dirty:
             dirty = True
 
-    # Older seed-based rows have no exchange position id and are excluded below.
-    # Keep them in the JSON for traceability, but do not include them in any metric.
-    if dirty:
-        _save_accounting_ledger(ledger)
+        stored_trades = rec.setdefault("closed_trades", {})
+        for trade in live_closed_trades:
+            position_id = str(trade.get("position_id") or "").strip()
+            if not position_id:
+                continue
+            trade = dict(trade)
+            trade["source"] = "Shark Exchange GET /v1/positions/CLOSED"
+            trade["evidence_id"] = f"shark-position:{position_id}"
+            key = f"position:{position_id}"
+            old = stored_trades.get(key)
+            if old != trade:
+                stored_trades[key] = trade
+                dirty = True
+
+        eff_futures = float(futures_balance_inr)
+        if not wallet_api_ok:
+            eff_futures = None
+        eff_funding = float(funding_balance_inr)
+        if not funding_api_ok:
+            eff_funding = None
+
+        if _track_unrecorded_cashflow_notice(rec, eff_futures, eff_funding, tx_trading_delta, exact_tx_active):
+            dirty = True
+
+        # Older seed-based rows have no exchange position id and are excluded below.
+        # Keep them in the JSON for traceability, but do not include them in any metric.
+        if dirty:
+            _save_accounting_ledger(ledger)
 
     all_trades = sorted(
         [
@@ -502,12 +699,6 @@ def _reconcile_shark_account_state(
     profit_factor = round(g_wins / g_losses, 2) if g_losses else (None if not g_wins else None)
     realized_trade_pnl = round(g_wins - g_losses + be_fric, 2)
 
-    eff_futures = float(futures_balance_inr)
-    if not wallet_api_ok:
-        eff_futures = None
-    eff_funding = float(funding_balance_inr)
-    if not funding_api_ok:
-        eff_funding = None
     live_equity = (
         round(eff_futures + eff_funding + float(unrealized_pnl_inr), 2)
         if eff_futures is not None and eff_funding is not None else None
@@ -586,6 +777,7 @@ def _reconcile_shark_account_state(
     else:
         max_drawdown_inr = None
 
+    tx_summary = dict(rec.get("archived_tx_summary") or {})
     return {
         "initial_capital_inr": initial_cap,
         "capital_evidence_ref": capital_ref or None,
@@ -603,6 +795,10 @@ def _reconcile_shark_account_state(
         "net_profit_above_capital_usd": round(net_profit / usd_inr_rate, 2) if net_profit is not None and usd_inr_rate else None,
         "roi_pct": roi_pct,
         "withdrawal_events": cashflow_events[-10:][::-1] if cashflow_verified else [],
+        "unrecorded_cashflow_notice": rec.get("unrecorded_cashflow_notice"),
+        "archived_tx_count": int(tx_summary.get("total_tx_count") or 0),
+        "archived_tx_summary": tx_summary,
+        "recent_transactions": list(rec.get("recent_transactions") or [])[-25:][::-1],
         "wins": wins,
         "losses": losses,
         "breakevens": bes,
@@ -626,6 +822,138 @@ def _reconcile_shark_account_state(
         "equity_curve": equity_curve if drawdown_complete else [],
         "all_trades": all_trades,
     }
+
+
+def _extract_tx_time_ms(tx: dict) -> int:
+    raw = tx.get("time") or tx.get("createdAt")
+    if raw is None:
+        return 0
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        return int(v * 1000) if v < 1e11 else int(v)
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+async def _fetch_transaction_history_with_catchup_async(target_acc, session, seen_tx_ids: set = None) -> tuple:
+    """Fetches /v1/user-data/transaction-history and steps backward via endTimestamp if >100 unseen rows occurred."""
+    st_tx, raw_tx = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
+    if st_tx != 200 or not isinstance(raw_tx, list):
+        return st_tx, []
+    combined = list(raw_tx)
+    seen_local = {_tx_dedup_id(tx) for tx in combined if isinstance(tx, dict)}
+    prior_seen = seen_tx_ids or set()
+    acc_cache_k = str(getattr(target_acc, "account_id", None) or getattr(target_acc, "name", "primary"))
+    if (
+        prior_seen
+        and len(raw_tx) >= 95
+        and _tx_pagination_cache.get(acc_cache_k, True)
+        and not any(_tx_dedup_id(tx) in prior_seen for tx in raw_tx if isinstance(tx, dict))
+    ):
+        cursor_rows = raw_tx
+        got_older = False
+        for _ in range(4):
+            oldest_ms = min((_extract_tx_time_ms(tx) for tx in cursor_rows if isinstance(tx, dict)), default=0)
+            if oldest_ms <= 0:
+                break
+            st_p, p_rows = await target_acc.shark_get(
+                session,
+                "/v1/user-data/transaction-history",
+                {"endTimestamp": str(oldest_ms - 1), "sortOrder": "desc"},
+            )
+            if st_p != 200 or not isinstance(p_rows, list) or not p_rows:
+                break
+            added = 0
+            hit_known = False
+            for tx in p_rows:
+                if not isinstance(tx, dict):
+                    continue
+                tk = _tx_dedup_id(tx)
+                if tk in prior_seen:
+                    hit_known = True
+                if tk not in seen_local:
+                    seen_local.add(tk)
+                    combined.append(tx)
+                    added += 1
+            if added == 0:
+                break
+            got_older = True
+            if hit_known or len(p_rows) < 95:
+                break
+            cursor_rows = p_rows
+        if not got_older:
+            _tx_pagination_cache[acc_cache_k] = False
+    return st_tx, combined
+
+
+async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll_closed: bool = True):
+    """Archives one account's wallets, transaction-history, and closed positions continuously under lock."""
+    if not target_acc or not target_acc.is_configured():
+        return None
+    ledger_acc_id = _resolve_ledger_account_id(target_acc, executor_ref)
+    async with _get_account_sync_lock(ledger_acc_id):
+        with _ledger_file_lock:
+            ledger_pre = _load_accounting_ledger()
+            rec_pre = (ledger_pre.get("accounts") or {}).get(ledger_acc_id) or {}
+            prior_seen = set(str(x) for x in (rec_pre.get("seen_tx_ids") or []))
+
+        wallet_info, (st_tx, tx_rows) = await asyncio.gather(
+            _fetch_wallet_and_funding_async(target_acc, session),
+            _fetch_transaction_history_with_catchup_async(target_acc, session, prior_seen),
+        )
+        live_txs = tx_rows if (st_tx == 200 and isinstance(tx_rows, list)) else None
+        has_unseen_realized = bool(
+            live_txs
+            and prior_seen
+            and any(
+                isinstance(tx, dict)
+                and _tx_dedup_id(tx) not in prior_seen
+                and str(tx.get("type") or tx.get("transactionType") or "").strip().upper() == "REALIZED_PNL"
+                for tx in live_txs
+            )
+        )
+        formatted_closed = []
+        if poll_closed or has_unseen_realized or not rec_pre.get("closed_trades"):
+            st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(target_acc, session)
+            formatted_closed, _, _ = _format_closed_trades_from_raw(
+                target_acc, st_cl, closed_raw, executor_ref.usd_inr_rate
+            )
+
+        return _reconcile_shark_account_state(
+            ledger_acc_id=ledger_acc_id,
+            live_closed_trades=formatted_closed,
+            futures_balance_inr=wallet_info["raw_total"],
+            funding_balance_inr=wallet_info["funding_balance"],
+            unrealized_pnl_inr=0.0,
+            usd_inr_rate=executor_ref.usd_inr_rate,
+            wallet_api_ok=wallet_info["wallet_api_ok"],
+            funding_api_ok=wallet_info["funding_api_ok"],
+            bot_start_utc=_bot_live_start_for_account(target_acc),
+            live_transactions=live_txs,
+        )
+
+
+async def sync_all_ledgers_background_once(session, poll_closed: bool = True) -> list:
+    """Runs one background reconciliation pass across configured Shark accounts."""
+    from executor import executor
+    if not executor.is_configured():
+        return []
+    is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+    accs = [
+        a for a in executor.accounts
+        if a.is_configured() and (not is_saas_web or getattr(a, "user_id", None) is not None or getattr(a, "account_id", None) is not None)
+    ]
+    if not accs:
+        return []
+    return list(await asyncio.gather(
+        *[sync_account_ledger_once_async(acc, session, executor, poll_closed=poll_closed) for acc in accs],
+        return_exceptions=True,
+    ))
 
 
 def _event_evidence_matches(event: dict) -> bool:
@@ -946,171 +1274,179 @@ async def get_real_live_dashboard_payload_async(
 
     if isinstance(_last_real_stats_cache, dict) and acc_key in _last_real_stats_cache:
         cached_t, cached_payload = _last_real_stats_cache[acc_key]
-        if now_t - cached_t < 8.0:
+        if now_t - cached_t < 1.5:
             return cached_payload
 
     try:
         now_utc = datetime.now(timezone.utc)
         ist_tz = zoneinfo.ZoneInfo("Asia/Kolkata")
         now_ist = now_utc.astimezone(ist_tz)
+        ledger_acc_id = _resolve_ledger_account_id(target_acc, executor)
 
-        wallet_info = await _fetch_wallet_and_funding_async(target_acc, session)
-        st = wallet_info["st"]
-        raw_total = wallet_info["raw_total"]
-        raw_avail = wallet_info["raw_avail"]
-        raw_locked = wallet_info["raw_locked"]
-        wallet_api_ok = wallet_info["wallet_api_ok"]
-        funding_balance = wallet_info["funding_balance"]
-        funding_api_ok = wallet_info["funding_api_ok"]
+        async with _get_account_sync_lock(ledger_acc_id):
+            with _ledger_file_lock:
+                ledger_pre = _load_accounting_ledger()
+                rec_pre = (ledger_pre.get("accounts") or {}).get(ledger_acc_id) or {}
+                prior_seen = set(str(x) for x in (rec_pre.get("seen_tx_ids") or []))
 
-        # Fetch trade history for exact genuine broker fees
-        st_th, trade_hist = await target_acc.shark_get(session, "/v1/user-data/trade-history")
-        total_fees_inr = round(sum(float(t.get("feeInMarginAsset") or 0.0) for t in trade_hist), 2) if (st_th == 200 and isinstance(trade_hist, list)) else 0.0
+            wallet_info, (st_th, trade_hist), positions, all_orders, (st_tx, tx_rows), (st_cl, closed_raw) = await asyncio.gather(
+                _fetch_wallet_and_funding_async(target_acc, session),
+                target_acc.shark_get(session, "/v1/user-data/trade-history"),
+                target_acc.get_open_positions(session),
+                target_acc.get_open_orders(session),
+                _fetch_transaction_history_with_catchup_async(target_acc, session, prior_seen),
+                _fetch_closed_positions_with_pagination_async(target_acc, session),
+            )
+            st = wallet_info["st"]
+            raw_total = wallet_info["raw_total"]
+            raw_avail = wallet_info["raw_avail"]
+            raw_locked = wallet_info["raw_locked"]
+            wallet_api_ok = wallet_info["wallet_api_ok"]
+            funding_balance = wallet_info["funding_balance"]
+            funding_api_ok = wallet_info["funding_api_ok"]
+            total_fees_inr = round(sum(float(t.get("feeInMarginAsset") or 0.0) for t in trade_hist), 2) if (st_th == 200 and isinstance(trade_hist, list)) else None
+            live_txs = tx_rows if (st_tx == 200 and isinstance(tx_rows, list)) else None
 
-        positions = await target_acc.get_open_positions(session)
-        all_orders = await target_acc.get_open_orders(session)
-        orders_by_sym = {}
-        for o in all_orders:
-            s_clean = target_acc.clean_sym(o)
-            orders_by_sym.setdefault(s_clean, []).append(o)
+            orders_by_sym = {}
+            for o in all_orders:
+                s_clean = target_acc.clean_sym(o)
+                orders_by_sym.setdefault(s_clean, []).append(o)
 
-        formatted_active = []
-        total_live_unrealized_inr = 0.0
+            formatted_active = []
+            total_live_unrealized_inr = 0.0
 
-        for p in positions:
-            sym = target_acc.clean_sym(p)
-            pos_dir_raw = str(p.get("positionType") or p.get("positionSide") or p.get("side") or "").upper()
-            sig = "SELL" if pos_dir_raw in ("SHORT", "SELL") else "BUY"
-            # NOTE: On Shark Exchange, 'quantity' is the genuine coin/contract quantity (e.g. 0.5 TAO, 98 XRP).
-            # 'positionAmount' and 'positionSize' represent the notional USDT value (~$94 USDT).
-            # Always prioritize 'quantity' first to avoid multiplying price diff by notional USDT!
-            qty = abs(float(p.get("quantity") or p.get("positionAmount") or p.get("size") or 0))
-            pos_size = float(p.get("positionSize") or 0)
+            for p in positions:
+                sym = target_acc.clean_sym(p)
+                pos_dir_raw = str(p.get("positionType") or p.get("positionSide") or p.get("side") or "").upper()
+                sig = "SELL" if pos_dir_raw in ("SHORT", "SELL") else "BUY"
+                # NOTE: On Shark Exchange, 'quantity' is the genuine coin/contract quantity (e.g. 0.5 TAO, 98 XRP).
+                # 'positionAmount' and 'positionSize' represent the notional USDT value (~$94 USDT).
+                # Always prioritize 'quantity' first to avoid multiplying price diff by notional USDT!
+                qty = abs(float(p.get("quantity") or p.get("positionAmount") or p.get("size") or 0))
+                pos_size = float(p.get("positionSize") or 0)
 
-            # Determine Entry Price accurately (fallback to positionSize / qty or state)
-            entry_p = float(p.get("entryPrice") or p.get("avgPrice") or 0)
-            if entry_p <= 0 and pos_size > 0 and qty > 0:
-                entry_p = round(pos_size / qty, 6)
+                # Determine Entry Price accurately (fallback to positionSize / qty or state)
+                entry_p = float(p.get("entryPrice") or p.get("avgPrice") or 0)
+                if entry_p <= 0 and pos_size > 0 and qty > 0:
+                    entry_p = round(pos_size / qty, 6)
 
-            st_sym = target_acc._load_account_symbol_state(sym) if hasattr(target_acc, "_load_account_symbol_state") else {}
-            if not st_sym and target_acc == executor.primary and not target_acc_override:
-                from state import get_latest_symbol_state
-                st_sym = get_latest_symbol_state(sym)
-            if entry_p <= 0 and st_sym:
-                entry_p = float(st_sym.get("entry") or 0)
+                st_sym = target_acc._load_account_symbol_state(sym) if hasattr(target_acc, "_load_account_symbol_state") else {}
+                if not st_sym and target_acc == executor.primary and not target_acc_override:
+                    from state import get_latest_symbol_state
+                    st_sym = get_latest_symbol_state(sym)
+                if entry_p <= 0 and st_sym:
+                    entry_p = float(st_sym.get("entry") or 0)
 
-            sl_p = float(st_sym.get("cur_sl") or st_sym.get("initial_sl") or 0)
-            tp1_p = float(st_sym.get("tp1") or 0)
-            tp2_p = float(st_sym.get("tp2") or st_sym.get("tp3") or 0)
+                sl_p = float(st_sym.get("cur_sl") or st_sym.get("initial_sl") or 0)
+                tp1_p = float(st_sym.get("tp1") or 0)
+                tp2_p = float(st_sym.get("tp2") or st_sym.get("tp3") or 0)
 
-            # Extract live SL and TPs directly from Exchange Orders
-            sym_orders = orders_by_sym.get(sym, [])
-            found_tps = []
-            for o_ord in sym_orders:
-                typ_up = str(o_ord.get("type") or "").upper()
-                if typ_up in ("STOP_MARKET", "STOP_LIMIT", "STOP") or o_ord.get("linkType") == "ORDER_SL" or o_ord.get("subType") == "STOP_LOSS":
-                    sl_ord_p = float(o_ord.get("stopLossPrice") or o_ord.get("price") or o_ord.get("triggerPrice") or 0)
-                    if sl_ord_p > 0:
-                        sl_p = sl_ord_p
-                elif typ_up == "LIMIT" and (o_ord.get("placeType") == "POSITION" or o_ord.get("linkType") == "ORDER_TP" or o_ord.get("reduceOnly")):
-                    tp_px = float(o_ord.get("price") or 0)
-                    if tp_px > 0:
-                        found_tps.append(tp_px)
+                # Extract live SL and TPs directly from Exchange Orders
+                sym_orders = orders_by_sym.get(sym, [])
+                found_tps = []
+                for o_ord in sym_orders:
+                    typ_up = str(o_ord.get("type") or "").upper()
+                    if typ_up in ("STOP_MARKET", "STOP_LIMIT", "STOP") or o_ord.get("linkType") == "ORDER_SL" or o_ord.get("subType") == "STOP_LOSS":
+                        sl_ord_p = float(o_ord.get("stopLossPrice") or o_ord.get("price") or o_ord.get("triggerPrice") or 0)
+                        if sl_ord_p > 0:
+                            sl_p = sl_ord_p
+                    elif typ_up == "LIMIT" and (o_ord.get("placeType") == "POSITION" or o_ord.get("linkType") == "ORDER_TP" or o_ord.get("reduceOnly")):
+                        tp_px = float(o_ord.get("price") or 0)
+                        if tp_px > 0:
+                            found_tps.append(tp_px)
 
-            if found_tps:
-                found_tps = sorted(found_tps)
+                if found_tps:
+                    found_tps = sorted(found_tps)
+                    if sig == "SELL":
+                        # For SHORT, target price is below entry
+                        tp1_p = found_tps[0] if len(found_tps) == 1 else found_tps[-1]
+                    else:
+                        # For LONG, target price is above entry
+                        tp1_p = found_tps[-1] if len(found_tps) == 1 else found_tps[0]
+
+                # Sub-second Real-Time Mark Price with Multi-Exchange Fallback
+                mark_p = await fetch_live_market_price(session, sym)
+                if mark_p <= 0:
+                    mark_p = float(p.get("markPrice") or p.get("lastPrice") or entry_p)
+
+                # Calculate Exact Real-Time Unrealized PnL (USD & INR)
                 if sig == "SELL":
-                    # For SHORT, target price is below entry
-                    tp1_p = found_tps[0] if len(found_tps) == 1 else found_tps[-1]
+                    # SHORT: Profit when price drops below entry
+                    pnl_usd = (entry_p - mark_p) * qty if entry_p > 0 else 0.0
+                    pnl_pct = (((entry_p - mark_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
                 else:
-                    # For LONG, target price is above entry
-                    tp1_p = found_tps[-1] if len(found_tps) == 1 else found_tps[0]
+                    # BUY: Profit when price rises above entry
+                    pnl_usd = (mark_p - entry_p) * qty if entry_p > 0 else 0.0
+                    pnl_pct = (((mark_p - entry_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
 
-            # Sub-second Real-Time Mark Price with Multi-Exchange Fallback
-            mark_p = await fetch_live_market_price(session, sym)
-            if mark_p <= 0:
-                mark_p = float(p.get("markPrice") or p.get("lastPrice") or entry_p)
+                upnl_inr = round(pnl_usd * executor.usd_inr_rate, 2)
+                total_live_unrealized_inr += upnl_inr
 
-            # Calculate Exact Real-Time Unrealized PnL (USD & INR)
-            if sig == "SELL":
-                # SHORT: Profit when price drops below entry
-                pnl_usd = (entry_p - mark_p) * qty if entry_p > 0 else 0.0
-                pnl_pct = (((entry_p - mark_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
-            else:
-                # BUY: Profit when price rises above entry
-                pnl_usd = (mark_p - entry_p) * qty if entry_p > 0 else 0.0
-                pnl_pct = (((mark_p - entry_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
-
-            upnl_inr = round(pnl_usd * executor.usd_inr_rate, 2)
-            total_live_unrealized_inr += upnl_inr
-
-            formatted_active.append({
-                "symbol": sym,
-                "signal": sig,
-                "quantity": qty,
-                "entry": entry_p,
-                "mark_price": mark_p,
-                "current_sl": sl_p,
-                "tp1": tp1_p,
-                "tp2": tp2_p,
-                "unrealized_pnl_usd": round(pnl_usd, 4),
-                "unrealized_pnl_inr": upnl_inr,
-                "pnl_pct": round(pnl_pct, 2),
-                "in_profit": upnl_inr > 0,
-                "filled_at": str(p.get("createdAt") or p.get("time") or now_utc.strftime("%H:%M:%S"))
-            })
-
-        formatted_resting = []
-        for o in all_orders:
-            if not o.get("reduceOnly") and o.get("placeType") != "POSITION":
-                sym = target_acc.clean_sym(o)
-                sig = str(o.get("side") or "BUY").upper()
-                px = float(o.get("price") or 0)
-                qty = float(o.get("orderAmount") or o.get("quantity") or o.get("origQty") or 0)
-                c_time = str(o.get("createdAt") or o.get("time") or "")
-                rem_m = 30
-                if c_time:
-                    try:
-                        c_dt = datetime.fromisoformat(c_time.replace("Z", "+00:00"))
-                        if c_dt.tzinfo is None: c_dt = c_dt.replace(tzinfo=timezone.utc)
-                        elapsed = int((now_utc - c_dt).total_seconds() / 60)
-                        rem_m = max(0, 30 - elapsed)
-                    except Exception:
-                        pass
-                formatted_resting.append({
+                formatted_active.append({
                     "symbol": sym,
                     "signal": sig,
-                    "entry": px,
                     "quantity": qty,
-                    "created_at": c_time,
-                    "minutes_remaining": rem_m
+                    "entry": entry_p,
+                    "mark_price": mark_p,
+                    "current_sl": sl_p,
+                    "tp1": tp1_p,
+                    "tp2": tp2_p,
+                    "unrealized_pnl_usd": round(pnl_usd, 4),
+                    "unrealized_pnl_inr": upnl_inr,
+                    "pnl_pct": round(pnl_pct, 2),
+                    "in_profit": upnl_inr > 0,
+                    "filled_at": str(p.get("createdAt") or p.get("time") or now_utc.strftime("%H:%M:%S"))
                 })
 
-        # Fetch genuine closed positions (with safe pagination check) & reconcile with persistent /data ledger
-        st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(target_acc, session)
-        formatted_closed, recent_window_closed_pnl, skipped_missing_pnl = _format_closed_trades_from_raw(
-            target_acc, st_cl, closed_raw, executor.usd_inr_rate
-        )
-        ledger_acc_id = _resolve_ledger_account_id(target_acc, executor)
-        cache_acc_key = f"{getattr(target_acc, 'user_id', 'env')}_{getattr(target_acc, 'account_id', '0')}_{getattr(target_acc, 'name', 'primary')}"
-        _closed_history_coverage[ledger_acc_id] = bool(
-            _closed_history_coverage.get(cache_acc_key, False)
-            and skipped_missing_pnl == 0
-            and len(formatted_closed) == len(closed_raw)
-            and all(_parse_exchange_timestamp(trade.get("closed_at")) is not None for trade in formatted_closed)
-        )
-        acc_summary = _reconcile_shark_account_state(
-            ledger_acc_id=ledger_acc_id,
-            live_closed_trades=formatted_closed,
-            futures_balance_inr=raw_total,
-            funding_balance_inr=funding_balance,
-            unrealized_pnl_inr=total_live_unrealized_inr,
-            usd_inr_rate=executor.usd_inr_rate,
-            wallet_api_ok=wallet_api_ok,
-            funding_api_ok=funding_api_ok,
-            fees_paid_inr=total_fees_inr,
-            bot_start_utc=_bot_live_start_for_account(target_acc),
-        )
+            formatted_resting = []
+            for o in all_orders:
+                if not o.get("reduceOnly") and o.get("placeType") != "POSITION":
+                    sym = target_acc.clean_sym(o)
+                    sig = str(o.get("side") or "BUY").upper()
+                    px = float(o.get("price") or 0)
+                    qty = float(o.get("orderAmount") or o.get("quantity") or o.get("origQty") or 0)
+                    c_time = str(o.get("createdAt") or o.get("time") or "")
+                    rem_m = 30
+                    if c_time:
+                        try:
+                            c_dt = datetime.fromisoformat(c_time.replace("Z", "+00:00"))
+                            if c_dt.tzinfo is None: c_dt = c_dt.replace(tzinfo=timezone.utc)
+                            elapsed = int((now_utc - c_dt).total_seconds() / 60)
+                            rem_m = max(0, 30 - elapsed)
+                        except Exception:
+                            pass
+                    formatted_resting.append({
+                        "symbol": sym,
+                        "signal": sig,
+                        "entry": px,
+                        "quantity": qty,
+                        "created_at": c_time,
+                        "minutes_remaining": rem_m
+                    })
+
+            formatted_closed, recent_window_closed_pnl, skipped_missing_pnl = _format_closed_trades_from_raw(
+                target_acc, st_cl, closed_raw, executor.usd_inr_rate
+            )
+            cache_acc_key = f"{getattr(target_acc, 'user_id', 'env')}_{getattr(target_acc, 'account_id', '0')}_{getattr(target_acc, 'name', 'primary')}"
+            _closed_history_coverage[ledger_acc_id] = bool(
+                _closed_history_coverage.get(cache_acc_key, False)
+                and skipped_missing_pnl == 0
+                and len(formatted_closed) == len(closed_raw)
+                and all(_parse_exchange_timestamp(trade.get("closed_at")) is not None for trade in formatted_closed)
+            )
+            acc_summary = _reconcile_shark_account_state(
+                ledger_acc_id=ledger_acc_id,
+                live_closed_trades=formatted_closed,
+                futures_balance_inr=raw_total,
+                funding_balance_inr=funding_balance,
+                unrealized_pnl_inr=total_live_unrealized_inr,
+                usd_inr_rate=executor.usd_inr_rate,
+                wallet_api_ok=wallet_api_ok,
+                funding_api_ok=funding_api_ok,
+                fees_paid_inr=total_fees_inr,
+                bot_start_utc=_bot_live_start_for_account(target_acc),
+                live_transactions=live_txs,
+            )
 
         initial_cap = acc_summary["initial_capital_inr"]
         eff_futures = acc_summary["futures_balance_inr"]
@@ -1172,6 +1508,8 @@ async def get_real_live_dashboard_payload_async(
                 "net_swept_to_bank_inr": bank_withdrawn,
                 "total_roi_trade_pct": roi_pct,
                 "fees_paid_inr": total_fees_inr,
+                "archived_tx_count": acc_summary.get("archived_tx_count", 0),
+                "unrecorded_cashflow_notice": acc_summary.get("unrecorded_cashflow_notice"),
                 "withdrawal_events": acc_summary["withdrawal_events"],
                 "withdrawal_note": "Only evidence-backed, dated cash-flow events are included.",
             },

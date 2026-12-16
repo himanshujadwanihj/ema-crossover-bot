@@ -1115,13 +1115,28 @@
       location.reload();
     }
 
+    let currentPortalTab = 'overview';
+    let portfolioAutoPollTimer = null;
+
     function showTab(name) {
+      currentPortalTab = name;
       document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
       document.getElementById('tab-' + name).classList.remove('hidden');
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
       if (name === 'admin') loadAdminOverview();
-      if (name === 'portfolio') loadLiveStats();
+      if (name === 'portfolio') {
+        loadLiveStats();
+        if (!portfolioAutoPollTimer) {
+          portfolioAutoPollTimer = setInterval(() => {
+            if (token && currentPortalTab === 'portfolio' && !document.hidden) loadLiveStats();
+          }, 3000);
+        }
+      }
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (token && currentPortalTab === 'portfolio' && !document.hidden) loadLiveStats();
+    });
 
     async function bootPortal() {
       let plansRes;
@@ -1595,8 +1610,13 @@
         return;
       }
       const isRealExchangeSnapshot = String(d.mode || '').toUpperCase().includes('REAL LIVE') && d.evidence?.status === 'archived';
-      if (isRealExchangeSnapshot) notice.classList.add('hidden');
-      else {
+      const unrecCf = (isRealExchangeSnapshot && d.wallet && d.wallet.unrecorded_cashflow_notice) ? d.wallet.unrecorded_cashflow_notice : null;
+      if (isRealExchangeSnapshot && unrecCf && unrecCf.message) {
+        notice.textContent = `⚠️ ${unrecCf.message}`;
+        notice.classList.remove('hidden');
+      } else if (isRealExchangeSnapshot) {
+        notice.classList.add('hidden');
+      } else {
         notice.textContent = `${d.mode || 'Verified live exchange data unavailable'} — financial account data is withheld until a timestamped live API snapshot is archived.`;
         notice.classList.remove('hidden');
       }
