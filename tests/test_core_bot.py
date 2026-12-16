@@ -3047,13 +3047,14 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
-    def _make_sample_trades(self, n_win, win_total, n_loss, loss_total, n_be, be_total, start_ts="2026-11-25T10:00:00Z"):
+    def _make_sample_trades(self, n_win, win_total, n_loss, loss_total, n_be, be_total, start_ts="2026-11-25T10:00:00Z", id_prefix="pos"):
         trades = []
         base_dt = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
         idx = 0
         for i in range(n_win):
             pnl = round(win_total / n_win, 4) if i < n_win - 1 else round(win_total - round(win_total / n_win, 4) * (n_win - 1), 4)
             trades.append({
+                "position_id": f"{id_prefix}_w_{i}",
                 "symbol": f"WIN{i}USDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)",
                 "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
                 "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
@@ -3062,6 +3063,7 @@ class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
         for i in range(n_loss):
             pnl = -round(loss_total / n_loss, 4) if i < n_loss - 1 else -round(loss_total - round(loss_total / n_loss, 4) * (n_loss - 1), 4)
             trades.append({
+                "position_id": f"{id_prefix}_l_{i}",
                 "symbol": f"LOSS{i}USDT", "signal": "SELL", "status": "STOP LOSS HIT",
                 "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
                 "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
@@ -3070,6 +3072,7 @@ class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
         for i in range(n_be):
             pnl = round(be_total / n_be, 4) if i < n_be - 1 else round(be_total - round(be_total / n_be, 4) * (n_be - 1), 4)
             trades.append({
+                "position_id": f"{id_prefix}_b_{i}",
                 "symbol": f"BE{i}USDT", "signal": "BUY", "status": "BREAKEVEN (CTC)",
                 "entry": 100.0, "quantity": 1.0, "pnl_inr": pnl, "pnl_usd": pnl / 92.0,
                 "closed_at": (base_dt + timedelta(hours=idx)).isoformat().replace("+00:00", "Z"),
@@ -3083,115 +3086,123 @@ class TestTransparentProfitLedgerReconciliation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_ledger = os.path.join(tmpdir, "shark_accounting_ledger.json")
-            with patch.object(wd, "LEDGER_FILE", temp_ledger):
-                # ── 1. Account 1 (Main_Account): Futures ₹48,830.94, Funding ₹0, Bank Withdrawn ₹5,365 ──
-                acc1_live = self._make_sample_trades(46, 7500.00, 43, 3940.00, 11, -15.92)
-                s1 = wd._reconcile_shark_account_state(
-                    ledger_acc_id="1",
-                    live_closed_trades=acc1_live,
-                    futures_balance_inr=48830.94,
-                    funding_balance_inr=0.0,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=True,
-                    funding_api_ok=True,
-                )
-                self.assertEqual(s1["initial_capital_inr"], 50000.0)
-                self.assertAlmostEqual(s1["capital_variance_inr"], -1169.06, places=2)
-                self.assertEqual(s1["bank_withdrawn_inr"], 5365.0)
-                self.assertAlmostEqual(s1["total_account_value_inr"], 54195.94, places=2)
-                self.assertAlmostEqual(s1["net_profit_above_capital_inr"], 4195.94, places=2)
-                self.assertAlmostEqual(s1["roi_pct"], 8.39, places=2)
-                self.assertEqual(s1["total_executed"], 208)
-                self.assertTrue(s1["pre_archive_included"])
-                self.assertAlmostEqual(s1["all_time_closed_pnl_inr"], 7575.90, places=2)
+            docs_dir = os.path.join(tmpdir, "supporting_documents")
+            os.makedirs(os.path.join(docs_dir, "bank"), exist_ok=True)
+            cap_doc = os.path.join(docs_dir, "bank", "init_cap.txt")
+            wd_doc = os.path.join(docs_dir, "bank", "wd_receipt.txt")
+            cov_doc = os.path.join(docs_dir, "bank", "coverage.txt")
+            for p, txt in ((cap_doc, "init 50000"), (wd_doc, "wd 5365"), (cov_doc, "full coverage")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(txt)
 
-                # ── 2. Account 2 (Anuj Sharma): strict isolation from Account 1 seeds ──
-                acc2_live = self._make_sample_trades(45, 5600.00, 43, 3330.00, 12, -22.74)
-                s2 = wd._reconcile_shark_account_state(
-                    ledger_acc_id="2",
-                    live_closed_trades=acc2_live,
-                    futures_balance_inr=49981.60,
-                    funding_balance_inr=1406.65,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=True,
-                    funding_api_ok=True,
-                )
-                self.assertEqual(s2["bank_withdrawn_inr"], 0.0)
-                self.assertAlmostEqual(s2["capital_variance_inr"], -18.40, places=2)
-                self.assertAlmostEqual(s2["net_profit_above_capital_inr"], 1388.25, places=2)
-                self.assertAlmostEqual(s2["roi_pct"], 2.78, places=2)
-                self.assertEqual(s2["total_executed"], 105)
-                self.assertFalse(s2["pre_archive_included"])
-                self.assertAlmostEqual(s2["all_time_closed_pnl_inr"], 2670.10, places=2)
+            orig_cov = dict(wd._closed_history_coverage)
+            try:
+                wd._closed_history_coverage.clear()
+                with patch.object(wd, "LEDGER_FILE", temp_ledger), \
+                     patch.object(wd, "SUPPORTING_DOCS_DIR", docs_dir):
+                    # ── 1. Fail-closed when unverified / rows lack position_id ──
+                    unverified_trade = [{"symbol": "OLDUSDT", "signal": "BUY", "status": "TAKE PROFIT (WIN)", "pnl_inr": 999.0, "closed_at": "2026-11-25T10:00:00Z"}]
+                    s_unv = wd._reconcile_shark_account_state(
+                        ledger_acc_id="1",
+                        live_closed_trades=unverified_trade,
+                        futures_balance_inr=48830.94,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        wallet_api_ok=True,
+                        funding_api_ok=True,
+                    )
+                    self.assertIsNone(s_unv["initial_capital_inr"])
+                    self.assertIsNone(s_unv["bank_withdrawn_inr"])
+                    self.assertIsNone(s_unv["net_profit_above_capital_inr"])
+                    self.assertEqual(s_unv["total_executed"], 0)
 
-                # ── 3. Auto-detect Funding -> Bank withdrawal AND protect against transient API errors ──
-                s2_fail = wd._reconcile_shark_account_state(
-                    ledger_acc_id="2",
-                    live_closed_trades=acc2_live,
-                    futures_balance_inr=0.0,
-                    funding_balance_inr=0.0,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=False,
-                    funding_api_ok=False,
-                )
-                self.assertEqual(s2_fail["funding_balance_inr"], 1406.65)
-                self.assertEqual(s2_fail["bank_withdrawn_inr"], 0.0)
+                    # ── 2. Account 1 with verified evidence + complete closed history ──
+                    wd.calibrate_account_ledger(
+                        ledger_acc_id="1",
+                        initial_capital_inr=50000.0,
+                        initial_capital_date="2026-11-14",
+                        add_withdrawal_inr=5365.0,
+                        withdrawal_date="2026-11-20T12:00:00+05:30",
+                        event_kind="BANK_WITHDRAWAL",
+                        event_id="TXN-ACC1-5365",
+                        evidence_ref="bank/wd_receipt.txt",
+                        cashflow_coverage_verified=True,
+                        cashflow_coverage_evidence_ref="bank/coverage.txt",
+                    )
+                    wd._closed_history_coverage["1"] = True
+                    acc1_live = self._make_sample_trades(46, 7500.00, 43, 3940.00, 11, -15.92, id_prefix="acc1")
+                    s1 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="1",
+                        live_closed_trades=acc1_live,
+                        futures_balance_inr=48830.94,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        wallet_api_ok=True,
+                        funding_api_ok=True,
+                    )
+                    self.assertEqual(s1["initial_capital_inr"], 50000.0)
+                    self.assertEqual(s1["bank_withdrawn_inr"], 5365.0)
+                    self.assertAlmostEqual(s1["total_account_value_inr"], 54195.94, places=2)
+                    self.assertAlmostEqual(s1["net_profit_above_capital_inr"], 4195.94, places=2)
+                    self.assertAlmostEqual(s1["roi_pct"], 8.39, places=2)
+                    self.assertEqual(s1["total_executed"], 100)
+                    self.assertAlmostEqual(s1["all_time_closed_pnl_inr"], 3544.08, places=2)
+                    self.assertTrue(s1["drawdown_complete"])
 
-                s2_wd = wd._reconcile_shark_account_state(
-                    ledger_acc_id="2",
-                    live_closed_trades=acc2_live,
-                    futures_balance_inr=49981.60,
-                    funding_balance_inr=406.65,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=True,
-                    funding_api_ok=True,
-                )
-                self.assertAlmostEqual(s2_wd["bank_withdrawn_inr"], 1000.0, places=2)
-                self.assertEqual(len(s2_wd["withdrawal_events"]), 1)
-                self.assertAlmostEqual(s2_wd["net_profit_above_capital_inr"], 1388.25, places=2)
+                    # ── 3. Account 2 isolation & API-failure fail-closed behavior ──
+                    acc2_live = self._make_sample_trades(45, 5600.00, 43, 3330.00, 12, -22.74, id_prefix="acc2")
+                    wd._closed_history_coverage["2"] = False
+                    s2 = wd._reconcile_shark_account_state(
+                        ledger_acc_id="2",
+                        live_closed_trades=acc2_live,
+                        futures_balance_inr=49981.60,
+                        funding_balance_inr=1406.65,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        wallet_api_ok=True,
+                        funding_api_ok=True,
+                    )
+                    self.assertIsNone(s2["bank_withdrawn_inr"])
+                    self.assertIsNone(s2["initial_capital_inr"])
+                    self.assertIsNone(s2["all_time_closed_pnl_inr"])
 
-                # ── 4. SaaS arbitrary tenant (even DB id=1!) starts clean with zero Acc1/Acc2 seed leakage ──
-                mock_saas_acc = MagicMock(account_id=1, user_id=1, name="SaaS Customer 1")
-                mock_exec = MagicMock(primary=object(), accounts=[])
-                saas_key = wd._resolve_ledger_account_id(mock_saas_acc, mock_exec)
-                self.assertEqual(saas_key, "saas_1")
-                s_saas = wd._reconcile_shark_account_state(
-                    ledger_acc_id=saas_key,
-                    live_closed_trades=[],
-                    futures_balance_inr=50000.0,
-                    funding_balance_inr=1200.0,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=True,
-                    funding_api_ok=True,
-                )
-                self.assertEqual(s_saas["initial_capital_inr"], 50000.0)
-                self.assertEqual(s_saas["bank_withdrawn_inr"], 0.0)
-                self.assertEqual(s_saas["total_executed"], 0)
-                self.assertEqual(s_saas["net_profit_above_capital_inr"], 1200.0)
+                    s2_fail = wd._reconcile_shark_account_state(
+                        ledger_acc_id="2",
+                        live_closed_trades=acc2_live,
+                        futures_balance_inr=0.0,
+                        funding_balance_inr=0.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        wallet_api_ok=False,
+                        funding_api_ok=False,
+                    )
+                    self.assertIsNone(s2_fail["futures_balance_inr"])
+                    self.assertIsNone(s2_fail["funding_balance_inr"])
+                    self.assertIsNone(s2_fail["equity_inr"])
 
-                # ── 5. Paginated pre-cutoff trade avoids double-counting pre_archive_summary ──
-                old_paginated = [{
-                    "symbol": "OLD1USDT", "signal": "SELL", "status": "TAKE PROFIT (WIN)",
-                    "entry": 100.0, "quantity": 1.0, "pnl_inr": 250.0, "pnl_usd": 2.7,
-                    "closed_at": "2026-11-20T10:00:00Z",
-                }]
-                s1_pag = wd._reconcile_shark_account_state(
-                    ledger_acc_id="1",
-                    live_closed_trades=acc1_live + old_paginated,
-                    futures_balance_inr=48830.94,
-                    funding_balance_inr=0.0,
-                    unrealized_pnl_inr=0.0,
-                    usd_inr_rate=92.5,
-                    wallet_api_ok=True,
-                    funding_api_ok=True,
-                )
-                self.assertFalse(s1_pag["pre_archive_included"])
-                self.assertEqual(s1_pag["total_executed"], 109)
+                    # ── 4. SaaS arbitrary tenant (DB id=1) starts clean with zero Acc1/Acc2 leakage ──
+                    mock_saas_acc = MagicMock(account_id=1, user_id=1, name="SaaS Customer 1")
+                    mock_exec = MagicMock(primary=object(), accounts=[])
+                    saas_key = wd._resolve_ledger_account_id(mock_saas_acc, mock_exec)
+                    self.assertEqual(saas_key, "saas_1")
+                    s_saas = wd._reconcile_shark_account_state(
+                        ledger_acc_id=saas_key,
+                        live_closed_trades=[],
+                        futures_balance_inr=50000.0,
+                        funding_balance_inr=1200.0,
+                        unrealized_pnl_inr=0.0,
+                        usd_inr_rate=92.5,
+                        wallet_api_ok=True,
+                        funding_api_ok=True,
+                    )
+                    self.assertIsNone(s_saas["initial_capital_inr"])
+                    self.assertIsNone(s_saas["bank_withdrawn_inr"])
+                    self.assertEqual(s_saas["total_executed"], 0)
+            finally:
+                wd._closed_history_coverage.clear()
+                wd._closed_history_coverage.update(orig_cov)
 
 
 class TestMultiAccountWorkerSupport(unittest.TestCase):
@@ -3427,11 +3438,14 @@ class TestWebAuditLiveStatsProxy(unittest.IsolatedAsyncioTestCase):
                     return _FakeProxyResp(acc2_payload, 200)
                 return _FakeProxyResp(live_payload, 200)
 
+        import tempfile
         wd._worker_proxy_cache.clear()
         orig_configured = executor.is_configured
         try:
             executor.is_configured = lambda: False
-            with patch.dict(os.environ, {"LIVE_WORKER_URL": "https://worker.example.test", "ADMIN_API_SECRET": "topsecret"}):
+            with tempfile.TemporaryDirectory() as docs_tmp, \
+                 patch.object(wd, "SUPPORTING_DOCS_DIR", docs_tmp), \
+                 patch.dict(os.environ, {"LIVE_WORKER_URL": "https://worker.example.test", "ADMIN_API_SECRET": "topsecret"}):
                 with patch.object(wd.aiohttp, "ClientSession", _FakeClientSession):
                     # 1. Fail when cold -> returns 502 offline (never fake paper wallet)
                     fail_upstream[0] = True
@@ -3501,26 +3515,31 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
 
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_ledger = os.path.join(tmpdir, "saas_ledger.json")
+            docs_dir = os.path.join(tmpdir, "supporting_documents")
+            os.makedirs(os.path.join(docs_dir, "bank"), exist_ok=True)
+            for fname, body_txt in (
+                ("init_30k.txt", "capital 30000"),
+                ("wd_1200.txt", "withdrawal 1200"),
+                ("wd_800.txt", "withdrawal 800"),
+                ("cov_saas.txt", "complete coverage"),
+            ):
+                with open(os.path.join(docs_dir, "bank", fname), "w", encoding="utf-8") as fh:
+                    fh.write(body_txt)
             db_path = os.path.join(tmpdir, "saas_ledger_test.db")
             store = sdb.SaaSStore(db_path=db_path)
             orig_singleton = sdb._saas_db_singleton
             sdb._saas_db_singleton = store
             try:
-                with patch.object(wd, "LEDGER_FILE", temp_ledger):
-                    # 1. Fast Futures->Bank 2-sync verification (lagging SL cancels cleanly vs real sweep credits)
+                with patch.object(wd, "LEDGER_FILE", temp_ledger), \
+                     patch.object(wd, "SUPPORTING_DOCS_DIR", docs_dir):
+                    # 1. Wallet delta NEVER infers bank withdrawals without supporting evidence
                     wd._reconcile_shark_account_state("saas_99", [], 50000.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
-                    wd._reconcile_shark_account_state("saas_99", [], 49600.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
-                    sl_t = [{"symbol": "SOLUSDT", "signal": "BUY", "status": "STOP LOSS HIT", "entry": 100.0, "quantity": 1.0, "pnl_inr": -400.0, "pnl_usd": -4.3, "closed_at": "2026-12-08T04:00:00Z"}]
-                    with patch("web_dashboard.time.time", return_value=9999999999.0):
-                        s_sl = wd._reconcile_shark_account_state("saas_99", sl_t, 49600.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
-                    self.assertEqual(s_sl["bank_withdrawn_inr"], 0.0)
+                    sl_t = [{"position_id": "p_sl_1", "symbol": "SOLUSDT", "signal": "BUY", "status": "STOP LOSS HIT", "entry": 100.0, "quantity": 1.0, "pnl_inr": -400.0, "pnl_usd": -4.3, "closed_at": "2026-12-08T04:00:00Z"}]
+                    s_sl = wd._reconcile_shark_account_state("saas_99", sl_t, 48100.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
+                    self.assertIsNone(s_sl["bank_withdrawn_inr"])
+                    self.assertIsNone(s_sl["initial_capital_inr"])
 
-                    wd._reconcile_shark_account_state("saas_99", sl_t, 48100.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
-                    with patch("web_dashboard.time.time", return_value=9999999999.0):
-                        s_ok = wd._reconcile_shark_account_state("saas_99", sl_t, 48100.0, 0.0, 0.0, 92.5, fees_paid_inr=5.0)
-                    self.assertAlmostEqual(s_ok["bank_withdrawn_inr"], 1500.0, places=2)
-
-                    # 2. User + Admin SQLite accounts & ownership enforcement on /api/my/accounts/{id}/ledger
+                    # 2. User + Admin SQLite accounts & evidence-backed /api/my/accounts/{id}/ledger routes
                     admin = store.ensure_admin_user("adm@test.local", "AdminPass123!")
                     u1 = store.create_user("u1@test.local", "Pass1234!", full_name="Rahul User")
                     u2 = store.create_user("u2@test.local", "Pass1234!", full_name="Other User")
@@ -3536,22 +3555,40 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                     r_forbid = await saas_routes.api_my_account_ledger_update(req_forbid)
                     self.assertEqual(r_forbid.status, 404)
 
-                    # User 1 calibrates their own base capital & bank withdrawal
+                    # Unsupported direct withdrawal update without evidence is rejected (400)
+                    req_bad = make_mocked_request("POST", f"/api/my/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_u1}"})
+                    req_bad.match_info["id"] = str(acc1["id"])
+                    req_bad.json = AsyncMock(return_value={"bank_withdrawn_inr": 1200})
+                    r_bad = await saas_routes.api_my_account_ledger_update(req_bad)
+                    self.assertEqual(r_bad.status, 400)
+
+                    # User 1 calibrates capital + bank withdrawal with valid supporting evidence
                     req_u1 = make_mocked_request("POST", f"/api/my/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_u1}"})
                     req_u1.match_info["id"] = str(acc1["id"])
-                    req_u1.json = AsyncMock(return_value={"initial_capital_inr": 30000, "add_withdrawal_inr": 1200, "note": "UPI bank sweep"})
+                    req_u1.json = AsyncMock(return_value={
+                        "initial_capital_inr": 30000,
+                        "initial_capital_date": "2026-11-14",
+                        "add_withdrawal_inr": 1200,
+                        "date": "2026-12-08T10:00:00+05:30",
+                        "event_kind": "BANK_WITHDRAWAL",
+                        "event_id": "UPI-1200",
+                        "evidence_ref": "bank/wd_1200.txt",
+                        "cashflow_coverage_verified": True,
+                        "cashflow_coverage_evidence_ref": "bank/cov_saas.txt",
+                        "note": "UPI bank sweep",
+                    })
                     r_u1 = await saas_routes.api_my_account_ledger_update(req_u1)
                     self.assertEqual(r_u1.status, 200)
                     d_u1 = json.loads(r_u1.text)["ledger"]
                     self.assertEqual(d_u1["initial_capital_inr"], 30000.0)
-                    self.assertEqual(d_u1["bank_withdrawn_inr"], 1200.0)
+                    self.assertTrue(d_u1["cashflow_coverage_verified"])
 
-                    # 3. Admin /api/my/live-stats + /api/admin/overview + /api/admin/worker-ledger
+                    # 3. Admin /api/my/live-stats + /api/admin/overview with evidence-archived worker snapshot
                     mock_worker_stats = {
                         "status": "online",
                         "mode": "REAL LIVE TRADING (SHARK EXCHANGE)",
-                        "wallet": {"initial_capital_inr": 50000.0, "balance_inr": 48460.82, "funding_balance_inr": 0.0, "bank_withdrawn_inr": 5365.0, "net_trade_pnl_inr": 3610.91, "total_account_value_inr": 53610.91, "total_roi_pct": 7.22, "withdrawal_events": []},
-                        "scorecard": {"wins": 88, "losses": 74, "breakevens": 47, "total_executed": 209, "win_rate_pct": 54.3, "net_trade_pnl_inr": 3610.91, "total_roi_trade_pct": 7.22},
+                        "wallet": {"initial_capital_inr": 50000.0, "balance_inr": 48460.82, "funding_balance_inr": 0.0, "bank_withdrawn_inr": 5365.0, "cashflow_coverage_verified": True, "net_trade_pnl_inr": 3610.91, "total_account_value_inr": 53610.91, "total_roi_pct": 7.22, "withdrawal_events": []},
+                        "scorecard": {"wins": 88, "losses": 74, "breakevens": 47, "total_executed": 209, "win_rate_pct": 54.3, "net_trade_pnl_inr": 3610.91, "total_roi_trade_pct": 7.22, "history_complete": True},
                         "active_positions": [],
                         "resting_orders": [],
                         "recent_executed_trades": [],
@@ -3567,8 +3604,9 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         self.assertTrue(d_adm_live["connected"])
                         self.assertEqual(d_adm_live["source"], "worker")
                         self.assertEqual(d_adm_live["wallet"]["bank_withdrawn_inr"], 5365.0)
+                        self.assertEqual(d_adm_live["evidence"]["status"], "archived")
 
-                        # Admin overview includes BOTH Worker accounts + SaaS user ledgers + totals
+                        # Admin overview includes BOTH Worker accounts + SaaS user ledgers + verified totals
                         r_ov = await saas_routes.api_admin_overview(
                             make_mocked_request("GET", "/api/admin/overview", headers={"Authorization": f"Bearer {tok_adm}"})
                         )
@@ -3580,13 +3618,21 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                         saas_u1_acc = [u for u in d_ov["users"] if u["id"] == u1["id"]][0]["accounts"][0]
                         self.assertEqual(saas_u1_acc["ledger"]["bank_withdrawn_inr"], 1200.0)
 
-                    # Admin updates SaaS account ledger
+                    # Admin updates SaaS account ledger with supporting evidence
                     req_adm_saas = make_mocked_request("POST", f"/api/admin/accounts/{acc1['id']}/ledger", headers={"Authorization": f"Bearer {tok_adm}"})
                     req_adm_saas.match_info["id"] = str(acc1["id"])
-                    req_adm_saas.json = AsyncMock(return_value={"add_withdrawal_inr": 800, "note": "Admin verified sweep"})
+                    req_adm_saas.json = AsyncMock(return_value={
+                        "add_withdrawal_inr": 800,
+                        "date": "2026-12-09T11:30:00+05:30",
+                        "event_kind": "BANK_WITHDRAWAL",
+                        "event_id": "UPI-800",
+                        "evidence_ref": "bank/wd_800.txt",
+                        "note": "Admin verified sweep",
+                    })
                     r_adm_saas = await saas_routes.api_admin_account_ledger_update(req_adm_saas)
                     self.assertEqual(r_adm_saas.status, 200)
-                    self.assertEqual(json.loads(r_adm_saas.text)["ledger"]["bank_withdrawn_inr"], 2000.0)
+                    self.assertEqual(len(json.loads(r_adm_saas.text)["ledger"]["cashflow_events"]), 2)
+                    self.assertEqual(wd.get_all_ledger_summaries()[f"saas_{acc1['id']}"]["bank_withdrawn_inr"], 2000.0)
 
                     # 4. /anuj redirect preserves ?next=/anuj and unlocks for Admin or SHARK_ACC2_CHAT_ID owner
                     from aiohttp import web as aiohttp_web
@@ -3601,24 +3647,24 @@ class TestFastWithdrawalAndUserAdminSaaSLedgers(unittest.IsolatedAsyncioTestCase
                             make_mocked_request("GET", "/anuj", headers={"Authorization": f"Bearer {tok_anuj}"})
                         )
                         self.assertEqual(r_anuj.status, 200)
-                        self.assertIn("ANUJ SHARMA", r_anuj.text)
+                        self.assertIn("Anuj Sharma", r_anuj.text)
                         self.assertIn("c.time_ist", r_anuj.text)
                         self.assertIn('leading-snug break-words" id="recon-withdrawal-events"', r_anuj.text)
-                        self.assertNotIn('truncate" id="recon-withdrawal-events"', r_anuj.text)
-                        self.assertIn("kpi-profit-factor", r_anuj.text)
-                        self.assertIn("kpi-bank-card1", r_anuj.text)
+                        self.assertIn("kpi-bank-withdrawn", r_anuj.text)
+                        self.assertIn("kpi-total-equity", r_anuj.text)
+                        self.assertIn("max-dd-chart", r_anuj.text)
                         self.assertIn("recon-withdrawal-pills", r_anuj.text)
-                        self.assertIn("Latest ${closed.length} of ${totalExec} Trades", r_anuj.text)
                         self.assertIn("rawStatus.includes('BREAKEVEN')", r_anuj.text)
 
-                    # 5. Owner Audit Dashboard includes Algo vs Manual comparison tab & /algo-vs-manual route
+                    # 5. Evidence-policy status page served cleanly on /audit and /algo-vs-manual without deleted DOM refs
                     r_audit_idx = await wd.index_handler(make_mocked_request("GET", "/algo-vs-manual"))
                     self.assertEqual(r_audit_idx.status, 200)
-                    self.assertIn("tab-algo-vs-manual", r_audit_idx.text)
-                    self.assertIn("avm-live-net-profit", r_audit_idx.text)
-                    self.assertIn("Outperforms Manual Trading", r_audit_idx.text)
+                    self.assertIn("Performance figures are under verification", r_audit_idx.text)
+                    self.assertIn("supporting_documents/", r_audit_idx.text)
                     app_routes = {r.resource.canonical for r in wd.setup_web_app().router.routes() if r.resource}
                     self.assertIn("/algo-vs-manual", app_routes)
+                    with open("portal.html", "r", encoding="utf-8") as fh:
+                        self.assertNotIn("adm-led-set", fh.read())
             finally:
                 sdb._saas_db_singleton = orig_singleton
 
@@ -6841,6 +6887,162 @@ class TestSaaSPerAccountFlipGuard(unittest.IsolatedAsyncioTestCase):
                 ex_off.send_alert.assert_awaited_once()
         finally:
             sdb._saas_db_singleton = orig_singleton
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
+class TestPostMergeExecutionFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_filled_pending_entry_never_emits_false_cancel_or_pops_meta(self):
+        import time
+        from executor import SharkExchangeExecutor
+
+        ex_f = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_f._pending_entry_orders["CLUSDT"] = {
+            "orderId": "67410507", "clientOrderId": "cid_cl_1",
+            "placed_at": time.time() - 40.0, "price": 76.32, "side": "SELL",
+        }
+        ex_f._expected_trade_meta["CLUSDT"] = {"direction": "SELL", "initial_sl": 77.47, "tp1": 74.02, "placed_ts": time.time()}
+        ex_f._session_active_symbols["CLUSDT"] = time.time() - 40.0
+        ex_f.get_open_positions = AsyncMock(return_value=[])
+        ex_f.get_open_orders = AsyncMock(return_value=[])
+        ex_f.shark_get = AsyncMock(return_value=(200, {"data": {"orderId": "67410507", "status": "FILLED"}}))
+        ex_f.send_alert = AsyncMock()
+        with patch("state.get_latest_symbol_state", return_value={"outcome": "PENDING", "limit_filled": False}), \
+             patch("state.update_latest_shark_state") as mock_upd, \
+             patch("state.release_unfilled_cooldowns") as mock_rel:
+            await ex_f.sync_and_manage_live_orders(MagicMock())
+        self.assertNotIn("CLUSDT", ex_f._pending_entry_orders)
+        self.assertIn("CLUSDT", ex_f._expected_trade_meta)
+        mock_upd.assert_not_called()
+        mock_rel.assert_not_called()
+        ex_f.send_alert.assert_not_awaited()
+
+        ex_o = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        ex_o._pending_entry_orders["CLUSDT"] = {
+            "orderId": "67410508", "clientOrderId": "cid_cl_2",
+            "placed_at": time.time() - 40.0, "price": 76.32, "side": "SELL",
+        }
+        ex_o._expected_trade_meta["CLUSDT"] = {"direction": "SELL", "initial_sl": 77.47, "tp1": 74.02, "placed_ts": time.time()}
+        ex_o.get_open_positions = AsyncMock(return_value=[])
+        ex_o.get_open_orders = AsyncMock(return_value=[])
+        ex_o.shark_get = AsyncMock(return_value=(200, {"data": {"orderId": "67410508", "status": "OPEN"}}))
+        ex_o.send_alert = AsyncMock()
+        with patch("state.update_latest_shark_state") as mock_upd2:
+            await ex_o.sync_and_manage_live_orders(MagicMock())
+        self.assertIn("CLUSDT", ex_o._pending_entry_orders)
+        self.assertIn("CLUSDT", ex_o._expected_trade_meta)
+        mock_upd2.assert_not_called()
+        ex_o.send_alert.assert_not_awaited()
+
+    async def test_closed_prior_state_never_reused_by_direction_matched_state(self):
+        from executor import SharkExchangeExecutor
+
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        for closed_st in (
+            {"direction": "SELL", "outcome": "LOSS", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "outcome": "CANCELLED_EXCHANGE", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "outcome": "WIN", "initial_sl": 82.9, "tp1": 79.9},
+            {"direction": "SELL", "status": "closed", "initial_sl": 82.9, "tp1": 79.9},
+        ):
+            with patch("state.get_latest_symbol_state", return_value=closed_st):
+                self.assertIsNone(ex._load_direction_matched_state("CLUSDT", "SELL"))
+
+        active_st = {"direction": "SELL", "outcome": "PENDING", "initial_sl": 77.47, "tp1": 66.49}
+        with patch("state.get_latest_symbol_state", return_value=active_st):
+            self.assertEqual(ex._load_direction_matched_state("CLUSDT", "SELL"), active_st)
+
+    async def test_tp1_reversal_protection_ignores_unprofitable_or_recalculated_tp1(self):
+        import time
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["CLUSDT"] = {"price_precision": 2, "qty_precision": 1, "min_qty": 0.1, "min_notional": 5.0}
+            ex1 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex1._known_live_positions = {"CLUSDT": {"positionId": "p1", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 1.0, "entryPrice": 76.32}}
+            ex1._tp_touch_timer["CLUSDT"] = time.time() - 25.0
+            ex1._tp_touch_target["CLUSDT"] = 79.90
+            ex1.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "p1", "symbol": "CLUSDT", "positionType": "SHORT",
+                "quantity": 1.0, "entryPrice": 76.32, "markPrice": 76.31,
+            }])
+            ex1.get_open_orders = AsyncMock(return_value=[
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 1.0},
+                {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 66.49, "quantity": 1.0},
+            ])
+            ex1.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex1.close_position_market = AsyncMock(return_value=True)
+            with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 66.49}), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=76.31)):
+                await ex1.sync_and_manage_live_orders(MagicMock())
+            ex1.close_position_market.assert_not_awaited()
+            self.assertNotIn("CLUSDT", ex1._tp_touch_timer)
+
+            ex2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex2._known_live_positions = {"CLUSDT": {"positionId": "p2", "symbol": "CLUSDT", "positionType": "SHORT", "quantity": 1.0, "entryPrice": 76.32}}
+            ex2._tp_touch_timer["CLUSDT"] = time.time() - 25.0
+            ex2._tp_touch_target["CLUSDT"] = 66.49
+            ex2.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "p2", "symbol": "CLUSDT", "positionType": "SHORT",
+                "quantity": 1.0, "entryPrice": 76.32, "markPrice": 68.00,
+            }])
+            ex2.get_open_orders = AsyncMock(return_value=[
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "CLUSDT", "side": "BUY", "stopLossPrice": 77.47, "quantity": 1.0},
+                {"placeType": "POSITION", "type": "LIMIT", "subType": "TAKE_PROFIT", "symbol": "CLUSDT", "side": "BUY", "price": 66.49, "quantity": 1.0},
+            ])
+            ex2.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex2.close_position_market = AsyncMock(return_value=True)
+            with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING", "entry": 76.32, "initial_sl": 77.47, "tp1": 66.49}), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=68.00)):
+                await ex2.sync_and_manage_live_orders(MagicMock())
+            ex2.close_position_market.assert_awaited_once()
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+    async def test_execute_fill_protection_skips_duplicate_sl_and_invalidates_local_caches(self):
+        import time
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["XAUUSDT"] = {"price_precision": 2, "qty_precision": 2, "min_qty": 0.01, "min_notional": 5.0}
+            ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex.shark_get = AsyncMock(return_value=(200, []))
+            ex.shark_delete = AsyncMock(return_value=(200, {}))
+            ex.shark_post = AsyncMock(return_value=(200, {"data": {"orderId": "tp_1"}}))
+            ex.send_alert = AsyncMock()
+            existing_orders = [
+                {"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "symbol": "XAUUSDT", "side": "BUY", "stopLossPrice": 4650.0, "quantity": 0.08}
+            ]
+            with patch("state.get_latest_symbol_state", return_value={"tp1": 4500.0}):
+                await ex.execute_fill_protection(
+                    MagicMock(), "XAUUSDT", "SELL", "pos_xau", 0.08,
+                    sl=4650.0, tp1=4500.0, tp2=4500.0, fill_price=4600.0,
+                    prefetched_open_orders=existing_orders,
+                )
+            posted_types = [c.args[2].get("type") for c in ex.shark_post.call_args_list]
+            self.assertNotIn("STOP_MARKET", posted_types)
+            self.assertIn("LIMIT", posted_types)
+
+            # shark_post / shark_delete must clear local instance read caches too
+            ex2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex2.adapter.signed_post = AsyncMock(return_value=(200, {"ok": True}))
+            ex2.adapter.signed_delete = AsyncMock(return_value=(200, {"ok": True}))
+            ex2._orders_cache = (time.monotonic(), [{"stale": 1}])
+            ex2._positions_cache = (time.monotonic(), [{"stale": 1}])
+            await ex2.shark_post(MagicMock(), "/v1/order/place-order", {"symbol": "XAUUSDT"})
+            self.assertEqual(ex2._orders_cache, (0.0, None))
+            self.assertEqual(ex2._positions_cache, (0.0, None))
+
+            ex2._orders_cache = (time.monotonic(), [{"stale": 1}])
+            ex2._positions_cache = (time.monotonic(), [{"stale": 1}])
+            await ex2.shark_delete(MagicMock(), "/v1/order/delete-order", {"clientOrderId": "1"})
+            self.assertEqual(ex2._orders_cache, (0.0, None))
+            self.assertEqual(ex2._positions_cache, (0.0, None))
+        finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
 

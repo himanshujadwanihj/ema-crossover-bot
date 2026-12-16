@@ -944,6 +944,13 @@ async def dispatch_candidate_batch(
                 pass
         elif shark_res and shark_res.get("status") in ("skipped", "error") and notify_rejection_cb:
             fail_reason = shark_res.get("reason", "Broker execution rejected")
+            if shark_res.get("unsupported_contract") and not is_saas_web:
+                try:
+                    from state import update_trade_outcome, _make_key
+                    st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
+                    update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
+                except Exception:
+                    pass
             await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
 
     return [results_by_idx[i] for i in sorted(results_by_idx)]
