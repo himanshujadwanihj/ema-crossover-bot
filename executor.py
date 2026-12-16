@@ -5493,9 +5493,15 @@ class MultiAccountExecutor:
                     blocked_accounts.append(acc.name)
 
             is_same_dir_cont = bool(cont_acc_names)
-            allowed_any = is_btc_symbol(sym) or (len(blocked_accounts) < len(target_accs))
-            reason_str = "OK (BTC Exempt)" if is_btc_symbol(sym) else (
-                "OK" if allowed_any else f"Directional {cand_dir} slot limit ({slot_cap}) reached across all accounts"
+            is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+            has_partner_opp_conflict = (not is_saas_web) and len(target_accs) >= 2 and any(
+                acc_pos_map[idx].get(sh_sym) and acc_pos_map[idx][sh_sym][0] != cand_dir
+                for idx in range(len(target_accs))
+            )
+            allowed_any = (not has_partner_opp_conflict) and (is_btc_symbol(sym) or (len(blocked_accounts) < len(target_accs)))
+            reason_str = (
+                f"Cross-account opposite-direction conflict on {sym} vs {cand_dir}" if has_partner_opp_conflict
+                else ("OK (BTC Exempt)" if is_btc_symbol(sym) else ("OK" if allowed_any else f"Directional {cand_dir} slot limit ({slot_cap}) reached across all accounts"))
             )
             probes.append({
                 "cand": cand,
@@ -5771,6 +5777,27 @@ class MultiAccountExecutor:
 
         logger.info(f"⚡ MULTI-ACCOUNT DISPATCH: Executing {symbol} [{signal}] across {len(configured_accs)} account(s): {[a.name for a in configured_accs]}")
 
+        is_saas_web_disp = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+        sig_dir_guard = "BUY" if str(signal).upper() in ("BUY", "LONG") else "SELL"
+        if (not is_saas_web_disp) and len(all_configured) >= 2:
+            opp_holders = []
+            for a_chk in all_configured:
+                p_cached = getattr(a_chk, "_known_live_positions", {}).get(clean_sym_chk)
+                d_c, q_c = SharkExchangeExecutor._resolve_pos_dir_and_qty(p_cached)
+                if d_c and q_c > 0 and d_c != sig_dir_guard:
+                    opp_holders.append(f"{a_chk.name} ({d_c})")
+            if not opp_holders and (isinstance(session, aiohttp.ClientSession) or any(hasattr(a.get_open_position, "assert_awaited") for a in all_configured)):
+                pos_chks = await asyncio.gather(*[a.get_open_position(session, clean_sym_chk) for a in all_configured], return_exceptions=True)
+                for a_chk, p_live in zip(all_configured, pos_chks):
+                    if isinstance(p_live, dict):
+                        d_c, q_c = SharkExchangeExecutor._resolve_pos_dir_and_qty(p_live)
+                        if d_c and q_c > 0 and d_c != sig_dir_guard:
+                            opp_holders.append(f"{a_chk.name} ({d_c})")
+            if opp_holders:
+                opp_msg = f"Cross-account opposite-direction shield: {', '.join(opp_holders)} already holds opposite to {sig_dir_guard} on {clean_sym_chk}."
+                logger.warning(f"🛡️ {opp_msg} Blocking dispatch cleanly.")
+                return {"status": "skipped", "reason": opp_msg, "failed_accounts": [], "account_results": []}
+
         sem = asyncio.Semaphore(max(1, getattr(self, "_max_concurrency", 10)))
 
         async def _run_acc(acc_obj):
@@ -5897,7 +5924,7 @@ class MultiAccountExecutor:
         # Cross-account fill parity is strictly for 2-account master+partner worker mode, never multi-tenant SaaS
         if len(configured_accs) >= 2 and not is_saas_web and not all(acc._was_idle for acc in configured_accs):
             try:
-                await self._check_cross_account_direction_split(configured_accs)
+                await self._check_cross_account_direction_split(configured_accs, session=session)
             except Exception as e_spl:
                 logger.debug(f"Cross-account direction split check error: {e_spl}")
             try:
@@ -5905,39 +5932,88 @@ class MultiAccountExecutor:
             except Exception as e_par:
                 logger.debug(f"Multi-account fill parity check error: {e_par}")
 
-    async def _check_cross_account_direction_split(self, configured_accs: list[SharkExchangeExecutor]) -> None:
-        """Detects when two copy-trading accounts hold opposite directions on the same symbol and alerts once/30m."""
+    async def _check_cross_account_direction_split(
+        self,
+        configured_accs: list[SharkExchangeExecutor],
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """Detects when copy-trading accounts hold opposite directions on the same symbol, alerts, and auto-closes accidental partner flips."""
         if len(configured_accs) < 2:
             return
         dir_split_map = self.__dict__.get("_dir_split_alert_ts")
         if dir_split_map is None:
             dir_split_map = {}
             self._dir_split_alert_ts = dir_split_map
-        by_sym: dict[str, list[tuple[str, str, float, float]]] = {}
+        by_sym: dict[str, list[tuple[SharkExchangeExecutor, str, float, float]]] = {}
         for acc in configured_accs:
             for sym, pos in list(getattr(acc, "_known_live_positions", {}).items()):
                 d_str, qty_v = SharkExchangeExecutor._resolve_pos_dir_and_qty(pos)
                 e_px = float((pos or {}).get("entryPrice") or (pos or {}).get("avgPrice") or 0.0)
                 if sym and d_str in ("BUY", "SELL") and qty_v > 0:
-                    by_sym.setdefault(sym, []).append((acc.name, d_str, qty_v, e_px))
+                    by_sym.setdefault(sym, []).append((acc, d_str, qty_v, e_px))
+        auto_close_split = os.getenv("AUTO_CLOSE_PARTNER_DIRECTION_SPLIT", "true").strip().lower() in ("1", "true", "yes")
+        accs_dict_list = self.__dict__.get("accounts")
+        primary_acc = accs_dict_list[0] if accs_dict_list else configured_accs[0]
         now_t = time.time()
         for sym, entries in by_sym.items():
             dirs = {d for _, d, _, _ in entries}
             if len(dirs) <= 1:
                 continue
-            sig_key = (sym, tuple(sorted((n, d) for n, d, _, _ in entries)))
-            if (now_t - float(dir_split_map.get(sig_key) or 0.0)) < 1800.0:
+            prim_entry = next(((a, d, q, ep) for a, d, q, ep in entries if a is primary_acc or a.name == primary_acc.name), None)
+            auto_closed_names: list[str] = []
+            if (
+                auto_close_split
+                and session is not None
+                and prim_entry is not None
+                and (isinstance(session, aiohttp.ClientSession) or any(hasattr(a.close_position_market, "assert_awaited") for a, _, _, _ in entries))
+            ):
+                prim_dir = prim_entry[1]
+                raw_st = None
+                try:
+                    raw_st = getattr(primary_acc, "_expected_trade_meta", {}).get(sym) or primary_acc._load_account_symbol_state(sym)
+                except Exception:
+                    raw_st = None
+                prim_opposes_bot = False
+                if raw_st and isinstance(raw_st, dict) and str(raw_st.get("outcome") or "").upper() in ("", "PENDING", "OPEN"):
+                    prim_opposes_bot = not SharkExchangeExecutor._is_state_direction_match(raw_st, prim_dir)
+                if not prim_opposes_bot:
+                    for acc, d_str, qty_v, _ in entries:
+                        if acc is primary_acc or acc.name == primary_acc.name or d_str == prim_dir:
+                            continue
+                        ac_key = ("autoclose", sym, acc.name, d_str)
+                        if (now_t - float(dir_split_map.get(ac_key) or 0.0)) < 120.0:
+                            continue
+                        dir_split_map[ac_key] = now_t
+                        logger.critical(
+                            f"🛑 AUTO-CLOSING PARTNER OPPOSITE FLIP [{acc.name}] {sym} [{d_str}]: "
+                            f"Primary [{primary_acc.name}] holds {prim_dir}."
+                        )
+                        if await acc.close_position_market(session, sym, reason=f"OPPOSITE DIRECTION GUARD (Primary holds {prim_dir})"):
+                            acc._recent_closed_ts[sym] = time.time()
+                            pid = str((acc._known_live_positions.get(sym) or {}).get("positionId") or sym)
+                            acc._known_live_positions.pop(sym, None)
+                            parity_ids = self.__dict__.get("_parity_synced_pos_ids")
+                            if parity_ids is not None:
+                                parity_ids.add((acc.name, pid))
+                            auto_closed_names.append(f"{acc.name} ({d_str} Qty={qty_v})")
+
+            sig_key = (sym, tuple(sorted((a.name, d) for a, d, _, _ in entries)))
+            if (now_t - float(dir_split_map.get(sig_key) or 0.0)) < 1800.0 and not auto_closed_names:
                 continue
             dir_split_map[sig_key] = now_t
             lines = "\n".join(
-                f"• <b>{n}:</b> {d} (Qty={q} @ {format_price(ep) if ep > 0 else '?'})"
-                for n, d, q, ep in entries
+                f"• <b>{a.name}:</b> {d} (Qty={q} @ {format_price(ep) if ep > 0 else '?'})"
+                for a, d, q, ep in entries
             )
-            logger.critical(f"🚨 CROSS-ACCOUNT DIRECTION SPLIT on {sym}: {[(n, d, q) for n, d, q, _ in entries]}")
+            action_note = (
+                f"\n\n🛑 <b>Auto-Closed Partner Flip:</b> {', '.join(auto_closed_names)} closed at market so opposing directions never stay open."
+                if auto_closed_names
+                else "\n\n<i>Accounts hold opposite directions (usually from Shark Android Reverse/2x order). Check Shark App immediately!</i>"
+            )
+            logger.critical(f"🚨 CROSS-ACCOUNT DIRECTION SPLIT on {sym}: {[(a.name, d, q) for a, d, q, _ in entries]} closed={auto_closed_names}")
             await configured_accs[0].send_alert(
                 f"🚨 <b>CROSS-ACCOUNT DIRECTION SPLIT DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"<b>Asset:</b> {sym}\n{lines}\n\n"
-                f"<i>Accounts hold opposite directions (usually from Shark Android Reverse/2x order). Check Shark App immediately!</i>"
+                f"<b>Asset:</b> {sym}\n{lines}{action_note}"
             )
 
     async def sync_accounts_fill_parity(self, session: aiohttp.ClientSession) -> None:

@@ -6617,6 +6617,32 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             self.assertIn("CROSS-ACCOUNT DIRECTION SPLIT", split_msg)
             self.assertIn("Main_Account", split_msg)
             self.assertIn("Anuj Sharma", split_msg)
+
+            acc_m2 = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            acc_m2._known_live_positions = {"XRPUSDT": {"positionType": "SHORT", "quantity": 220, "entryPrice": 0.7381}}
+            acc_m2.send_alert = AsyncMock()
+            acc_m2.execute_signal_trade = AsyncMock()
+            acc_p2 = SharkExchangeExecutor("Anuj Sharma", "key12345678", "sec12345678", "http://127.0.0.1", is_primary_risk_source=False)
+            acc_p2._known_live_positions = {"XRPUSDT": {"positionType": "LONG", "quantity": 165, "entryPrice": 0.7365}}
+            acc_p2.close_position_market = AsyncMock(return_value=True)
+            me_ac = MultiAccountExecutor.__new__(MultiAccountExecutor)
+            me_ac.accounts = [acc_m2, acc_p2]
+            me_ac._max_concurrency = 5
+            me_ac._parity_synced_pos_ids = set()
+            with patch("state.get_latest_symbol_state", return_value={"direction": "SELL", "outcome": "PENDING"}):
+                await me_ac._check_cross_account_direction_split([acc_m2, acc_p2], session=MagicMock())
+            acc_p2.close_position_market.assert_awaited_once()
+            self.assertNotIn("XRPUSDT", acc_p2._known_live_positions)
+            self.assertIn("Auto-Closed Partner Flip", str(acc_m2.send_alert.call_args.args[0]))
+
+            acc_p2.execute_signal_trade = AsyncMock()
+            with patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_pre_night_purge_window", return_value=False):
+                res_opp = await me_ac.execute_signal_trade(MagicMock(), "XRP/USDT", "BUY", 0.74, 0.728, 0.76)
+            self.assertEqual(res_opp["status"], "skipped")
+            self.assertIn("Cross-account opposite-direction shield", res_opp["reason"])
+            acc_m2.execute_signal_trade.assert_not_awaited()
+            acc_p2.execute_signal_trade.assert_not_awaited()
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
