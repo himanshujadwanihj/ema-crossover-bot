@@ -1179,6 +1179,8 @@ async def _fetch_paginated_shark_history_async(
     cur_start = int(start_ms)
     last_status = 200
     base_extra = dict(extra_params or {})
+    if "pageSize" not in base_extra:
+        base_extra["pageSize"] = "100"
 
     for _ in range(max_pages):
         params = dict(base_extra)
@@ -2241,12 +2243,66 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
             nov14_ist_ms = int(datetime(2026, 11, 14, 0, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata")).timestamp() * 1000)
             now_ms = int(time.time() * 1000)
             st_all_tx, all_txs = await _fetch_paginated_shark_history_async(
-                target_acc, s, "/v1/user-data/transaction-history", nov14_ist_ms, now_ms, max_pages=80
+                target_acc, s, "/v1/user-data/transaction-history", nov14_ist_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=80
+            )
+            st_pre_tx, pre_txs = await _fetch_paginated_shark_history_async(
+                target_acc, s, "/v1/user-data/transaction-history", 0, nov14_ist_ms - 1, extra_params={"pageSize": "100"}, max_pages=40
+            )
+            # Also verify backward endTimestamp pagination for post-Nov-14 to detect any forward cursor skips
+            bwd_txs = []
+            bwd_seen = set()
+            cur_end = now_ms
+            for _ in range(80):
+                st_b, resp_b = await target_acc.shark_get(
+                    s, "/v1/user-data/transaction-history", {"endTimestamp": str(cur_end), "pageSize": "100"}
+                )
+                if st_b != 200:
+                    break
+                rows_b = resp_b.get("data") if isinstance(resp_b, dict) else (resp_b if isinstance(resp_b, list) else [])
+                if not isinstance(rows_b, list) or not rows_b:
+                    break
+                added_b = 0
+                min_ms = cur_end
+                for rb in rows_b:
+                    if not isinstance(rb, dict):
+                        continue
+                    t_ms = _extract_tx_time_ms(rb)
+                    if 0 < t_ms < min_ms:
+                        min_ms = t_ms
+                    if t_ms < nov14_ist_ms:
+                        continue
+                    rk = str(rb.get("id") or f"{rb.get('time')}|{rb.get('amount')}|{rb.get('type')}")
+                    if rk not in bwd_seen:
+                        bwd_seen.add(rk)
+                        bwd_txs.append(rb)
+                        added_b += 1
+                if min_ms < nov14_ist_ms or len(rows_b) < 20 or (min_ms >= cur_end and added_b == 0):
+                    break
+                cur_end = min_ms - 1 if min_ms >= cur_end else min_ms
+                if cur_end < nov14_ist_ms:
+                    break
+
+            # Compare unpaginated raw transaction-history response keys & totalCount
+            st_probe_tx, resp_probe_tx = await target_acc.shark_get(
+                s, "/v1/user-data/transaction-history", {"startTimestamp": str(nov14_ist_ms), "endTimestamp": str(now_ms), "sortOrder": "asc", "pageSize": "100"}
             )
             st_all_cl, all_cl = await _fetch_paginated_shark_history_async(
                 target_acc, s, "/v1/positions/CLOSED", nov14_ist_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=30
             )
+            st_pre_cl, pre_cl = await _fetch_paginated_shark_history_async(
+                target_acc, s, "/v1/positions/CLOSED", 0, nov14_ist_ms - 1, extra_params={"pageSize": "100"}, max_pages=30
+            )
             st_recent_cl, recent_cl = await target_acc.shark_get(s, "/v1/positions/CLOSED")
+            bwd_ids = {str(rb.get("id")) for rb in bwd_txs if rb.get("id") is not None}
+            fwd_ids = {str(rf.get("id")) for rf in all_txs if rf.get("id") is not None}
+            only_in_bwd = [rb for rb in bwd_txs if str(rb.get("id")) not in fwd_ids]
+            pre_tx_by_type_cnt = {}
+            pre_tx_by_type_sum = {}
+            for ptx in pre_txs:
+                tu = str(ptx.get("type") or ptx.get("transactionType") or "OTHER").strip().upper()
+                amt = float(ptx.get("amount") or 0.0)
+                pre_tx_by_type_cnt[tu] = pre_tx_by_type_cnt.get(tu, 0) + 1
+                pre_tx_by_type_sum[tu] = round(pre_tx_by_type_sum.get(tu, 0.0) + amt, 2)
             tx_by_type_cnt = {}
             tx_by_type_sum = {}
             tx_by_day_sum = {}
@@ -2271,6 +2327,16 @@ async def api_admin_shark_transactions_handler(request: web.Request) -> web.Resp
                 "since_ist": "2026-11-14T00:00:00+05:30",
                 "tx_status": st_all_tx,
                 "tx_total_fetched": len(all_txs),
+                "tx_probe_raw_total_count": resp_probe_tx.get("totalCount") if isinstance(resp_probe_tx, dict) else len(resp_probe_tx) if isinstance(resp_probe_tx, list) else st_probe_tx,
+                "tx_bwd_fetched": len(bwd_txs),
+                "tx_bwd_sum_inr": round(sum(float(x.get("amount") or 0.0) for x in bwd_txs), 2),
+                "tx_only_in_bwd_count": len(only_in_bwd),
+                "tx_only_in_bwd_sample": only_in_bwd[:5],
+                "pre_nov14_tx_count": len(pre_txs),
+                "pre_nov14_tx_by_type_count": pre_tx_by_type_cnt,
+                "pre_nov14_tx_by_type_sum_inr": pre_tx_by_type_sum,
+                "pre_nov14_closed_count": len(pre_cl),
+                "pre_nov14_closed_pnl_sum_inr": round(sum(float(p.get("realizedProfitInMarginAsset") or 0.0) for p in pre_cl), 2),
                 "tx_earliest": all_txs[0].get("time") if all_txs else None,
                 "tx_latest": all_txs[-1].get("time") if all_txs else None,
                 "tx_by_type_count": tx_by_type_cnt,
