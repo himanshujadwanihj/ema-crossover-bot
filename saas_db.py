@@ -477,6 +477,7 @@ class SaaSStore:
                         auto_be_r REAL DEFAULT -1.0,
                         be_hit INTEGER NOT NULL DEFAULT 0,
                         chop_be_locked INTEGER NOT NULL DEFAULT 0,
+                        early_cut_locked INTEGER NOT NULL DEFAULT 0,
                         tf_label TEXT DEFAULT '',
                         unique_key TEXT DEFAULT '',
                         opened_at TEXT NOT NULL,
@@ -625,6 +626,7 @@ class SaaSStore:
                     "ALTER TABLE user_trade_states ADD COLUMN auto_be_r REAL DEFAULT -1.0",
                     "ALTER TABLE user_trade_states ADD COLUMN be_hit INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE user_trade_states ADD COLUMN chop_be_locked INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE user_trade_states ADD COLUMN early_cut_locked INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE user_trade_states ADD COLUMN tf_label TEXT DEFAULT ''",
                     "ALTER TABLE user_trade_states ADD COLUMN unique_key TEXT DEFAULT ''",
                     "ALTER TABLE exchange_accounts ADD COLUMN auto_close_opposite_flips INTEGER NOT NULL DEFAULT 1",
@@ -1478,6 +1480,7 @@ class SaaSStore:
         auto_be_r: Optional[float] = None,
         be_hit: Optional[bool] = None,
         chop_be_locked: Optional[bool] = None,
+        early_cut_locked: Optional[bool] = None,
         tf_label: str = "",
         unique_key: str = "",
     ) -> None:
@@ -1523,6 +1526,7 @@ class SaaSStore:
                     "auto_be_r": -1.0,
                     "be_hit": 0,
                     "chop_be_locked": 0,
+                    "early_cut_locked": 0,
                     "tf_label": "",
                     "unique_key": "",
                     "opened_at": now,
@@ -1579,6 +1583,8 @@ class SaaSStore:
                     merged["be_hit"] = 1 if be_hit else 0
                 if chop_be_locked is not None:
                     merged["chop_be_locked"] = 1 if chop_be_locked else 0
+                if early_cut_locked is not None:
+                    merged["early_cut_locked"] = 1 if early_cut_locked else 0
                 if tf_label:
                     merged["tf_label"] = str(tf_label)
                 if unique_key:
@@ -1617,6 +1623,7 @@ class SaaSStore:
                 auto_be_r=auto_be_r,
                 be_hit=be_hit,
                 chop_be_locked=chop_be_locked,
+                early_cut_locked=early_cut_locked,
                 tf_label=tf_label,
                 unique_key=unique_key,
                 _now_ts=now,
@@ -1659,6 +1666,7 @@ class SaaSStore:
         auto_be_r: Optional[float] = None,
         be_hit: Optional[bool] = None,
         chop_be_locked: Optional[bool] = None,
+        early_cut_locked: Optional[bool] = None,
         tf_label: str = "",
         unique_key: str = "",
         _now_ts: Optional[str] = None,
@@ -1672,6 +1680,7 @@ class SaaSStore:
         auto_be_f = -1.0 if auto_be_r is None else float(auto_be_r)
         be_hit_i = -1 if be_hit is None else (1 if be_hit else 0)
         chop_lock_i = -1 if chop_be_locked is None else (1 if chop_be_locked else 0)
+        early_cut_i = -1 if early_cut_locked is None else (1 if early_cut_locked else 0)
         existing = conn.execute(
             "SELECT id FROM user_trade_states WHERE account_id = ? AND symbol = ? AND status IN ('resting', 'open') ORDER BY id DESC LIMIT 1",
             (int(account_id), sym),
@@ -1706,6 +1715,7 @@ class SaaSStore:
                         auto_be_r = CASE WHEN ? >= 0.0 THEN ? ELSE auto_be_r END,
                         be_hit = CASE WHEN ? >= 0 THEN ? ELSE be_hit END,
                         chop_be_locked = CASE WHEN ? >= 0 THEN ? ELSE chop_be_locked END,
+                        early_cut_locked = CASE WHEN ? >= 0 THEN ? ELSE early_cut_locked END,
                         tf_label = CASE WHEN ? != '' THEN ? ELSE tf_label END,
                         unique_key = CASE WHEN ? != '' THEN ? ELSE unique_key END,
                         closed_at = CASE WHEN ? != '' THEN ? ELSE closed_at END,
@@ -1760,6 +1770,8 @@ class SaaSStore:
                         be_hit_i,
                         chop_lock_i,
                         chop_lock_i,
+                        early_cut_i,
+                        early_cut_i,
                         str(tf_label or ""),
                         str(tf_label or ""),
                         str(unique_key or ""),
@@ -1780,10 +1792,10 @@ class SaaSStore:
                     trail_trigger_r, trail_lock_r, trail_gap_r, full_trail_armed,
                     full_trail_peak_r, continuation_trailed, continuation_entry_sl,
                     entry_adx, is_choppy_entry, auto_be_r, be_hit, chop_be_locked,
-                    tf_label, unique_key,
+                    early_cut_locked, tf_label, unique_key,
                     opened_at, closed_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(user_id),
@@ -1815,6 +1827,7 @@ class SaaSStore:
                     auto_be_f,
                     1 if be_hit else 0,
                     1 if chop_be_locked else 0,
+                    1 if early_cut_locked else 0,
                     str(tf_label or ""),
                     str(unique_key or ""),
                     now,

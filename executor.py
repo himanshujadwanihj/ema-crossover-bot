@@ -256,6 +256,23 @@ def classify_closed_position_risk(
     return {"bucket": "SL", "outcome_tag": "SHARK_SL", "is_sl_outcome": True, "is_pure_sl": True, "cb_neutral": False}
 
 
+_PRICE_2DEC_BASES = frozenset({
+    "ETH", "SOL", "BNB", "XAU", "XAUT", "GOLD", "XAG", "SILVER",
+    "CL", "OIL", "CRUDEOIL", "WTI", "BRENT", "BZ", "XPT", "XPD",
+    "LTC", "BCH", "AAVE", "ETC",
+})
+_PRICE_3DEC_BASES = frozenset({"COPPER", "BRONZE", "HG", "NATGAS"})
+_QTY_INT_BASES = frozenset({
+    "NEAR", "AVAX", "PENDLE", "TIA", "SEI", "ONDO", "RENDER", "FET", "ENA",
+    "EIGEN", "RAY", "DOGE", "ADA", "XRP", "SUI", "ARB", "OP", "DOT", "ATOM",
+    "APT", "ETC", "LINK", "UNI", "POL", "JUP", "SHIB", "TRX", "PEPE",
+    "BONK", "FLOKI", "CAT", "RATS", "SATS", "BABYDOGE", "MUBARAK", "RAYSOL",
+})
+_QTY_1DEC_COMM_BASES = frozenset({"XAG", "SILVER", "CL", "OIL", "CRUDEOIL", "WTI", "BRENT", "COPPER", "BRONZE", "HG"})
+_QTY_1DEC_STOCK_BASES = frozenset({"AAPL", "NVDA", "TSLA", "MSTR", "AMZN", "META", "MSFT", "GOOGL", "SPY", "QQQ", "COIN", "AMD"})
+_QTY_1DEC_HIGH_BASES = frozenset({"AAVE", "BCH", "COMP", "QNT", "ZEC"})
+
+
 def round_price(symbol: str, price: float):
     """
     Rounds price according to Shark Exchange precision rules:
@@ -267,16 +284,18 @@ def round_price(symbol: str, price: float):
     """
     if price is None:
         return 0.0
+    from config import extract_base_asset
     clean = clean_contract_symbol(symbol)
+    base = extract_base_asset(clean)
     try:
         p = float(price)
     except (ValueError, TypeError):
         return 0.0
-    if 'BTC' in clean:
+    if base == "BTC":
         rounded = round(p, 1)
-    elif any(c in clean for c in ('ETH', 'SOL', 'BNB', 'XAU', 'XAG', 'SILVER', 'CL', 'OIL', 'WTI', 'BRENT', 'BZ', 'XPT', 'XPD', 'LTC', 'BCH', 'AAVE', 'ETC')):
+    elif base in _PRICE_2DEC_BASES:
         rounded = round(p, 2)
-    elif any(c in clean for c in ('COPPER', 'BRONZE', 'HG', 'NATGAS')):
+    elif base in _PRICE_3DEC_BASES:
         rounded = round(p, 3)
     elif p >= 1000:
         rounded = round(p, 1)
@@ -467,13 +486,14 @@ SHARK_MIN_ORDER_QTY = {
 
 def get_exchange_min_qty(symbol: str) -> float:
     """Returns the strict minimum allowable order quantity on Shark Exchange."""
+    from config import extract_base_asset
     clean = clean_contract_symbol(symbol).upper()
     if clean in _SYMBOL_MIN_ORDER_QTY_OVERRIDES:
         return _SYMBOL_MIN_ORDER_QTY_OVERRIDES[clean]
-    for base, min_q in SHARK_MIN_ORDER_QTY.items():
-        if base in clean:
-            return min_q
-    if any(c in clean for c in ('AVAX', 'PENDLE', 'TIA', 'SEI', 'ONDO', 'RENDER', 'FET', 'ENA', 'EIGEN', 'RAY')):
+    base = extract_base_asset(clean)
+    if base in SHARK_MIN_ORDER_QTY:
+        return SHARK_MIN_ORDER_QTY[base]
+    if base in ('AVAX', 'PENDLE', 'TIA', 'SEI', 'ONDO', 'RENDER', 'FET', 'ENA', 'EIGEN', 'RAY', 'RAYSOL'):
         return 1.0
     return 0.1
 
@@ -482,7 +502,10 @@ def round_coin_qty(symbol: str, qty: float, price: float = 0.0) -> float:
     """Helper to round quantity according to symbol lot sizes on Shark Exchange."""
     if qty is None:
         return 0.0
+    from config import extract_base_asset
     clean_sym = clean_contract_symbol(symbol).upper()
+    base = extract_base_asset(clean_sym, strip_multiplier=True)
+    stock_base = base[:-1] if (base.endswith('B') and len(base) > 3 and base[:-1] in _QTY_1DEC_STOCK_BASES) else base
     try:
         f_qty = float(qty)
     except (ValueError, TypeError):
@@ -492,34 +515,29 @@ def round_coin_qty(symbol: str, qty: float, price: float = 0.0) -> float:
     if f_qty <= 0:
         return 0.0
 
-    if 'BTC' in clean_sym:
+    if base == 'BTC':
         rounded = max(0.002, round(f_qty, 3))
-    elif 'ETH' in clean_sym:
+    elif base == 'ETH':
         rounded = max(0.02, round(f_qty, 3))
-    elif any(c in clean_sym for c in ('XAU', 'PAXG')):
+    elif base in ('XAU', 'XAUT', 'GOLD', 'PAXG'):
         rounded = max(0.005, round(f_qty, 3))
-    elif any(c in clean_sym for c in ('NATGAS',)):
+    elif base == 'NATGAS':
         rounded = max(1, int(round(f_qty)))
-    elif 'SOL' in clean_sym:
+    elif base == 'SOL':
         rounded = max(0.1, round(f_qty, 2))
-    elif 'BNB' in clean_sym:
+    elif base == 'BNB':
         rounded = max(0.01, round(f_qty, 2))
-    elif any(c in clean_sym for c in ('XAG', 'SILVER', 'CL', 'OIL', 'WTI', 'BRENT', 'COPPER', 'BRONZE', 'HG')):
+    elif base in _QTY_1DEC_COMM_BASES:
         rounded = max(0.1, round(f_qty, 1))
-    elif any(c in clean_sym for c in ('AAPL', 'NVDA', 'TSLA', 'MSTR', 'AMZN', 'META', 'MSFT', 'GOOGL', 'SPY', 'QQQ', 'COIN', 'AMD')):
+    elif stock_base in _QTY_1DEC_STOCK_BASES:
         rounded = max(0.1, round(f_qty, 1))
-    elif any(c in clean_sym for c in ('TAO', 'MKR')):
+    elif base in ('TAO', 'MKR'):
         rounded = max(0.01, round(f_qty, 2))
-    elif any(c in clean_sym for c in ('AAVE', 'BCH', 'COMP', 'QNT', 'ZEC')):
+    elif base in _QTY_1DEC_HIGH_BASES:
         rounded = max(0.1, round(f_qty, 1))
-    elif 'LTC' in clean_sym:
+    elif base == 'LTC':
         rounded = max(1.0, round(f_qty, 1))
-    elif any(c in clean_sym for c in (
-        'NEAR', 'AVAX', 'PENDLE', 'TIA', 'SEI', 'ONDO', 'RENDER', 'FET', 'ENA', 
-        'EIGEN', 'RAY', 'DOGE', 'ADA', 'XRP', 'SUI', 'ARB', 'OP', 'DOT', 'ATOM', 
-        'APT', 'ETC', 'LINK', 'UNI', 'POL', 'JUP', 'SHIB', 'TRX', 'PEPE',
-        'BONK', 'FLOKI', 'CAT', 'RATS', 'SATS', 'BABYDOGE', 'MUBARAK', 'RAYSOL'
-    )):
+    elif base in _QTY_INT_BASES:
         rounded = max(1, int(round(f_qty)))
     elif price >= 100:
         rounded = max(0.1, round(f_qty, 1))
@@ -782,6 +800,7 @@ class SharkExchangeExecutor:
                         "continuation_entry_sl": float(row.get("continuation_entry_sl") or 0.0),
                         "be_hit": bool(row.get("be_hit")),
                         "chop_be_locked": bool(row.get("chop_be_locked")),
+                        "early_cut_locked": bool(row.get("early_cut_locked")),
                         "shark_order_placed": True,
                         "limit_placed_at": row.get("opened_at") or "",
                     }
@@ -5023,12 +5042,13 @@ class SharkExchangeExecutor:
                                     self._tp_sl_heal_lock[sym + "_stagnation_done"] = time.time()
                                     live_sl_order_p = actual_stag_sl
                                     if self.account_id is not None:
-                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=actual_stag_sl, quantity=pos_qty_abs)
+                                        self._persist_account_trade_state(sym, direction, "open", cur_sl=actual_stag_sl, quantity=pos_qty_abs, early_cut_locked=True)
                                     if self._can_mutate_global_state():
                                         from state import update_latest_shark_state
-                                        update_latest_shark_state(sym, {"cur_sl": actual_stag_sl})
+                                        update_latest_shark_state(sym, {"cur_sl": actual_stag_sl, "early_cut_locked": True})
                                     if state_entry is not None:
                                         state_entry["cur_sl"] = actual_stag_sl
+                                        state_entry["early_cut_locked"] = True
                                     sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_stag_sl, "quantity": pos_qty_abs}]
                                     logger.info(f"⏳ PRE-TP STAGNATION SHIELD: {sym} [{direction}] Age={age_mins_st:.0f}m Peak=+{peak_st:.2f}R -> SL tightened to {actual_stag_sl}")
                                     await self.send_alert(
@@ -5074,12 +5094,13 @@ class SharkExchangeExecutor:
                                         self._tp_sl_heal_lock[sym + "_failed_reclaim_done"] = time.time()
                                         live_sl_order_p = actual_fb_sl
                                         if self.account_id is not None:
-                                            self._persist_account_trade_state(sym, direction, "open", cur_sl=actual_fb_sl, quantity=pos_qty_abs)
+                                            self._persist_account_trade_state(sym, direction, "open", cur_sl=actual_fb_sl, quantity=pos_qty_abs, early_cut_locked=True)
                                         if self._can_mutate_global_state():
                                             from state import update_latest_shark_state
-                                            update_latest_shark_state(sym, {"cur_sl": actual_fb_sl})
+                                            update_latest_shark_state(sym, {"cur_sl": actual_fb_sl, "early_cut_locked": True})
                                         if state_entry is not None:
                                             state_entry["cur_sl"] = actual_fb_sl
+                                            state_entry["early_cut_locked"] = True
                                         sl_orders = [{"placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": actual_fb_sl, "quantity": pos_qty_abs}]
                                         logger.info(f"🛡️ FAILED-BREAKOUT EARLY CUT: {sym} [{direction}] ({tf_fb} 2-bar EMA26 reclaim) -> SL tightened to {actual_fb_sl}")
                                         await self.send_alert(
@@ -5372,15 +5393,17 @@ class SharkExchangeExecutor:
                             init_st_sl = float((state_entry or {}).get("initial_sl") or 0.0)
                             is_trailed_state_sl = bool(
                                 st_dir_ah and cur_st_sl > 0 and init_st_sl > 0 and (
-                                    (direction == "BUY" and cur_st_sl > init_st_sl * 1.001)
-                                    or (direction == "SELL" and cur_st_sl < init_st_sl * 0.999)
+                                    (direction == "BUY" and cur_st_sl > init_st_sl * 1.0005)
+                                    or (direction == "SELL" and cur_st_sl < init_st_sl * 0.9995)
                                 )
                             )
                             is_cont_protected = bool(self._tp_sl_heal_lock.get(sym + "_continuation_trail")) or bool(
                                 state_entry and st_dir_ah and (state_entry.get("continuation_trailed") or is_trailed_state_sl)
                             )
                             is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0)) or is_cont_protected
-                            is_intentionally_tightened = any(
+                            is_intentionally_tightened = bool(
+                                state_entry and st_dir_ah and state_entry.get("early_cut_locked")
+                            ) or any(
                                 bool(self._tp_sl_heal_lock.get(sym + suf))
                                 for suf in (
                                     "_failed_reclaim_done", "_stagnation_done", "_mid_lock",
@@ -5851,18 +5874,23 @@ class MultiAccountExecutor:
             loaded.append(ex_obj)
 
         if not rows:
-            from config import get_shark_accounts
-            loaded = [
-                SharkExchangeExecutor(
-                    name=cfg.get("name", f"Account_{i+1}"),
-                    api_key=cfg.get("api_key"),
-                    api_secret=cfg.get("api_secret"),
-                    telegram_chat_id=cfg.get("telegram_chat_id"),
-                    proxy_url=cfg.get("proxy_url"),
-                    is_primary_risk_source=(i == 0),
-                )
-                for i, cfg in enumerate(get_shark_accounts())
-            ]
+            is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+            has_live_worker = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
+            if is_saas_web and has_live_worker:
+                loaded = []
+            else:
+                from config import get_shark_accounts
+                loaded = [
+                    SharkExchangeExecutor(
+                        name=cfg.get("name", f"Account_{i+1}"),
+                        api_key=cfg.get("api_key"),
+                        api_secret=cfg.get("api_secret"),
+                        telegram_chat_id=cfg.get("telegram_chat_id"),
+                        proxy_url=cfg.get("proxy_url"),
+                        is_primary_risk_source=(i == 0),
+                    )
+                    for i, cfg in enumerate(get_shark_accounts())
+                ]
         self.accounts = loaded
         self._loaded_accounts_revision = cur_rev
         self._loaded_db_path = db.db_path

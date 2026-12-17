@@ -298,6 +298,29 @@ def to_shark_symbol(symbol: str) -> str:
     return clean
 
 
+def extract_base_asset(symbol: str, strip_multiplier: bool = False) -> str:
+    """Returns uppercase base token for a contract symbol (e.g. 'RAYSOL/USDT' -> 'RAYSOL', 'CRCLB/USDT' -> 'CRCLB')."""
+    clean = clean_contract_symbol(symbol)
+    for quote in ("USDT", "BUSD", "USDC", "USD"):
+        if clean.endswith(quote) and len(clean) > len(quote):
+            clean = clean[:-len(quote)]
+            break
+    if strip_multiplier:
+        if clean.startswith("1000") and len(clean) > 4 and clean[4:].isalpha():
+            clean = clean[4:]
+        elif clean == "1MBABYDOGE":
+            clean = "BABYDOGE"
+    return clean
+
+
+def to_binance_futures_symbol(symbol: str) -> str:
+    """Maps internal/Shark contract symbol to the matching Binance USD-M Futures (fapi) contract."""
+    shark = to_shark_symbol(symbol)
+    if shark == "RAYSOLUSDT":
+        return "RAYUSDT"
+    return shark
+
+
 def get_symbol_price_multiplier(symbol: str, price: float) -> float:
     """
     Returns the price multiplier needed when converting from Binance Spot / unscaled ticker

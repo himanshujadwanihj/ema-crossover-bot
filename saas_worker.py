@@ -95,7 +95,17 @@ class SignalFanoutWorker:
             try:
                 from executor import executor
                 executor.reload_accounts()
-                if any(acc.is_configured() for acc in executor.accounts):
+                is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+                has_live_worker = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
+                shield_accs = [
+                    acc for acc in executor.accounts
+                    if acc.is_configured() and (
+                        not (is_saas_web and has_live_worker)
+                        or getattr(acc, "user_id", None) is not None
+                        or getattr(acc, "account_id", None) is not None
+                    )
+                ]
+                if shield_accs:
                     await executor.sync_and_manage_live_orders(session)
                     self._shield_cycles += 1
             except asyncio.CancelledError:
@@ -938,6 +948,7 @@ async def dispatch_candidate_batch(
                         cand,
                         t_qty,
                         filled_immediately=bool(shark_res.get("filled_immediately")),
+                        executed_res=shark_res,
                     )
                 record_trade_activity_ts()
             except Exception as e_st:

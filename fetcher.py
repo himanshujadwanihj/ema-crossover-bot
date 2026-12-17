@@ -980,9 +980,8 @@ async def fetch_futures_microstructure_async(session: aiohttp.ClientSession, sym
         if now - ts < 60.0:
             return cached_data
 
-    clean_sym = symbol.replace("/", "").replace("-", "").upper()
-    if ":" in clean_sym:
-        clean_sym = clean_sym.split(":")[0]
+    from config import to_binance_futures_symbol
+    clean_sym = to_binance_futures_symbol(symbol)
 
     funding_rate = 0.0001 # Default 0.01%
     oi_change_1h = 0.0
@@ -1196,15 +1195,17 @@ async def fetch_orderbook_depth_async(
     except Exception:
         pass
 
-    clean_sym = symbol.replace("/", "").replace("-", "").upper()
-    if ":" in clean_sym:
-        clean_sym = clean_sym.split(":")[0]
+    from config import to_binance_futures_symbol, get_symbol_price_multiplier
+    clean_sym = to_binance_futures_symbol(symbol)
+    px_mult = get_symbol_price_multiplier(clean_sym, float(entry_price or 0.0)) if entry_price else 1.0
+    eff_entry = float(entry_price or 0.0) * px_mult
+    eff_sl = (float(sl_price) * px_mult) if sl_price else sl_price
 
     now = time.time()
     cache_key = (clean_sym, limit)
     cached = _orderbook_cache.get(cache_key)
     if cached and (now - cached[2]) < 15.0:
-        return evaluate_orderbook_wall(cached[0], cached[1], entry_price, sl_price, signal=signal)
+        return evaluate_orderbook_wall(cached[0], cached[1], eff_entry, eff_sl, signal=signal)
 
     own_session = False
     bids, asks = [], []
@@ -1231,4 +1232,4 @@ async def fetch_orderbook_depth_async(
             except Exception:
                 pass
 
-    return evaluate_orderbook_wall(bids, asks, entry_price, sl_price, signal=signal)
+    return evaluate_orderbook_wall(bids, asks, eff_entry, eff_sl, signal=signal)

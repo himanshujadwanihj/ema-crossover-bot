@@ -927,9 +927,10 @@
           const sym = p.symbol || 'N/A';
           const sig = (p.signal || 'BUY').toUpperCase();
           const isBuy = sig === 'BUY' || sig === 'LONG';
+          const levLabel = Number(p.leverage || 10);
           const sigBadge = isBuy
-            ? '<span class="px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">🟢 LONG (10x)</span>'
-            : '<span class="px-2 py-0.5 rounded font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">🔴 SHORT (10x)</span>';
+            ? `<span class="px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">🟢 LONG (${levLabel}x)</span>`
+            : `<span class="px-2 py-0.5 rounded font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">🔴 SHORT (${levLabel}x)</span>`;
 
           const entry = parseFloat(p.entry || 0.0);
           const mark = parseFloat(p.mark_price || entry);
