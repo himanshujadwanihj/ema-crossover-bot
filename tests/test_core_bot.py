@@ -6018,5 +6018,157 @@ class TestSharkPaginatedAuditAndCalibration(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/audit", app_routes)
 
 
+class TestSecondaryAccountRiskAndAutoHeal(unittest.IsolatedAsyncioTestCase):
+    async def test_secondary_be_risk_step_never_collapses_after_primary_close(self):
+        from datetime import datetime, timedelta, timezone
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        opened_iso = (datetime.now(timezone.utc) - timedelta(minutes=70)).isoformat()
+        closed_shared = {
+            "symbol": "ENAUSDT",
+            "direction": "BUY",
+            "signal": "BUY",
+            "outcome": "SHARK_TRAIL_LOCK",
+            "shark_order_placed": True,
+            "entry": 0.1041,
+            "initial_sl": 0.1024,
+            "cur_sl": 0.1024,
+            "tp1": 0.1070,
+            "tp2": 0.1070,
+            "target_r": 2.0,
+            "full_trail_mode": True,
+            "is_choppy_entry": True,
+            "entry_adx": 16.8,
+            "tf_label": "15M",
+            "unique_key": "15M_RunawayChase_BUY_test",
+            "limit_placed_at": opened_iso,
+            "tp1_hit": True,
+            "be_hit": True,
+        }
+        acc2 = SharkExchangeExecutor("Anuj Sharma", "anuj_live_key_12345", "anuj_live_sec_12345", "http://127.0.0.1", is_primary_risk_source=False)
+        self.assertTrue(acc2.is_configured())
+        acc2.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        acc2.modify_stop_loss = AsyncMock(return_value=True)
+        acc2.place_tp_limits = AsyncMock(return_value=True)
+        acc2.send_alert = AsyncMock()
+        acc2._tp_order_count_cache["ENAUSDT"] = 1
+        acc2._known_live_positions["ENAUSDT"] = {"symbol": "ENAUSDT", "positionId": "p_ena_2"}
+        acc2.get_open_positions = AsyncMock(return_value=[{
+            "positionId": "p_ena_2",
+            "symbol": "ENAUSDT",
+            "positionType": "LONG",
+            "entryPrice": "0.10392",
+            "markPrice": "0.1051",
+            "quantity": "1162.0",
+            "createdAt": opened_iso,
+        }])
+        sl_be_ord = {"symbol": "ENAUSDT", "orderId": "sl_be", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": "0.1041", "quantity": "1162.0"}
+        tp_ord = {"symbol": "ENAUSDT", "orderId": "tp_ena", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "SELL", "price": "0.1070", "quantity": "1162.0", "curMarketPrice": "0.1051"}
+        acc2.get_open_orders = AsyncMock(return_value=[sl_be_ord, tp_ord])
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["ENA/USDT"] = {"timeframes": {"1H": {"adx": 16.8, "adx_prev": 17.5}}}
+            with patch("state.get_latest_symbol_state", return_value=closed_shared), \
+                 patch("state.update_latest_shark_state") as mock_upd, \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.1051)):
+                # Cold restart after Primary closed: Secondary MUST recover initial_sl=0.1024 (+0.78R, not +6.56R)
+                await acc2.sync_and_manage_live_orders(MagicMock())
+            self.assertEqual(acc2.get_open_orders.await_count, 1)
+            acc2.modify_stop_loss.assert_not_awaited()
+            mock_upd.assert_not_called()
+            self.assertAlmostEqual(acc2._initial_risk_cache["ENAUSDT"]["initial_sl"], 0.1024, places=4)
+            self.assertAlmostEqual(acc2._full_trail_peak_cache["ENAUSDT"], 0.776, delta=0.05)
+
+            # Even with empty global state and no cache, BE SL (0.1041) must NEVER become be_risk_step (0.00018)
+            acc2._initial_risk_cache.clear()
+            acc2._full_trail_peak_cache.clear()
+            acc2.modify_stop_loss.reset_mock()
+            with patch("state.get_latest_symbol_state", return_value={}), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("market_cache.get_btc_sweep_reversal_context", return_value={}), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.1051)):
+                await acc2.sync_and_manage_live_orders(MagicMock())
+            acc2.modify_stop_loss.assert_not_awaited()
+            self.assertLess(acc2._full_trail_peak_cache["ENAUSDT"], 1.0)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+    async def test_auto_heal_never_widens_failed_breakout_or_stagnation_cuts(self):
+        from datetime import datetime, timedelta, timezone
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        opened_3h = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        ex2 = SharkExchangeExecutor("Anuj Sharma", "anuj_live_key_12345", "anuj_live_sec_12345", "http://127.0.0.1", is_primary_risk_source=False)
+        self.assertTrue(ex2.is_configured())
+        ex2.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        ex2.modify_stop_loss = AsyncMock(return_value=True)
+        ex2.place_tp_limits = AsyncMock(return_value=True)
+        ex2.send_alert = AsyncMock()
+        ex2._tp_order_count_cache["XAUUSDT"] = 1
+        ex2._known_live_positions["XAUUSDT"] = {"symbol": "XAUUSDT", "positionId": "p_xau_2"}
+        ex2._tp_sl_heal_lock["XAUUSDT_failed_reclaim_done"] = 9999999999.0
+        ex2.get_open_positions = AsyncMock(return_value=[{
+            "positionId": "p_xau_2",
+            "symbol": "XAUUSDT",
+            "positionType": "SHORT",
+            "entryPrice": "3668.69",
+            "markPrice": "3685.0",
+            "quantity": "0.054",
+            "createdAt": opened_3h,
+        }])
+        ex2.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "XAUUSDT", "orderId": "sl_fb", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": "3688.36", "quantity": "0.054"},
+            {"symbol": "XAUUSDT", "orderId": "tp_xau", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "BUY", "price": "3612.57", "quantity": "0.054"},
+        ])
+        st_xau = {
+            "direction": "SELL", "outcome": "PENDING", "shark_order_placed": True,
+            "entry": 3668.69, "initial_sl": 3699.87, "cur_sl": 3699.87, "tp1": 3612.57,
+            "target_r": 1.8, "full_trail_mode": True, "tf_label": "1H",
+        }
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["XAU/USDT"] = {"timeframes": {"1H": {"adx": 24.0, "adx_prev": 23.5}}}
+            with patch("state.get_latest_symbol_state", return_value=st_xau), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("indicators.get_min_sl_percent", return_value=0.0085), \
+                 patch("indicators.get_sl_cap_percent", return_value=0.015), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=3685.0)):
+                await ex2.sync_and_manage_live_orders(MagicMock())
+            self.assertEqual(ex2.get_open_orders.await_count, 1)
+            ex2.modify_stop_loss.assert_not_awaited()
+
+            # Positive control without early-cut lock: un-protected tight SL WOULD trigger AUTO-HEAL to 3699.87
+            ex2._tp_sl_heal_lock.pop("XAUUSDT_failed_reclaim_done", None)
+            with patch("state.get_latest_symbol_state", return_value=st_xau), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("indicators.get_min_sl_percent", return_value=0.0085), \
+                 patch("indicators.get_sl_cap_percent", return_value=0.015), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=3685.0)):
+                await ex2.sync_and_manage_live_orders(MagicMock())
+            ex2.modify_stop_loss.assert_awaited_once()
+            self.assertAlmostEqual(float(ex2.modify_stop_loss.call_args.args[3]), 3699.87, places=2)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
 if __name__ == "__main__":
     unittest.main()
