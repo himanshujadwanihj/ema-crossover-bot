@@ -1998,7 +1998,20 @@ async def notify_signal_rejection(symbol: str, signal: str, reason: str, cand: d
     rsi_str = f" | 📊 <b>RSI:</b> <code>{float(rsi_val):.1f}</code>" if rsi_val is not None else ""
     funding_val = cand.get("funding_pct")
     funding_str = f" | ⚡ <b>Funding:</b> <code>{funding_val:+.4f}%</code>" if funding_val is not None else ""
-    entry_str = f"\n🎯 <b>Signal Entry:</b> <code>{_html.escape(str(entry_p), quote=False)}</code>" if entry_p else ""
+    if entry_p:
+        try:
+            from executor import to_shark_symbol, get_symbol_price_multiplier
+            from telegram_bot import format_price
+            sh_disp_sym = to_shark_symbol(symbol)
+            disp_mult = get_symbol_price_multiplier(sh_disp_sym, float(entry_p))
+            disp_val = float(entry_p) * disp_mult
+            fmt_entry = format_price(disp_val, symbol=sh_disp_sym)
+            disp_text = f"{fmt_entry} ({sh_disp_sym})" if disp_mult != 1.0 else fmt_entry
+        except Exception:
+            disp_text = str(entry_p)
+        entry_str = f"\n🎯 <b>Signal Entry:</b> <code>{_html.escape(disp_text, quote=False)}</code>"
+    else:
+        entry_str = ""
     setup_line = f"\n📐 <b>Setup:</b> {safe_setup}" if safe_setup else ""
 
     score_val = cand.get("quality_score") or (cand.get("analysis") or {}).get("score")
@@ -2942,6 +2955,7 @@ async def main_loop():
                                             auto_be_r=cand.get("auto_be_r"),
                                             tf_label=str(cand.get("tf_label") or ""),
                                             unique_key=str(cand.get("unique_key") or ""),
+                                            is_runaway_chase=bool(cand.get("is_runaway_chase", False)),
                                         )
                                     except Exception as e_exec:
                                         logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
@@ -2984,11 +2998,16 @@ async def main_loop():
                                         logger.info(f"✅ Position for {sym} successfully trailed SL/TP on continuation signal.")
                                     elif shark_res and shark_res.get("status") in ("skipped", "error"):
                                         fail_reason = shark_res.get("reason", "Broker execution rejected")
+                                        from state import update_trade_outcome, release_unfilled_cooldowns, _make_key
+                                        st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
                                         if shark_res.get("unsupported_contract"):
-                                            from state import update_trade_outcome, _make_key
-                                            st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
                                             update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
-                                        await notify_signal_rejection(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
+                                            logger.info(f"ℹ️ SIGNAL-ONLY (NOT LISTED ON SHARK): {sym} [{sig}] — {fail_reason}")
+                                        else:
+                                            if shark_res.get("status") == "error":
+                                                update_trade_outcome(st_k, "REJECTED_EXCHANGE")
+                                                release_unfilled_cooldowns(sym)
+                                            await notify_signal_rejection(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
                                     
                                     # Minimal yield between batch executions without adding multi-second latency
                                     await asyncio.sleep(0.15)
