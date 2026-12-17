@@ -1367,14 +1367,13 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         resting_entries = [o for o in open_orders if not o.get("reduceOnly") and o.get("placeType") != "POSITION"]
 
-        # User Explicit Directive: Trades exiting <= ₹15 INR are classified as BREAKEVEN (BE / CTC)
-        wins = sum(1 for p in today_closed if float(p.get("realizedProfitInMarginAsset") or 0) > 15.0)
-        losses = sum(1 for p in today_closed if float(p.get("realizedProfitInMarginAsset") or 0) < -15.0)
-        breakevens = sum(1 for p in today_closed if abs(float(p.get("realizedProfitInMarginAsset") or 0)) <= 15.0)
+        from executor import classify_realized_pnl_outcome
+        wins = 0
+        losses = 0
+        breakevens = 0
         realized_pnl = sum(float(p.get("realizedProfitInMarginAsset") or 0) for p in today_closed)
         pnl_sign = "+" if realized_pnl >= 0 else ""
 
-        from executor import classify_realized_pnl_outcome
         closed_lines = []
         for cp in today_closed:
             sym_c = executor.clean_sym(cp)
@@ -1386,10 +1385,13 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sign = "+" if pnl_inr >= 0 else ""
             cls_r = classify_realized_pnl_outcome(pnl_inr, entry_c, qty_c, executor.usd_inr_rate)
             if cls_r == "BE":
+                breakevens += 1
                 status_txt = "BREAKEVEN (CTC)"
             elif cls_r == "WIN":
+                wins += 1
                 status_txt = "TP WIN"
             else:
+                losses += 1
                 status_txt = "SL HIT"
             closed_lines.append(f"  • {sym_c} [{sig_c}] — <b>{status_txt}</b>: {sign}₹{pnl_inr:,.2f}")
         closed_str = "\n".join(closed_lines) if closed_lines else "  • <i>No closed trades today.</i>"
@@ -1689,7 +1691,18 @@ async def _fetch_account_positions_snapshot(acc, session) -> dict:
         if entry_p <= 0 and pos_size > 0 and sz > 0:
             entry_p = round(pos_size / sz, 6)
 
-        st_sym = get_latest_symbol_state(sym) or {}
+        st_sym = (
+            acc._load_direction_matched_state(sym, "SELL" if side == "SHORT" else "BUY")
+            or {}
+        )
+        if not st_sym:
+            raw_st = get_latest_symbol_state(sym) or {}
+            st_sig = str(raw_st.get("direction") or raw_st.get("signal") or "").upper()
+            if (
+                str(raw_st.get("outcome") or "PENDING").upper() == "PENDING"
+                and (not st_sig or (st_sig in ("BUY", "LONG")) == (side == "LONG"))
+            ):
+                st_sym = raw_st
         if entry_p <= 0:
             entry_p = float(st_sym.get("entry") or 0)
 

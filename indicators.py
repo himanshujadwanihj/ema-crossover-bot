@@ -62,19 +62,28 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
+_GOLD_BASES = {"XAU", "XAUT", "GOLD"}
+_COMMODITY_BASES = {"XAG", "SILVER", "CL", "OIL", "CRUDEOIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD"}
+
+
+def _sl_asset_base(symbol: str) -> str:
+    from config import extract_base_asset
+    return extract_base_asset(symbol)
+
+
 def get_sl_cap_percent(symbol: str) -> float:
     if not symbol:
         return 0.0160
-    sym = symbol.upper().replace("/", "").replace("-", "")
-    if "XAU" in sym or "GOLD" in sym:
+    base = _sl_asset_base(symbol)
+    if base in _GOLD_BASES:
         return 0.0120  # 1.20% max SL for Gold (~$45 at $3750; clears 1H sweep wicks)
-    elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
+    elif base in _COMMODITY_BASES:
         return 0.0150  # 1.50% max SL for Silver / Oil / Gas / Metals
-    elif "BTC" in sym:
+    elif base == "BTC":
         return 0.0140  # 1.40% max SL for BTC (tight structural SL keeps 1.8R-2.5R TP reachable)
-    elif "ETH" in sym:
+    elif base == "ETH":
         return 0.0150  # 1.50% max SL for ETH
-    elif "SOL" in sym:
+    elif base == "SOL":
         return 0.0160  # 1.60% max SL for SOL
     else:
         return 0.0160  # 1.60% max SL for Altcoins (prevents 2.25% stretched SL & huge uneven losses)
@@ -82,20 +91,20 @@ def get_sl_cap_percent(symbol: str) -> float:
 def get_min_sl_percent(symbol: str, tf_label: str = "") -> float:
     if not symbol:
         return 0.0110
-    sym = symbol.upper().replace("/", "").replace("-", "")
+    base = _sl_asset_base(symbol)
     tf_u = str(tf_label or "").upper().replace("MIN", "M").strip()
-    if "XAU" in sym or "GOLD" in sym:
+    if base in _GOLD_BASES:
         # 5M/15M Gold scalps keep 0.70% floor; 1H/4H/1D Gold swings get 0.85% cushion above session wicks
         if tf_u and tf_u not in ("3M", "5M", "15M"):
             return 0.0085
         return 0.0070
-    elif any(c in sym for c in ("XAG", "SILVER", "CL", "OIL", "WTI", "BRENT", "BZ", "NATGAS", "COPPER", "BRONZE", "HG", "XPT", "XPD")):
+    elif base in _COMMODITY_BASES:
         return 0.0075  # 0.75% min SL for Silver / Oil / Gas / Metals
-    elif "BTC" in sym:
+    elif base == "BTC":
         return 0.0065  # 0.65% min SL for BTC
-    elif "ETH" in sym:
+    elif base == "ETH":
         return 0.0080  # 0.80% min SL for ETH
-    elif "SOL" in sym:
+    elif base == "SOL":
         return 0.0110  # 1.10% min SL for SOL
     else:
         return 0.0110  # 1.10% min SL for Altcoins (avoids micro-wick stopouts)

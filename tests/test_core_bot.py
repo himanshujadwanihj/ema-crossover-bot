@@ -6170,5 +6170,223 @@ class TestSecondaryAccountRiskAndAutoHeal(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestStrictAuditFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_1000x_state_overwrite_after_mark_sent_and_self_heal(self):
+        import tempfile
+        import state as st_mod
+
+        orig_file = st_mod.STATE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            st_mod.STATE_FILE = os.path.join(tmp, "signal_state_test.json")
+            try:
+                cand = {
+                    "unique_key": "1H_T1",
+                    "candle_ts": "2026-12-17T01:00:00",
+                    "entry": 0.00000381,
+                    "sl": 0.00000375,
+                    "tp": 0.00000401,
+                    "tp1": 0.00000401,
+                    "tp2": 0.00000401,
+                    "tf_label": "1H",
+                    "target_r": 2.0,
+                    "full_trail_mode": True,
+                }
+                st_mod.mark_sent(
+                    "PEPE/USDT", cand["unique_key"], "BUY", cand["candle_ts"],
+                    entry=cand["entry"], sl=cand["sl"], tp=cand["tp"], tp1=cand["tp1"], tp2=cand["tp2"],
+                )
+                pre = st_mod.get_latest_symbol_state("1000PEPEUSDT")
+                self.assertFalse(pre["shark_order_placed"])
+
+                st_mod.record_shark_order_state(
+                    "PEPE/USDT", "BUY", cand, 5000.0, filled_immediately=True,
+                    executed_res={"entry": 0.00381, "sl": 0.00375, "tp1": 0.00401, "tp2": 0.00401},
+                )
+                after = st_mod.get_latest_symbol_state("1000PEPEUSDT")
+                self.assertTrue(after["shark_order_placed"])
+                self.assertAlmostEqual(after["entry"], 0.00381, places=6)
+                self.assertAlmostEqual(after["initial_sl"], 0.00375, places=6)
+                self.assertAlmostEqual(after["cur_sl"], 0.00375, places=6)
+                self.assertAlmostEqual(after["tp1"], 0.00401, places=6)
+
+                # Legacy unscaled entry crossing threshold boundary (0.00049 -> 0.00051) self-heals uniformly
+                st_mod._save({})
+                st_mod.mark_sent(
+                    "PEPE/USDT", "1H_T2", "BUY", "2026-12-17T02:00:00",
+                    entry=0.00049, sl=0.00048, tp1=0.00051, tp2=0.00051,
+                )
+                healed = st_mod.get_latest_symbol_state("1000PEPEUSDT")
+                self.assertAlmostEqual(healed["entry"], 0.49, places=4)
+                self.assertAlmostEqual(healed["initial_sl"], 0.48, places=4)
+                self.assertAlmostEqual(healed["tp1"], 0.51, places=4)
+            finally:
+                st_mod.STATE_FILE = orig_file
+
+    async def test_precision_and_sl_bounds_no_substring_collision(self):
+        from config import to_binance_futures_symbol
+        from executor import round_price, round_coin_qty, get_exchange_min_qty
+        from indicators import get_min_sl_percent, get_sl_cap_percent
+
+        self.assertEqual(round_price("RAYSOLUSDT", 0.6123), 0.6123)
+        self.assertEqual(round_coin_qty("RAYSOLUSDT", 123.45, 0.61), 123)
+        self.assertEqual(get_exchange_min_qty("RAYSOLUSDT"), 1.0)
+        self.assertEqual(round_price("SOLUSDT", 123.456), 123.46)
+        self.assertEqual(round_coin_qty("SOLUSDT", 1.234, 123.45), 1.23)
+        self.assertEqual(get_exchange_min_qty("SOLUSDT"), 0.1)
+
+        self.assertEqual(round_price("CRCLUSDT", 1.234), 1.234)
+        self.assertEqual(round_price("CLUSDT", 74.123), 74.12)
+        self.assertAlmostEqual(get_min_sl_percent("CRCLUSDT"), 0.0110, places=5)
+        self.assertAlmostEqual(get_min_sl_percent("RAYSOLUSDT"), 0.0110, places=5)
+        self.assertAlmostEqual(get_min_sl_percent("CLUSDT"), 0.0075, places=5)
+        self.assertAlmostEqual(get_sl_cap_percent("CRCLUSDT"), 0.0160, places=5)
+        self.assertEqual(to_binance_futures_symbol("PEPE/USDT"), "1000PEPEUSDT")
+        self.assertEqual(to_binance_futures_symbol("RAYSOL/USDT"), "RAYUSDT")
+
+    async def test_fetch_live_market_price_scaling_and_orderbook_depth(self):
+        import web_dashboard as wd
+        import fetcher
+
+        class _FakeResp:
+            def __init__(self, status, data):
+                self.status = status
+                self._data = data
+
+            async def json(self):
+                return self._data
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        called_urls = []
+
+        class _FakeSess:
+            def get(self, url, **kwargs):
+                called_urls.append(url)
+                if "api.bybit.com" in url:
+                    return _FakeResp(404, {})
+                if "data-api.binance.vision" in url:
+                    return _FakeResp(200, {"price": "0.00000381"})
+                if "fapi.binance.com/fapi/v1/depth" in url:
+                    bids = [[f"{0.00380 - i * 0.00001:.5f}", "10000"] for i in range(1, 8)]
+                    asks = [[f"{0.00382 + i * 0.00001:.5f}", "10000"] for i in range(1, 8)]
+                    return _FakeResp(200, {"bids": bids, "asks": asks})
+                return _FakeResp(404, {})
+
+        wd._live_px_cache.clear()
+        fetcher._orderbook_cache.clear()
+        sess = _FakeSess()
+        px_pepe = await wd.fetch_live_market_price(sess, "PEPE/USDT")
+        self.assertAlmostEqual(px_pepe, 0.00381, places=6)
+        self.assertTrue(any("symbol=1000PEPEUSDT" in u for u in called_urls))
+
+        called_urls.clear()
+        await wd.fetch_live_market_price(sess, "1MBABYDOGEUSDT")
+        self.assertTrue(any("symbol=1000000BABYDOGEUSDT" in u for u in called_urls))
+
+        called_urls.clear()
+        ob = await fetcher.fetch_orderbook_depth_async(sess, "PEPE/USDT", 0.00000381, 0.00000375, signal="BUY")
+        self.assertTrue(any("fapi/v1/depth?symbol=1000PEPEUSDT" in u for u in called_urls))
+        self.assertTrue(ob.get("available"))
+
+    async def test_auto_heal_respects_persisted_early_cut_across_restart(self):
+        from datetime import datetime, timedelta, timezone
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        opened_3h = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        ex_restart = SharkExchangeExecutor("Main_Account", "main_live_key_12345", "main_live_sec_12345", "http://127.0.0.1", is_primary_risk_source=True)
+        ex_restart.sweep_expired_entry_orders = AsyncMock(return_value=None)
+        ex_restart.modify_stop_loss = AsyncMock(return_value=True)
+        ex_restart.place_tp_limits = AsyncMock(return_value=True)
+        ex_restart.send_alert = AsyncMock()
+        ex_restart._tp_order_count_cache["XAUUSDT"] = 1
+        ex_restart._known_live_positions["XAUUSDT"] = {"symbol": "XAUUSDT", "positionId": "p_xau_rst"}
+        ex_restart.get_open_positions = AsyncMock(return_value=[{
+            "positionId": "p_xau_rst",
+            "symbol": "XAUUSDT",
+            "positionType": "SHORT",
+            "entryPrice": "3668.69",
+            "markPrice": "3685.0",
+            "quantity": "0.054",
+            "createdAt": opened_3h,
+        }])
+        ex_restart.get_open_orders = AsyncMock(return_value=[
+            {"symbol": "XAUUSDT", "orderId": "sl_fb", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": "3688.36", "quantity": "0.054"},
+            {"symbol": "XAUUSDT", "orderId": "tp_xau", "placeType": "POSITION", "type": "LIMIT", "reduceOnly": True, "side": "BUY", "price": "3612.57", "quantity": "0.054"},
+        ])
+        st_persisted = {
+            "direction": "SELL", "outcome": "PENDING", "shark_order_placed": True,
+            "entry": 3668.69, "initial_sl": 3699.87, "cur_sl": 3688.36, "tp1": 3612.57,
+            "early_cut_locked": True, "target_r": 1.8, "full_trail_mode": True, "tf_label": "1H",
+        }
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["XAU/USDT"] = {"timeframes": {"1H": {"adx": 24.0, "adx_prev": 23.5}}}
+            with patch("state.get_latest_symbol_state", return_value=st_persisted), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("indicators.get_min_sl_percent", return_value=0.0085), \
+                 patch("indicators.get_sl_cap_percent", return_value=0.015), \
+                 patch("market_cache.is_commodity_symbol", return_value=True), \
+                 patch("market_cache.is_stock_symbol", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=3685.0)):
+                await ex_restart.sync_and_manage_live_orders(MagicMock())
+            ex_restart.modify_stop_loss.assert_not_awaited()
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+    async def test_dashboard_active_position_direction_tp2_leverage(self):
+        import tempfile
+        import web_dashboard as wd
+        import executor as ex_mod
+
+        fake_acc = ex_mod.SharkExchangeExecutor("Main_Account", "k_test_1234567", "s_test_1234567", is_primary_risk_source=True)
+        fake_acc.leverage = 20
+        fake_acc.usd_inr_rate = 102.0
+        fake_acc.get_open_positions = AsyncMock(return_value=[{
+            "contractName": "BTCUSDT", "positionType": "LONG", "quantity": "0.01",
+            "entryPrice": "95000", "leverage": 20, "createdAt": "2026-12-17T01:00:00Z",
+        }])
+        fake_acc.get_open_orders = AsyncMock(return_value=[
+            {"contractName": "BTCUSDT", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopPrice": "94100"},
+            {"contractName": "BTCUSDT", "type": "LIMIT", "placeType": "POSITION", "reduceOnly": True, "price": "97500"},
+        ])
+        fake_acc.shark_get = AsyncMock(return_value=(200, []))
+
+        stale_closed_short = {"direction": "SELL", "outcome": "SHARK_SL", "cur_sl": 96200, "tp1": 92000, "tp2": 91000}
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_ledger = wd.LEDGER_FILE
+            wd.LEDGER_FILE = os.path.join(tmp, "ledger.json")
+            wd._last_real_stats_cache.clear()
+            try:
+                with patch.object(ex_mod.executor, "accounts", [fake_acc]), \
+                     patch.object(ex_mod.executor, "get_account", return_value=fake_acc), \
+                     patch.object(wd, "_fetch_wallet_and_funding_async", AsyncMock(return_value={
+                         "st": 200, "raw_total": 50000.0, "raw_avail": 45000.0, "raw_locked": 5000.0,
+                         "wallet_api_ok": True, "funding_balance": 0.0, "funding_api_ok": True,
+                     })), \
+                     patch.object(wd, "_ensure_full_tx_archive_async", AsyncMock(return_value=False)), \
+                     patch.object(wd, "_fetch_transaction_history_with_catchup_async", AsyncMock(return_value=(200, []))), \
+                     patch.object(wd, "_fetch_closed_positions_with_pagination_async", AsyncMock(return_value=(200, []))), \
+                     patch.object(wd, "fetch_live_market_price", AsyncMock(return_value=95950.0)), \
+                     patch("state.get_latest_symbol_state", return_value=stale_closed_short):
+                    payload = await wd.get_real_live_dashboard_payload_async(MagicMock(), account_identifier="1")
+                self.assertEqual(len(payload["active_positions"]), 1)
+                pos0 = payload["active_positions"][0]
+                self.assertEqual(pos0["current_sl"], 94100.0)
+                self.assertEqual(pos0["tp1"], 97500.0)
+                self.assertEqual(pos0["tp2"], 97500.0)
+                self.assertEqual(pos0["leverage"], 20)
+                self.assertAlmostEqual(pos0["pnl_pct"], 20.0, places=2)
+            finally:
+                wd.LEDGER_FILE = orig_ledger
+                wd._last_real_stats_cache.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

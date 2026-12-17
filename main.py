@@ -2965,6 +2965,7 @@ async def main_loop():
                                             cand,
                                             t_qty,
                                             filled_immediately=bool(shark_res.get("filled_immediately")),
+                                            executed_res=shark_res,
                                         )
                                         record_trade_activity_ts()
                                         reset_quiet_scan_stats()

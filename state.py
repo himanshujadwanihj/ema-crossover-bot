@@ -133,11 +133,13 @@ def release_unfilled_cooldowns(symbol: str) -> None:
         pass
 
 
-def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, filled_immediately: bool = False) -> str:
+def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, filled_immediately: bool = False, executed_res: dict = None) -> str:
     """
     Ensures exact state entry exists (even for promoted silent-execution candidates or previously
     cancelled orders) and records fresh shark_order_placed=True timestamps so 30m limit expiry starts now.
+    Always stores Shark-scaled contract prices (e.g. 1000PEPEUSDT), overwriting unscaled mark_sent placeholders.
     """
+    from config import get_symbol_price_multiplier
     state_key = _make_key(sym, cand["unique_key"], sig, cand["candle_ts"])
     now_iso = datetime.now(timezone.utc).isoformat()
     entry_adx_val = cand.get("entry_adx_1h") if cand.get("entry_adx_1h") is not None else cand.get("adx")
@@ -147,26 +149,43 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
         entry_adx_val = None
     is_chop_entry = bool(cand.get("is_choppy_entry"))
     from indicators import FULL_TRAIL_DEFAULT_TARGET_R
-    cand_entry = float(cand.get("entry") or 0.0)
-    cand_sl = float(cand.get("sl") or 0.0)
-    cand_tp1 = float(cand.get("tp1") or 0.0)
+    raw_entry = float(cand.get("entry") or 0.0)
+    raw_sl = float(cand.get("sl") or 0.0)
+    raw_tp = float(cand.get("tp") or 0.0)
+    raw_tp1 = float(cand.get("tp1") or 0.0)
+    raw_tp2 = float(cand.get("tp2") or 0.0)
+    raw_tp3 = float(cand.get("tp3") or 0.0)
+    mult = get_symbol_price_multiplier(sym, raw_entry) if raw_entry > 0 else 1.0
+    exec_d = executed_res if isinstance(executed_res, dict) else {}
+    cand_entry = float(exec_d.get("entry") or (raw_entry * mult) or 0.0)
+    cand_sl = float(exec_d.get("sl") or (raw_sl * mult) or 0.0)
+    cand_tp1 = float(exec_d.get("tp1") or (raw_tp1 * mult) or 0.0)
+    cand_tp2 = float(exec_d.get("tp2") or (raw_tp2 * mult) or cand_tp1)
+    cand_tp3 = float(exec_d.get("tp3") or (raw_tp3 * mult) or cand_tp2)
+    cand_tp = float(exec_d.get("tp1") or (raw_tp * mult) or cand_tp1)
     eff_cand_target_r = float(cand.get("target_r") or 0.0)
     if eff_cand_target_r <= 0 and cand_entry > 0 and cand_sl > 0 and cand_entry != cand_sl and cand_tp1 > 0:
         eff_cand_target_r = round(abs(cand_tp1 - cand_entry) / abs(cand_entry - cand_sl), 2)
     if eff_cand_target_r <= 0:
         eff_cand_target_r = FULL_TRAIL_DEFAULT_TARGET_R
     existing = _load().get(state_key)
-    if not isinstance(existing, dict) or str(existing.get("outcome") or "").upper().startswith("CANCELLED_"):
+    existing_is_live = (
+        isinstance(existing, dict)
+        and bool(existing.get("shark_order_placed"))
+        and not str(existing.get("outcome") or "").upper().startswith("CANCELLED_")
+    )
+    if not existing_is_live:
         mark_sent(
             sym,
             cand["unique_key"],
             sig,
             cand["candle_ts"],
-            entry=cand.get("entry", 0.0),
-            sl=cand.get("sl", 0.0),
-            tp=cand.get("tp", 0.0),
-            tp1=cand.get("tp1", 0.0),
-            tp2=cand.get("tp2", 0.0),
+            entry=cand_entry,
+            sl=cand_sl,
+            tp=cand_tp,
+            tp1=cand_tp1,
+            tp2=cand_tp2,
+            tp3=cand_tp3,
             target_r=eff_cand_target_r,
             auto_be_r=cand.get("auto_be_r", 0.0),
             limit_expire_mins=cand.get("limit_expire_mins"),
@@ -178,6 +197,18 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
             trail_gap_r=cand.get("trail_gap_r", 0.0),
         )
     prog_extra = {"is_choppy_entry": is_chop_entry}
+    old_entry = float((existing or {}).get("entry") or 0.0) if isinstance(existing, dict) else 0.0
+    if not existing_is_live or (old_entry > 0 and cand_entry > 0 and abs(cand_entry / old_entry) >= 10.0):
+        prog_extra.update({
+            "entry": cand_entry,
+            "sl": cand_sl,
+            "initial_sl": cand_sl,
+            "cur_sl": cand_sl,
+            "tp": cand_tp,
+            "tp1": cand_tp1,
+            "tp2": cand_tp2,
+            "tp3": cand_tp3,
+        })
     if cand.get("tf_label"):
         prog_extra["tf_label"] = str(cand.get("tf_label")).upper()
     if entry_adx_val is not None:
@@ -293,6 +324,7 @@ def get_latest_symbol_state(symbol: str) -> dict:
     state = _load()
 
     def _prepare(key, val):
+        from config import get_symbol_price_multiplier
         res = dict(val)
         parts = key.split("|")
         # If signal/direction already explicitly in state dict, preserve it
@@ -305,6 +337,17 @@ def get_latest_symbol_state(symbol: str) -> dict:
             elif len(parts) >= 4 and parts[3].upper() in ("BUY", "SELL", "LONG", "SHORT"):
                 res["signal"] = parts[3].upper()
                 res["direction"] = parts[3].upper()
+        # Self-heal legacy unscaled 1000x/1Mx Spot values if read against a scaled Shark symbol
+        raw_e = float(res.get("entry") or 0.0)
+        if raw_e > 0:
+            mult = get_symbol_price_multiplier(shark_sym, raw_e)
+            if mult > 1.0:
+                scaled_e = raw_e * mult
+                for p_field in ("entry", "sl", "initial_sl", "cur_sl", "tp", "tp1", "tp2", "tp3"):
+                    pv = res.get(p_field)
+                    if pv is not None and float(pv or 0.0) > 0:
+                        if abs(scaled_e / float(pv)) >= 100.0:
+                            res[p_field] = float(pv) * mult
         return res
 
     # Priority 1: Live Shark trade that is PENDING

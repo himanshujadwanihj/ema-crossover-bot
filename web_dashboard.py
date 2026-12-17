@@ -1637,7 +1637,8 @@ def _format_closed_trades_from_raw(target_acc, st_cl: int, closed_raw, usd_inr_r
 
 async def fetch_live_market_price(session, symbol: str) -> float:
     """Fetches real-time market price across multiple exchanges (Bybit, Binance Vision, Gate, MEXC) with 3s cache."""
-    clean = symbol.replace("/", "").replace(":", "").upper()
+    from config import to_shark_symbol, get_symbol_price_multiplier
+    clean = to_shark_symbol(symbol)
     now_mono = time.monotonic()
     cached = _live_px_cache.get(clean)
     if cached and (now_mono - cached[0]) < 3.0 and cached[1] > 0:
@@ -1690,12 +1691,17 @@ async def fetch_live_market_price(session, symbol: str) -> float:
         binance_symbol = "1000SATSUSDT"
         scale_factor = 1.0
     elif clean == "1MBABYDOGEUSDT":
-        bybit_symbol = "BABYDOGE6_USDT"
+        bybit_symbol = "1000000BABYDOGEUSDT"
         binance_symbol = "BABYDOGEUSDT"
         scale_factor = 1000000.0
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     timeout = aiohttp.ClientTimeout(total=2.5)
+
+    def _cache_scaled_px(raw_px: float, force_mult: float = 1.0) -> float:
+        eff = raw_px * (force_mult if force_mult > 1.0 else get_symbol_price_multiplier(clean, raw_px))
+        _live_px_cache[clean] = (now_mono, eff)
+        return eff
 
     # 1. Bybit Linear (Fastest, zero cloud datacenter IP blocks)
     if bybit_symbol != "NATGASUSDT":
@@ -1708,8 +1714,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                     if items:
                         px = float(items[0].get("lastPrice") or items[0].get("markPrice") or 0)
                         if px > 0:
-                            _live_px_cache[clean] = (now_mono, px)
-                            return px
+                            return _cache_scaled_px(px)
         except Exception:
             pass
 
@@ -1724,9 +1729,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 data = await resp.json()
                 px = float(data.get("price") or 0)
                 if px > 0:
-                    val = px if binance_is_futures else (px * scale_factor)
-                    _live_px_cache[clean] = (now_mono, val)
-                    return val
+                    return _cache_scaled_px(px, 1.0 if binance_is_futures else scale_factor)
     except Exception:
         pass
 
@@ -1740,8 +1743,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 if isinstance(items, list) and len(items) > 0:
                     px = float(items[0].get("lastPr") or items[0].get("markPrice") or 0)
                     if px > 0:
-                        _live_px_cache[clean] = (now_mono, px)
-                        return px
+                        return _cache_scaled_px(px)
     except Exception:
         pass
 
@@ -1754,8 +1756,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 data = await resp.json()
                 px = float(data.get("data", {}).get("lastPrice") or 0)
                 if px > 0:
-                    _live_px_cache[clean] = (now_mono, px)
-                    return px
+                    return _cache_scaled_px(px)
     except Exception:
         pass
 
@@ -1769,8 +1770,7 @@ async def fetch_live_market_price(session, symbol: str) -> float:
                 if isinstance(data, list) and len(data) > 0:
                     px = float(data[0].get("last") or data[0].get("mark_price") or 0)
                     if px > 0:
-                        _live_px_cache[clean] = (now_mono, px)
-                        return px
+                        return _cache_scaled_px(px)
     except Exception:
         pass
 
@@ -1853,8 +1853,17 @@ async def get_real_live_dashboard_payload_async(
                 if entry_p <= 0 and pos_size > 0 and qty > 0:
                     entry_p = round(pos_size / qty, 6)
 
-                from state import get_latest_symbol_state
-                st_sym = get_latest_symbol_state(sym)
+                st_sym = target_acc._load_direction_matched_state(sym, sig) if hasattr(target_acc, "_load_direction_matched_state") else None
+                if not st_sym:
+                    from state import get_latest_symbol_state
+                    raw_st = get_latest_symbol_state(sym) or {}
+                    st_sig = str(raw_st.get("direction") or raw_st.get("signal") or "").upper()
+                    if (
+                        str(raw_st.get("outcome") or "PENDING").upper() == "PENDING"
+                        and (not st_sig or (st_sig in ("BUY", "LONG")) == (sig == "BUY"))
+                    ):
+                        st_sym = raw_st
+                st_sym = st_sym or {}
                 if entry_p <= 0 and st_sym:
                     entry_p = float(st_sym.get("entry") or 0)
 
@@ -1868,7 +1877,7 @@ async def get_real_live_dashboard_payload_async(
                 for o_ord in sym_orders:
                     typ_up = str(o_ord.get("type") or "").upper()
                     if typ_up in ("STOP_MARKET", "STOP_LIMIT", "STOP") or o_ord.get("linkType") == "ORDER_SL" or o_ord.get("subType") == "STOP_LOSS":
-                        sl_ord_p = float(o_ord.get("stopLossPrice") or o_ord.get("price") or o_ord.get("triggerPrice") or 0)
+                        sl_ord_p = float(o_ord.get("stopLossPrice") or o_ord.get("stopPrice") or o_ord.get("price") or o_ord.get("triggerPrice") or 0)
                         if sl_ord_p > 0:
                             sl_p = sl_ord_p
                     elif typ_up == "LIMIT" and (o_ord.get("placeType") == "POSITION" or o_ord.get("linkType") == "ORDER_TP" or o_ord.get("reduceOnly")):
@@ -1881,9 +1890,11 @@ async def get_real_live_dashboard_payload_async(
                     if sig == "SELL":
                         # For SHORT, target price is below entry
                         tp1_p = found_tps[0] if len(found_tps) == 1 else found_tps[-1]
+                        tp2_p = tp1_p if len(found_tps) == 1 else found_tps[0]
                     else:
                         # For LONG, target price is above entry
                         tp1_p = found_tps[-1] if len(found_tps) == 1 else found_tps[0]
+                        tp2_p = tp1_p if len(found_tps) == 1 else found_tps[-1]
 
                 # Sub-second Real-Time Mark Price with Multi-Exchange Fallback
                 mark_p = await fetch_live_market_price(session, sym)
@@ -1891,14 +1902,15 @@ async def get_real_live_dashboard_payload_async(
                     mark_p = float(p.get("markPrice") or p.get("lastPrice") or entry_p)
 
                 # Calculate Exact Real-Time Unrealized PnL (USD & INR)
+                pos_lev = float(p.get("leverage") or getattr(target_acc, "leverage", 10) or 10)
                 if sig == "SELL":
                     # SHORT: Profit when price drops below entry
                     pnl_usd = (entry_p - mark_p) * qty if entry_p > 0 else 0.0
-                    pnl_pct = (((entry_p - mark_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
+                    pnl_pct = (((entry_p - mark_p) / entry_p) * 100.0 * pos_lev) if entry_p > 0 else 0.0
                 else:
                     # BUY: Profit when price rises above entry
                     pnl_usd = (mark_p - entry_p) * qty if entry_p > 0 else 0.0
-                    pnl_pct = (((mark_p - entry_p) / entry_p) * 100.0 * 10) if entry_p > 0 else 0.0
+                    pnl_pct = (((mark_p - entry_p) / entry_p) * 100.0 * pos_lev) if entry_p > 0 else 0.0
 
                 upnl_inr = round(pnl_usd * executor.usd_inr_rate, 2)
                 total_live_unrealized_inr += upnl_inr
@@ -1912,6 +1924,7 @@ async def get_real_live_dashboard_payload_async(
                     "current_sl": sl_p,
                     "tp1": tp1_p,
                     "tp2": tp2_p,
+                    "leverage": int(pos_lev) if pos_lev.is_integer() else round(pos_lev, 1),
                     "unrealized_pnl_usd": round(pnl_usd, 4),
                     "unrealized_pnl_inr": upnl_inr,
                     "pnl_pct": round(pnl_pct, 2),
