@@ -6613,6 +6613,83 @@ class TestAsyncRejectRecoveryAndBbo(unittest.IsolatedAsyncioTestCase):
         finally:
             st.STATE_FILE = orig_sf
 
+    async def test_auth_stream_loop_handshake_and_bbo_retry(self):
+        import json as _json
+        import aiohttp
+        from executor import SharkExchangeExecutor
+
+        acc = SharkExchangeExecutor("Main_Account", "k_ws_123456", "s_ws_123456", is_primary_risk_source=True)
+        acc.shark_post = AsyncMock(return_value=(201, {"listenKey": "lk_test_1"}))
+        sent_frames = []
+
+        class _FakeMsg:
+            def __init__(self, data):
+                self.type = aiohttp.WSMsgType.TEXT
+                self.data = data
+
+        class _FakeWS:
+            def __init__(self):
+                self._frames = [
+                    _FakeMsg('0{"sid":"abc"}'),
+                    _FakeMsg('40/auth-stream/lk_test_1,{"pid":"1"}'),
+                    _FakeMsg('42/auth-stream/lk_test_1,' + _json.dumps(["orderFailed", {
+                        "clientOrderId": "cid_ws_1",
+                        "symbol": "1000PEPEUSDT",
+                        "status": "REJECTED",
+                        "remark": "Insufficient margin",
+                    }])),
+                ]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send_str(self, s):
+                sent_frames.append(s)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self._frames:
+                    return self._frames.pop(0)
+                acc.__dict__["_auth_stream_stop"] = True
+                raise StopAsyncIteration
+
+        acc.__dict__["_auth_stream_stop"] = False
+        with patch.object(aiohttp.ClientSession, "ws_connect", return_value=_FakeWS()):
+            await acc._auth_stream_loop()
+
+        self.assertIn("40/auth-stream/lk_test_1,", sent_frames)
+        self.assertEqual(acc._consume_order_failed_remark("cid_ws_1"), "Insufficient margin")
+
+        # Verify get_shark_bbo retries once on transient HTTP error/empty book
+        class _FakeDepthResp:
+            def __init__(self, status, data):
+                self.status = status
+                self._data = data
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return self._data
+
+        depth_responses = [
+            _FakeDepthResp(429, {}),
+            _FakeDepthResp(200, {"data": {"b": [["0.003801", "100"]], "a": [["0.003805", "100"]]}}),
+        ]
+        async with aiohttp.ClientSession() as real_sess:
+            with patch.object(aiohttp.ClientSession, "get", side_effect=depth_responses), \
+                 patch("asyncio.sleep", AsyncMock()):
+                bbo = await acc.get_shark_bbo(real_sess, "1000PEPEUSDT")
+        self.assertEqual(bbo, (0.003801, 0.003805))
+
 
 if __name__ == "__main__":
     unittest.main()

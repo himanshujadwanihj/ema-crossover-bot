@@ -844,7 +844,8 @@ class SharkExchangeExecutor:
                         await asyncio.sleep(backoff)
                         backoff = min(60.0, backoff * 1.5)
                         continue
-                    ws_url = f"wss://{self.fawss_host}/socket.io/?EIO=4&transport=websocket"
+                    ws_host = getattr(self, "fawss_host", None) or os.getenv("SHARK_FAWSS_HOST", "fawss-uds.sharkexchange.in")
+                    ws_url = f"wss://{ws_host}/socket.io/?EIO=4&transport=websocket"
                     ns_prefix = f"/auth-stream/{listen_key}"
                     started_at = time.monotonic()
                     async with ws_sess.ws_connect(
@@ -899,7 +900,10 @@ class SharkExchangeExecutor:
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                logger.debug(f"[{label}] Shark auth-stream reconnect in {backoff:.0f}s: {exc}")
+                if backoff <= 5.0:
+                    logger.warning(f"[{label}] Shark auth-stream reconnect in {backoff:.0f}s: {exc}")
+                else:
+                    logger.debug(f"[{label}] Shark auth-stream reconnect in {backoff:.0f}s: {exc}")
             if self.__dict__.get("_auth_stream_stop", False):
                 return
             await asyncio.sleep(backoff)
@@ -910,43 +914,54 @@ class SharkExchangeExecutor:
         clean_sym = clean_contract_symbol(symbol)
         if not clean_sym or not isinstance(session, aiohttp.ClientSession):
             return None, None
-        try:
-            url = f"{self.base_url}/v1/market/depth/{clean_sym}"
-            async with session.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=aiohttp.ClientTimeout(total=4),
-            ) as resp:
-                if resp.status != 200:
-                    return None, None
-                raw = await resp.json(content_type=None)
-            data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else (raw if isinstance(raw, dict) else {})
-            bids_raw = data.get("b") or data.get("bids") or []
-            asks_raw = data.get("a") or data.get("asks") or []
-            bid_prices: list[float] = []
-            for row in bids_raw:
-                try:
-                    p = float(row[0])
-                    if p > 0:
-                        bid_prices.append(p)
-                except Exception:
+        url = f"{self.base_url}/v1/market/depth/{clean_sym}"
+        for attempt in range(2):
+            try:
+                async with session.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if resp.status != 200:
+                        if attempt == 0:
+                            await asyncio.sleep(0.12)
+                            continue
+                        return None, None
+                    raw = await resp.json(content_type=None)
+                data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else (raw if isinstance(raw, dict) else {})
+                bids_raw = data.get("b") or data.get("bids") or []
+                asks_raw = data.get("a") or data.get("asks") or []
+                bid_prices: list[float] = []
+                for row in bids_raw:
+                    try:
+                        p = float(row[0])
+                        if p > 0:
+                            bid_prices.append(p)
+                    except Exception:
+                        continue
+                ask_prices: list[float] = []
+                for row in asks_raw:
+                    try:
+                        p = float(row[0])
+                        if p > 0:
+                            ask_prices.append(p)
+                    except Exception:
+                        continue
+                best_bid = max(bid_prices) if bid_prices else None
+                best_ask = min(ask_prices) if ask_prices else None
+                if best_bid is not None and best_ask is not None and best_bid <= best_ask:
+                    return best_bid, best_ask
+                if attempt == 0:
+                    await asyncio.sleep(0.12)
                     continue
-            ask_prices: list[float] = []
-            for row in asks_raw:
-                try:
-                    p = float(row[0])
-                    if p > 0:
-                        ask_prices.append(p)
-                except Exception:
-                    continue
-            best_bid = max(bid_prices) if bid_prices else None
-            best_ask = min(ask_prices) if ask_prices else None
-            if best_bid is not None and best_ask is not None and best_bid > best_ask:
                 return None, None
-            return best_bid, best_ask
-        except Exception as exc:
-            logger.debug(f"[{getattr(self, 'account_label', 'Account')}] Shark BBO lookup failed for {clean_sym}: {exc}")
-            return None, None
+            except Exception as exc:
+                if attempt == 0:
+                    await asyncio.sleep(0.12)
+                    continue
+                logger.debug(f"[{getattr(self, 'account_label', 'Account')}] Shark BBO lookup failed for {clean_sym}: {exc}")
+                return None, None
+        return None, None
 
     @staticmethod
     def _compute_chase_entry_from_bbo(
