@@ -679,6 +679,7 @@ class SharkExchangeExecutor:
         self._last_order_placed_at = 0.0
         self._bg_tasks = set()
         self._recent_closed_ts = {}  # clean_sym -> epoch sec when closed on exchange (guards parity re-entry)
+        self._initial_risk_cache = {}  # clean_sym -> per-account immutable setup & pre-BE SL baseline
 
     def _invalidate_order_caches(self) -> None:
         self._orders_cache = (0.0, None)
@@ -707,6 +708,7 @@ class SharkExchangeExecutor:
         self._tp_touch_target.pop(clean_sym, None)
         self._full_trail_peak_cache.pop(clean_sym, None)
         self._last_placed_sl.pop(clean_sym, None)
+        self.__dict__.get("_initial_risk_cache", {}).pop(clean_sym, None)
         for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail", "_market_placing", "_dir_mismatch_BUY", "_dir_mismatch_SELL"):
             self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
 
@@ -1052,7 +1054,162 @@ class SharkExchangeExecutor:
                 "MANUAL_CLOSE", "SIGNAL_ONLY_UNSUPPORTED",
             )
             or outcome_u.startswith("CANCEL")
+            or outcome_u.startswith("SHARK_")
         )
+
+    @staticmethod
+    def _is_initial_risk_side_sl(direction: str, sl_price: float, entry_price: float) -> bool:
+        """True iff sl_price sits strictly on the initial-risk side of entry_price (never BE or profit-locked)."""
+        if sl_price <= 0 or entry_price <= 0:
+            return False
+        is_buy = str(direction or "").upper() in ("BUY", "LONG")
+        return (sl_price < entry_price * 0.9995) if is_buy else (sl_price > entry_price * 1.0005)
+
+    def _record_initial_risk_snapshot(
+        self,
+        symbol: str,
+        direction: str,
+        entry_price: float,
+        initial_sl: float = 0.0,
+        tp1: float = 0.0,
+        state_entry: dict | None = None,
+        target_r: float | None = None,
+        tf_label: str = "",
+        overwrite_sl: bool = False,
+    ) -> None:
+        """Caches per-account immutable setup & pre-BE initial_sl so Primary closes never wipe Secondary risk."""
+        clean_sym = clean_contract_symbol(symbol)
+        if not clean_sym or entry_price <= 0:
+            return
+        norm_dir = "BUY" if str(direction or "").upper() in ("BUY", "LONG") else "SELL"
+        cache = self.__dict__.setdefault("_initial_risk_cache", {})
+        prev = cache.get(clean_sym)
+        if not isinstance(prev, dict) or prev.get("direction") != norm_dir:
+            prev = {"direction": norm_dir}
+            cache[clean_sym] = prev
+        prev["entry"] = float(entry_price)
+        for cand_sl in (initial_sl, (state_entry or {}).get("initial_sl")):
+            try:
+                sl_f = float(cand_sl or 0.0)
+            except (TypeError, ValueError):
+                sl_f = 0.0
+            if sl_f > 0 and self._is_initial_risk_side_sl(norm_dir, sl_f, float(entry_price)):
+                if overwrite_sl or not prev.get("initial_sl"):
+                    prev["initial_sl"] = sl_f
+        try:
+            eff_tp1 = float(tp1 or (state_entry or {}).get("tp1") or 0.0)
+        except (TypeError, ValueError):
+            eff_tp1 = 0.0
+        if eff_tp1 > 0:
+            prev["tp1"] = eff_tp1
+            prev["tp2"] = eff_tp1
+            prev["tp3"] = eff_tp1
+        try:
+            eff_tr = float(target_r or (state_entry or {}).get("target_r") or 0.0)
+        except (TypeError, ValueError):
+            eff_tr = 0.0
+        if eff_tr > 0:
+            prev["target_r"] = eff_tr
+        if tf_label:
+            prev["tf_label"] = str(tf_label).upper()
+        if isinstance(state_entry, dict):
+            for k in (
+                "unique_key", "tf_label", "is_choppy_entry", "entry_adx",
+                "full_trail_mode", "trail_trigger_r", "trail_lock_r",
+                "trail_gap_r", "auto_be_r", "is_eth_tight_squeeze",
+            ):
+                if k in state_entry and state_entry[k] is not None and state_entry[k] != "":
+                    prev[k] = state_entry[k]
+
+    def _get_cached_setup_state(self, symbol: str, direction: str) -> dict | None:
+        """Returns a fresh copy of cached immutable setup metadata for an active live position."""
+        clean_sym = clean_contract_symbol(symbol)
+        if not clean_sym:
+            return None
+        norm_dir = "BUY" if str(direction or "").upper() in ("BUY", "LONG") else "SELL"
+        cached = (self.__dict__.get("_initial_risk_cache") or {}).get(clean_sym)
+        if not isinstance(cached, dict) or cached.get("direction") != norm_dir:
+            return None
+        return dict(cached)
+
+    def _recover_immutable_setup_for_secondary(
+        self,
+        symbol: str,
+        direction: str,
+        pos_time: datetime | None,
+        entry_price: float,
+    ) -> dict | None:
+        """Recovers immutable trade setup (initial_sl/target_r/tf_label) on Secondary when Primary closed the shared state."""
+        if self._can_mutate_global_state() or getattr(self, "account_id", None) is not None or pos_time is None:
+            return None
+        clean_sym = clean_contract_symbol(symbol)
+        if not clean_sym or entry_price <= 0:
+            return None
+        try:
+            from state import get_latest_symbol_state
+            st = get_latest_symbol_state(clean_sym)
+        except Exception:
+            return None
+        if not isinstance(st, dict) or not st.get("shark_order_placed"):
+            return None
+        out_u = str(st.get("outcome") or "").strip().upper()
+        if out_u.startswith("CANCEL"):
+            return None
+        if not self._is_state_direction_match(st, direction):
+            return None
+        st_entry_px = float(st.get("entry") or st.get("entry_price") or st.get("price") or 0.0)
+        if st_entry_px > 0 and abs(st_entry_px - entry_price) / entry_price > 0.02:
+            return None
+        st_ts_sec = self._parse_any_ts_sec(st.get("limit_placed_at") or st.get("opened_at") or st.get("sent_at"))
+        if st_ts_sec is None or abs(pos_time.timestamp() - st_ts_sec) > 3600.0:
+            return None
+        self._record_initial_risk_snapshot(clean_sym, direction, entry_price, state_entry=st)
+        return self._get_cached_setup_state(clean_sym, direction)
+
+    def _resolve_position_risk_baseline(
+        self,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        live_sl_order_p: float,
+        state_entry: dict | None,
+        tp1: float | None = None,
+    ) -> tuple[float, float, float, float, bool]:
+        """Resolves (orig_sl_stored, risk_step, orig_risk_step, be_risk_step, sl_already_protected) safely."""
+        cached_risk = self._get_cached_setup_state(sym, direction) or {}
+        eff_state = state_entry or cached_risk
+        sl_already_protected = self._has_trailed_or_be_sl(sym, direction, entry_price, live_sl_order_p, state_entry)
+        orig_cand = float((state_entry or {}).get("initial_sl") or cached_risk.get("initial_sl") or 0.0)
+        orig_sl_stored = orig_cand if self._is_initial_risk_side_sl(direction, orig_cand, entry_price) else 0.0
+        live_is_initial = self._is_initial_risk_side_sl(direction, live_sl_order_p, entry_price)
+
+        if orig_sl_stored > 0:
+            orig_risk_step = abs(entry_price - orig_sl_stored)
+            if sl_already_protected or not live_is_initial:
+                return orig_sl_stored, orig_risk_step, orig_risk_step, orig_risk_step, sl_already_protected
+            risk_step = abs(entry_price - live_sl_order_p)
+            be_risk_step = min(risk_step, orig_risk_step) if (risk_step > 0 and orig_risk_step > 0) else (risk_step or orig_risk_step)
+            return orig_sl_stored, risk_step, orig_risk_step, be_risk_step, sl_already_protected
+
+        if not sl_already_protected and live_is_initial:
+            risk_step = abs(entry_price - live_sl_order_p)
+            return 0.0, risk_step, risk_step, risk_step, sl_already_protected
+
+        eff_tp = float(tp1 or eff_state.get("tp1") or 0.0)
+        is_buy = str(direction or "").upper() in ("BUY", "LONG")
+        tp_valid_profit = bool(
+            eff_tp > 0 and entry_price > 0 and (
+                (is_buy and eff_tp > entry_price * 1.001)
+                or ((not is_buy) and eff_tp < entry_price * 0.999)
+            )
+        )
+        if tp_valid_profit:
+            inferred_r = max(1.0, float(_resolve_target_r(eff_state) or 1.5))
+            risk_step = abs(eff_tp - entry_price) / inferred_r
+        else:
+            from indicators import get_min_sl_percent, infer_tf_label_from_state
+            risk_step = entry_price * max(0.015, get_min_sl_percent(sym, tf_label=infer_tf_label_from_state(eff_state)))
+        return 0.0, risk_step, risk_step, risk_step, sl_already_protected
 
     @staticmethod
     def _is_state_direction_match(st: dict | None, live_direction: str) -> bool:
@@ -2917,6 +3074,16 @@ class SharkExchangeExecutor:
                 self._tp_touch_target.pop(clean_sym, None)
 
                 # Update state so downstream monitoring uses unified 100% TP1 (per-tenant DB isolated)
+                self._record_initial_risk_snapshot(
+                    clean_sym,
+                    pos_direction,
+                    fill_price or entry or 0.0,
+                    initial_sl=actual_sl if not (is_cont_trailed or is_already_be) else 0.0,
+                    tp1=tp1,
+                    state_entry=st_entry_check,
+                    target_r=target_r,
+                    tf_label=eff_tf_pl,
+                )
                 keep_orig_init_sl = (is_cont_trailed or is_already_be) and bool(st_entry_check and st_entry_check.get("initial_sl"))
                 if self.account_id is not None:
                     self._persist_account_trade_state(
@@ -4275,8 +4442,12 @@ class SharkExchangeExecutor:
                 ):
                     continue
 
-                # Enforce strict direction isolation + pre-commit _expected_trade_meta priority
+                # Enforce strict direction isolation + pre-commit _expected_trade_meta + per-account risk cache
                 state_entry = self._load_direction_matched_state(sym, direction)
+                if state_entry is not None and entry_price > 0:
+                    self._record_initial_risk_snapshot(sym, direction, entry_price, state_entry=state_entry)
+                elif state_entry is None:
+                    state_entry = self._get_cached_setup_state(sym, direction)
 
                 if entry_price <= 0 or pos_qty == 0:
                     continue
@@ -4302,6 +4473,8 @@ class SharkExchangeExecutor:
                             if pos_time.tzinfo is None: pos_time = pos_time.replace(tzinfo=timezone.utc)
                     except Exception:
                         pass
+                if state_entry is None:
+                    state_entry = self._recover_immutable_setup_for_secondary(sym, direction, pos_time, entry_price)
 
                 # 1. 20-Hour Position Timeout
                 if pos_time and (now_utc - pos_time).total_seconds() >= 20 * 3600:
@@ -4394,15 +4567,17 @@ class SharkExchangeExecutor:
                             tp1 = tp2 = tp3 = max(tp_dir_cands)
 
                 live_sl_order_p = _order_sl_price(sl_orders[0]) if sl_orders else 0
-                orig_sl_stored = float(state_entry.get("initial_sl") or 0) if state_entry else 0
-                sl_already_protected = self._has_trailed_or_be_sl(sym, direction, entry_price, live_sl_order_p, state_entry)
-                if sl_already_protected and orig_sl_stored > 0 and orig_sl_stored != entry_price:
-                    initial_sl_val = orig_sl_stored
-                else:
-                    initial_sl_val = live_sl_order_p or orig_sl_stored
-                risk_step = abs(entry_price - initial_sl_val) if (initial_sl_val > 0 and initial_sl_val != entry_price) else (entry_price * 0.015)
-                orig_risk_step = abs(entry_price - orig_sl_stored) if (orig_sl_stored > 0 and orig_sl_stored != entry_price) else risk_step
-                be_risk_step = min(risk_step, orig_risk_step) if (risk_step > 0 and orig_risk_step > 0) else (risk_step or orig_risk_step)
+                orig_sl_stored, risk_step, orig_risk_step, be_risk_step, sl_already_protected = self._resolve_position_risk_baseline(
+                    sym, direction, entry_price, live_sl_order_p, state_entry, tp1=tp1
+                )
+                self._record_initial_risk_snapshot(
+                    sym,
+                    direction,
+                    entry_price,
+                    initial_sl=live_sl_order_p if not sl_already_protected else 0.0,
+                    tp1=tp1 or 0.0,
+                    state_entry=state_entry,
+                )
 
                 # Anti-Shock Breakeven Shield: protect opposing open altcoin winners >= +0.7R when BTC shocks
                 if pos_qty_abs > 0 and sl_orders and mark_p > 0:
@@ -5205,8 +5380,16 @@ class SharkExchangeExecutor:
                                 state_entry and st_dir_ah and (state_entry.get("continuation_trailed") or is_trailed_state_sl)
                             )
                             is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0)) or is_cont_protected
+                            is_intentionally_tightened = any(
+                                bool(self._tp_sl_heal_lock.get(sym + suf))
+                                for suf in (
+                                    "_failed_reclaim_done", "_stagnation_done", "_mid_lock",
+                                    "_btc_sweep_lock", "_full_trail", "_auto_be",
+                                    "_night_be", "_shock_be", "_cont_entry_sl",
+                                )
+                            )
                             is_at_or_in_profit_sl = self._is_sl_at_breakeven(direction, sl_p_raw, entry_price) or self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
-                            is_protected = is_trailed or is_at_or_in_profit_sl
+                            is_protected = is_trailed or is_at_or_in_profit_sl or is_intentionally_tightened
                             min_dist_threshold = round_price(sym, entry_price * (1.0 - min_sl_pct if direction == "BUY" else 1.0 + min_sl_pct))
                             is_too_tight = not is_protected and ((direction == "BUY" and sl_p_raw > min_dist_threshold) or (direction == "SELL" and sl_p_raw < min_dist_threshold))
 
@@ -5223,6 +5406,7 @@ class SharkExchangeExecutor:
                                     self._tp_sl_heal_lock[sym + "_sl_adjust"] = time.time()
                                     if min_dist_threshold > 0 and min_dist_threshold != entry_price:
                                         risk_step = abs(entry_price - min_dist_threshold)
+                                        self._record_initial_risk_snapshot(sym, direction, entry_price, initial_sl=min_dist_threshold, overwrite_sl=True)
                                         self._tp_sl_heal_lock.pop(sym + "_enforced_tp1", None)
                                         self._tp_sl_heal_lock.pop(sym + "_tp1_realigned", None)
                                         self._tp_sl_heal_lock.pop(sym + "_tp", None)
