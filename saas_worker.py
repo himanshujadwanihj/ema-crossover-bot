@@ -916,6 +916,7 @@ async def dispatch_candidate_batch(
                     auto_be_r=cand.get("auto_be_r"),
                     tf_label=str(cand.get("tf_label") or ""),
                     unique_key=str(cand.get("unique_key") or ""),
+                    is_runaway_chase=bool(cand.get("is_runaway_chase", False)),
                 )
             except Exception as e_exec:
                 logger.error(f"Unhandled exception executing {sym} [{sig}]: {e_exec}", exc_info=True)
@@ -972,16 +973,28 @@ async def dispatch_candidate_batch(
                 reset_quiet_scan_stats()
             except Exception:
                 pass
-        elif shark_res and shark_res.get("status") in ("skipped", "error") and notify_rejection_cb:
+        elif shark_res and shark_res.get("status") in ("skipped", "error"):
             fail_reason = shark_res.get("reason", "Broker execution rejected")
-            if shark_res.get("unsupported_contract") and not is_saas_web:
-                try:
-                    from state import update_trade_outcome, _make_key
-                    st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
-                    update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
-                except Exception:
-                    pass
-            await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
+            if shark_res.get("unsupported_contract"):
+                if not is_saas_web:
+                    try:
+                        from state import update_trade_outcome, _make_key
+                        st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
+                        update_trade_outcome(st_k, "SIGNAL_ONLY_UNSUPPORTED")
+                    except Exception:
+                        pass
+                logger.info(f"ℹ️ SIGNAL-ONLY (NOT LISTED ON SHARK): {sym} [{sig}] — {fail_reason}")
+            else:
+                if shark_res.get("status") == "error" and not is_saas_web:
+                    try:
+                        from state import update_trade_outcome, release_unfilled_cooldowns, _make_key
+                        st_k = _make_key(sym, cand.get("unique_key"), sig, cand.get("candle_ts"))
+                        update_trade_outcome(st_k, "REJECTED_EXCHANGE")
+                        release_unfilled_cooldowns(sym)
+                    except Exception:
+                        pass
+                if notify_rejection_cb:
+                    await notify_rejection_cb(sym, sig, f"Shark Broker: {fail_reason}", cand=cand)
 
     return [results_by_idx[i] for i in sorted(results_by_idx)]
 

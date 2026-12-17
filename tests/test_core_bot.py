@@ -7896,5 +7896,226 @@ class TestStrictAuditFixes(unittest.IsolatedAsyncioTestCase):
                 wd._last_real_stats_cache.clear()
 
 
+class TestAsyncRejectRecoveryAndBbo(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from executor import clear_shark_contract_caches
+        clear_shark_contract_caches()
+
+    def tearDown(self):
+        from executor import clear_shark_contract_caches
+        clear_shark_contract_caches()
+
+    async def test_shark_exchange_info_precache_blocks_unlisted_initusdt(self):
+        import aiohttp
+        from executor import (
+            SharkExchangeExecutor,
+            MultiAccountExecutor,
+            refresh_shark_supported_contracts,
+            is_unsupported_shark_contract,
+        )
+
+        listed = [{"name": sym, "status": "TRADING"} for sym in (
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "UNIUSDT",
+            "ENAUSDT", "1000PEPEUSDT", "TAOUSDT", "LINKUSDT", "XAUUSDT",
+        )]
+
+        class _FakeResp:
+            def __init__(self, status, data):
+                self.status = status
+                self._data = data
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return self._data
+
+        async with aiohttp.ClientSession() as real_sess:
+            with patch.object(aiohttp.ClientSession, "get", return_value=_FakeResp(200, {"contracts": listed})):
+                ok = await refresh_shark_supported_contracts(real_sess, force=True)
+
+        self.assertTrue(ok)
+        self.assertFalse(is_unsupported_shark_contract("BTCUSDT"))
+        self.assertTrue(is_unsupported_shark_contract("INITUSDT"))
+
+        acc = SharkExchangeExecutor("Main_Account", "k_main_123456", "s_main_123456", is_primary_risk_source=True)
+        acc.update_leverage = AsyncMock()
+        acc.shark_post = AsyncMock()
+        multi = MultiAccountExecutor()
+        multi.accounts = [acc]
+        res = await multi.execute_signal_trade(
+            MagicMock(), "INIT/USDT", "BUY", 0.42, 0.40, 0.46, 0.48,
+            is_runaway_chase=True,
+        )
+        self.assertEqual(res["status"], "skipped")
+        self.assertTrue(res.get("unsupported_contract"))
+        acc.update_leverage.assert_not_awaited()
+        acc.shark_post.assert_not_awaited()
+
+    async def test_multi_account_chase_bbo_anchoring_and_slippage_skip(self):
+        from executor import SharkExchangeExecutor, MultiAccountExecutor
+
+        submitted_prices = {}
+
+        def _make_acc(name):
+            acc = SharkExchangeExecutor(name, f"k_{name}_12345", f"s_{name}_12345", is_primary_risk_source=(name == "Main_Account"))
+            acc.usd_inr_rate = 95.0
+            acc.get_open_position = AsyncMock(return_value=None)
+            acc._last_positions_fetch_ok = True
+            acc.has_active_trade_on_exchange = AsyncMock(return_value=False)
+            acc.get_available_margin_inr = AsyncMock(return_value=50000.0)
+            acc.get_wallet_balance_summary = AsyncMock(return_value="")
+            acc.update_leverage = AsyncMock(return_value=True)
+            acc.send_alert = AsyncMock()
+
+            async def _fake_post(session, endpoint, payload, **kwargs):
+                if endpoint == "/v1/order/place-order":
+                    submitted_prices[name] = (payload.get("type"), float(payload.get("price") or 0.0))
+                    return 201, {"orderId": f"ord_{name}", "clientOrderId": f"cid_{name}", "status": "NEW"}
+                return 200, {}
+
+            acc.shark_post = AsyncMock(side_effect=_fake_post)
+            acc.shark_get = AsyncMock(return_value=(200, {"status": "NEW", "executedQty": "0"}))
+            return acc
+
+        acc1 = _make_acc("Main_Account")
+        acc2 = _make_acc("Anuj Sharma")
+        acc1.get_shark_bbo = AsyncMock(return_value=(0.003904, 0.003905))
+        multi = MultiAccountExecutor()
+        multi.accounts = [acc1, acc2]
+
+        with patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_pre_night_purge_window", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")):
+            res_ok = await multi.execute_signal_trade(
+                MagicMock(), "PEPE/USDT", "BUY", 3.9e-06, 3.8e-06, 4.1e-06, 4.2e-06,
+                is_runaway_chase=True,
+            )
+
+        self.assertEqual(res_ok["status"], "success")
+        self.assertEqual(submitted_prices["Main_Account"][0], "LIMIT")
+        self.assertEqual(submitted_prices["Main_Account"][1], submitted_prices["Anuj Sharma"][1])
+        self.assertGreaterEqual(submitted_prices["Main_Account"][1], 0.003905)
+
+        submitted_prices.clear()
+        acc1.get_shark_bbo = AsyncMock(return_value=(0.003922, 0.003924))
+        with patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_pre_night_purge_window", return_value=False):
+            res_skip = await multi.execute_signal_trade(
+                MagicMock(), "PEPE/USDT", "BUY", 3.9e-06, 3.8e-06, 4.1e-06, 4.2e-06,
+                is_runaway_chase=True,
+            )
+        self.assertEqual(res_skip["status"], "skipped")
+        self.assertEqual(submitted_prices, {})
+
+    async def test_async_reject_recovery_via_market_and_hard_refusal_guard(self):
+        from executor import SharkExchangeExecutor
+
+        can_hard, _, msg_hard = SharkExchangeExecutor._evaluate_async_reject_recovery(
+            side="BUY", order_price=0.395, sl_price=0.388, tp1_price=0.408,
+            best_bid=0.3952, best_ask=0.3954, remark="Insufficient margin for position",
+            is_runaway_chase=True,
+        )
+        self.assertFalse(can_hard)
+        self.assertIn("Hard broker refusal", msg_hard)
+
+        can_drift, _, _ = SharkExchangeExecutor._evaluate_async_reject_recovery(
+            side="BUY", order_price=0.395, sl_price=0.388, tp1_price=0.408,
+            best_bid=0.3968, best_ask=0.3970, remark="",
+            is_runaway_chase=True,
+        )
+        self.assertFalse(can_drift)
+
+        can_wide_spread, _, _ = SharkExchangeExecutor._evaluate_async_reject_recovery(
+            side="BUY", order_price=0.395, sl_price=0.388, tp1_price=0.408,
+            best_bid=0.3920, best_ask=0.3952, remark="",
+            is_runaway_chase=True,
+        )
+        self.assertFalse(can_wide_spread)
+
+        acc = SharkExchangeExecutor("Main_Account", "k_ada_123456", "s_ada_123456", is_primary_risk_source=True)
+        acc.usd_inr_rate = 95.0
+        acc.get_open_position = AsyncMock(return_value=None)
+        acc._last_positions_fetch_ok = True
+        acc.has_active_trade_on_exchange = AsyncMock(return_value=False)
+        acc.get_available_margin_inr = AsyncMock(return_value=50000.0)
+        acc.get_wallet_balance_summary = AsyncMock(return_value="")
+        acc.update_leverage = AsyncMock(return_value=True)
+        acc.place_tp_limits = AsyncMock(return_value=True)
+        acc.send_alert = AsyncMock()
+        acc.get_shark_bbo = AsyncMock(return_value=(0.3952, 0.3955))
+
+        placed_payloads = []
+
+        async def _fake_post(session, endpoint, payload, **kwargs):
+            if endpoint == "/v1/order/place-order":
+                placed_payloads.append(dict(payload))
+                if payload.get("type") == "LIMIT":
+                    return 201, {"orderId": "ord_ada_limit_1", "clientOrderId": "cid_ada_limit_1", "status": "NEW"}
+                return 201, {"orderId": "ord_ada_mkt_2", "clientOrderId": "cid_ada_mkt_2", "status": "FILLED", "avgPrice": "0.3955"}
+            return 200, {}
+
+        acc.shark_post = AsyncMock(side_effect=_fake_post)
+        acc.shark_get = AsyncMock(return_value=(200, {"status": "REJECTED", "executedQty": "0"}))
+
+        with patch("config.is_weekend_trading_blocked", return_value=False), \
+             patch("config.is_night_maintenance_window", return_value=False), \
+             patch("config.is_pre_night_purge_window", return_value=False), \
+             patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("asyncio.sleep", AsyncMock()):
+            res = await acc.execute_signal_trade(
+                MagicMock(), "ADA/USDT", "BUY", 0.395, 0.388, 0.408, 0.415,
+                is_runaway_chase=True, _bbo_pre_anchored=True,
+            )
+
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(res.get("recovered_from_async_reject"))
+        self.assertTrue(res.get("filled_immediately"))
+        self.assertEqual([p.get("type") for p in placed_payloads], ["LIMIT", "MARKET"])
+        self.assertGreater(float(placed_payloads[1].get("stopLossPrice") or 0.0), 0.0)
+        acc.place_tp_limits.assert_awaited()
+
+    async def test_notify_rejection_pepe_scaling_and_state_cleanup(self):
+        import tempfile
+        import main as bot_main
+        import state as st
+
+        sent_msgs = []
+
+        async def _cap_send(chat_id, msg, **kwargs):
+            sent_msgs.append(msg)
+            return True
+
+        with patch("telegram_bot.send_text_to_chat", side_effect=_cap_send):
+            await bot_main.notify_signal_rejection(
+                "PEPE/USDT",
+                "BUY",
+                "Shark Broker: test rejection notice",
+                cand={"entry": 3.9e-06, "sl": 3.8e-06, "tp1": 4.1e-06, "candle_ts": 987654321},
+            )
+
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertIn("0.0039", sent_msgs[0])
+        self.assertIn("1000PEPEUSDT", sent_msgs[0])
+        self.assertNotIn("3.9e-06", sent_msgs[0])
+
+        orig_sf = st.STATE_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                st.STATE_FILE = os.path.join(tmp_dir, "test_signal_state.json")
+                test_key = st._make_key("ADA/USDT", "rc_test", "BUY", "999888777")
+                st.mark_sent("ADA/USDT", "rc_test", "BUY", "999888777", entry=0.395, sl=0.388, tp1=0.408, tp2=0.415)
+                st.update_trade_outcome(test_key, "REJECTED_EXCHANGE")
+                st.release_unfilled_cooldowns("ADA/USDT")
+                saved = st._load().get(test_key, {})
+                self.assertEqual(saved.get("outcome"), "REJECTED_EXCHANGE")
+        finally:
+            st.STATE_FILE = orig_sf
+
+
 if __name__ == "__main__":
     unittest.main()

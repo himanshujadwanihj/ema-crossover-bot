@@ -43,6 +43,10 @@ _SYMBOL_MAX_QTY_DECIMALS: dict[str, int] = {}
 _SYMBOL_MIN_ORDER_QTY_OVERRIDES: dict[str, float] = {}
 _UNSUPPORTED_SHARK_CONTRACTS: dict[str, float] = {}
 _UNSUPPORTED_CONTRACT_TTL_SECONDS = 21600.0
+_SUPPORTED_SHARK_CONTRACTS: set[str] = set()
+_SUPPORTED_SHARK_CONTRACTS_TS: float = 0.0
+_SUPPORTED_CONTRACTS_TTL_SECONDS = 3600.0
+_SUPPORTED_CONTRACTS_FETCH_LOCKS: dict[int, asyncio.Lock] = {}
 _UNSUPPORTED_CONTRACT_RE = re.compile(r"(?:['\"]?error['\"]?\s*[:=]\s*['\"]?2303['\"]?|contract\s+pair\s+not\s+found)", re.IGNORECASE)
 _PRICE_PRECISION_RE = re.compile(r"price\s+precision\s+should\s+be\s+less\s+than\s+(\d+)", re.IGNORECASE)
 _QTY_PRECISION_RE = re.compile(r"quantity\s+precision\s+should\s+be\s+less\s+than\s+(\d+)", re.IGNORECASE)
@@ -50,10 +54,13 @@ _MIN_QTY_RE = re.compile(r"(?:min(?:imum)?\s+(?:order\s+)?(?:quantity|size|amoun
 
 
 def clear_shark_contract_caches() -> None:
+    global _SUPPORTED_SHARK_CONTRACTS_TS
     _SYMBOL_MAX_PRICE_DECIMALS.clear()
     _SYMBOL_MAX_QTY_DECIMALS.clear()
     _SYMBOL_MIN_ORDER_QTY_OVERRIDES.clear()
     _UNSUPPORTED_SHARK_CONTRACTS.clear()
+    _SUPPORTED_SHARK_CONTRACTS.clear()
+    _SUPPORTED_SHARK_CONTRACTS_TS = 0.0
 
 
 def is_unsupported_shark_contract(symbol: str) -> bool:
@@ -61,12 +68,92 @@ def is_unsupported_shark_contract(symbol: str) -> bool:
     if not clean_sym:
         return False
     ts = _UNSUPPORTED_SHARK_CONTRACTS.get(clean_sym)
-    if ts is None:
+    if ts is not None:
+        if (time.monotonic() - ts) >= _UNSUPPORTED_CONTRACT_TTL_SECONDS:
+            _UNSUPPORTED_SHARK_CONTRACTS.pop(clean_sym, None)
+        else:
+            return True
+    if _SUPPORTED_SHARK_CONTRACTS and (time.monotonic() - _SUPPORTED_SHARK_CONTRACTS_TS) < _SUPPORTED_CONTRACTS_TTL_SECONDS:
+        if clean_sym not in _SUPPORTED_SHARK_CONTRACTS:
+            return True
+    return False
+
+
+def _parse_shark_exchange_info_contracts(payload) -> set[str]:
+    """Extracts active listed contract symbols from Shark /v1/exchange/exchangeInfo."""
+    raw_list: list = []
+    if isinstance(payload, list):
+        raw_list = payload
+    elif isinstance(payload, dict):
+        inner = payload.get("data") if isinstance(payload.get("data"), (dict, list)) else payload
+        if isinstance(inner, list):
+            raw_list = inner
+        elif isinstance(inner, dict):
+            for key in ("contracts", "symbols", "instruments", "markets"):
+                if isinstance(inner.get(key), list):
+                    raw_list = inner[key]
+                    break
+    inactive_statuses = {"DELISTED", "INACTIVE", "DISABLED", "CLOSED", "SETTLED", "BREAK", "HALT"}
+    loaded: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        sym_raw = item.get("name") or item.get("symbol") or item.get("contractName") or ""
+        sym_name = clean_contract_symbol(str(sym_raw))
+        if not sym_name:
+            continue
+        status_val = str(item.get("status") or item.get("contractStatus") or "").strip().upper()
+        if status_val in inactive_statuses:
+            continue
+        loaded.add(sym_name)
+    return loaded
+
+
+async def refresh_shark_supported_contracts(session, force: bool = False) -> bool:
+    """Refreshes the positive cache of listed Shark contracts from public exchangeInfo."""
+    global _SUPPORTED_SHARK_CONTRACTS_TS
+    if not isinstance(session, aiohttp.ClientSession):
         return False
-    if (time.monotonic() - ts) >= _UNSUPPORTED_CONTRACT_TTL_SECONDS:
-        _UNSUPPORTED_SHARK_CONTRACTS.pop(clean_sym, None)
-        return False
-    return True
+    if (
+        not force
+        and _SUPPORTED_SHARK_CONTRACTS
+        and (time.monotonic() - _SUPPORTED_SHARK_CONTRACTS_TS) < _SUPPORTED_CONTRACTS_TTL_SECONDS
+    ):
+        return True
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    lock = _SUPPORTED_CONTRACTS_FETCH_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SUPPORTED_CONTRACTS_FETCH_LOCKS[loop_id] = lock
+    async with lock:
+        if (
+            not force
+            and _SUPPORTED_SHARK_CONTRACTS
+            and (time.monotonic() - _SUPPORTED_SHARK_CONTRACTS_TS) < _SUPPORTED_CONTRACTS_TTL_SECONDS
+        ):
+            return True
+        try:
+            url = f"{os.getenv('SHARK_BASE_URL', 'https://api.sharkexchange.in').rstrip('/')}/v1/exchange/exchangeInfo"
+            async with session.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json(content_type=None)
+            loaded = _parse_shark_exchange_info_contracts(data)
+            if len(loaded) >= 10:
+                _SUPPORTED_SHARK_CONTRACTS.clear()
+                _SUPPORTED_SHARK_CONTRACTS.update(loaded)
+                _SUPPORTED_SHARK_CONTRACTS_TS = time.monotonic()
+                return True
+        except Exception as exc:
+            logging.getLogger("binance_ema_bot").debug(f"Shark exchangeInfo refresh skipped: {exc}")
+    return False
 
 
 def mark_unsupported_shark_contract(symbol: str) -> None:
@@ -698,6 +785,329 @@ class SharkExchangeExecutor:
         self._bg_tasks = set()
         self._recent_closed_ts = {}  # clean_sym -> epoch sec when closed on exchange (guards parity re-entry)
         self._initial_risk_cache = {}  # clean_sym -> per-account immutable setup & pre-BE SL baseline
+
+    def _auth_stream_state(self) -> tuple[dict[str, tuple[float, str]], dict[str, asyncio.Event]]:
+        """Lazily initializes auth-stream remark and rejection event stores."""
+        remarks = self.__dict__.get("_order_failed_remarks")
+        if remarks is None:
+            remarks = {}
+            self.__dict__["_order_failed_remarks"] = remarks
+        events = self.__dict__.get("_order_failed_events")
+        if events is None:
+            events = {}
+            self.__dict__["_order_failed_events"] = events
+        return remarks, events
+
+    def _register_pending_order_event(self, client_order_id: str) -> asyncio.Event | None:
+        """Creates an Event signaled immediately if auth-stream reports orderFailed."""
+        cid = str(client_order_id or "").strip()
+        if not cid:
+            return None
+        remarks, events = self._auth_stream_state()
+        now = time.time()
+        for k in list(remarks.keys()):
+            if (now - float(remarks[k][0])) > 600.0:
+                remarks.pop(k, None)
+                events.pop(k, None)
+        ev = events.get(cid)
+        if ev is None:
+            ev = asyncio.Event()
+            events[cid] = ev
+        if cid in remarks:
+            ev.set()
+        return ev
+
+    def _record_order_failed_remark(self, client_order_id: str, remark: str) -> None:
+        cid = str(client_order_id or "").strip()
+        if not cid:
+            return
+        remarks, events = self._auth_stream_state()
+        remarks[cid] = (time.time(), str(remark or "").strip())
+        ev = events.get(cid)
+        if ev is not None:
+            ev.set()
+
+    def _consume_order_failed_remark(self, client_order_id: str) -> str:
+        cid = str(client_order_id or "").strip()
+        if not cid:
+            return ""
+        remarks, events = self._auth_stream_state()
+        events.pop(cid, None)
+        entry = remarks.pop(cid, None)
+        return entry[1] if entry else ""
+
+    async def _ensure_auth_stream(self, session) -> None:
+        """Ensures background Shark /auth-stream WebSocket is listening for orderFailed remarks."""
+        if os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes"):
+            return
+        if not isinstance(session, aiohttp.ClientSession) or not self.is_configured():
+            return
+        task = self.__dict__.get("_auth_stream_task")
+        if task is not None and not task.done():
+            return
+        self.__dict__["_auth_stream_stop"] = False
+        try:
+            self.__dict__["_auth_stream_task"] = asyncio.create_task(self._auth_stream_loop())
+        except Exception as exc:
+            logger.debug(f"[{getattr(self, 'account_label', 'Account')}] auth-stream start skipped: {exc}")
+
+    async def stop_auth_stream(self) -> None:
+        """Stops the background Shark auth-stream listener cleanly."""
+        self.__dict__["_auth_stream_stop"] = True
+        task = self.__dict__.get("_auth_stream_task")
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except Exception:
+                pass
+        self.__dict__["_auth_stream_task"] = None
+
+    async def _auth_stream_loop(self) -> None:
+        """Maintains a Socket.IO v4 session on fawss-uds.sharkexchange.in to capture orderFailed remarks."""
+        label = getattr(self, "account_label", "Account")
+        backoff = 5.0
+        logged_connect = False
+        while not self.__dict__.get("_auth_stream_stop", False):
+            try:
+                async with aiohttp.ClientSession() as ws_sess:
+                    st, res = await self.shark_post(ws_sess, "/v1/retail/listen-key", {})
+                    listen_key = ""
+                    if st in (200, 201) and isinstance(res, dict):
+                        data_obj = res.get("data") if isinstance(res.get("data"), dict) else res
+                        listen_key = str(data_obj.get("listenKey") or res.get("listenKey") or "").strip()
+                    if not listen_key:
+                        await asyncio.sleep(backoff)
+                        backoff = min(60.0, backoff * 1.5)
+                        continue
+                    ws_url = f"wss://{self.fawss_host}/socket.io/?EIO=4&transport=websocket"
+                    ns_prefix = f"/auth-stream/{listen_key}"
+                    started_at = time.monotonic()
+                    async with ws_sess.ws_connect(
+                        ws_url,
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=30.0,
+                        heartbeat=20.0,
+                    ) as ws:
+                        backoff = 5.0
+                        async for msg in ws:
+                            if self.__dict__.get("_auth_stream_stop", False):
+                                return
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                    break
+                                continue
+                            raw = msg.data or ""
+                            if raw.startswith("0"):
+                                await ws.send_str(f"40{ns_prefix},")
+                            elif raw == "2" or raw.startswith("2"):
+                                await ws.send_str("3")
+                            elif raw.startswith(f"40{ns_prefix}"):
+                                if not logged_connect:
+                                    logger.info(f"🔌 [{label}] Shark auth-stream connected for live order diagnostics.")
+                                    logged_connect = True
+                            elif raw.startswith(f"42{ns_prefix},"):
+                                body = raw[len(f"42{ns_prefix},"):]
+                                try:
+                                    arr = json.loads(body)
+                                except Exception:
+                                    arr = None
+                                if isinstance(arr, list) and len(arr) >= 2 and isinstance(arr[1], dict):
+                                    ev_name = str(arr[0] or "")
+                                    ev_data = arr[1]
+                                    ev_status = str(ev_data.get("status") or "").upper()
+                                    if ev_name in ("orderFailed", "orderInsufficientMargin") or ev_status in ("REJECTED", "EXPIRED"):
+                                        cid = str(ev_data.get("clientOrderId") or "")
+                                        remark = str(
+                                            ev_data.get("remark")
+                                            or ev_data.get("reason")
+                                            or ev_data.get("message")
+                                            or ev_name
+                                        ).strip()
+                                        if cid:
+                                            self._record_order_failed_remark(cid, remark)
+                                        logger.warning(
+                                            f"⚠️ [{label}] Shark auth-stream {ev_name}: sym={ev_data.get('symbol')} "
+                                            f"cid={cid} status={ev_status or '?'} remark={remark}"
+                                        )
+                            if (time.monotonic() - started_at) > 3000.0:
+                                break
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug(f"[{label}] Shark auth-stream reconnect in {backoff:.0f}s: {exc}")
+            if self.__dict__.get("_auth_stream_stop", False):
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(60.0, backoff * 1.5)
+
+    async def get_shark_bbo(self, session, symbol: str) -> tuple[float | None, float | None]:
+        """Fetches live Shark best bid & best ask from public /v1/market/depth/{symbol}."""
+        clean_sym = clean_contract_symbol(symbol)
+        if not clean_sym or not isinstance(session, aiohttp.ClientSession):
+            return None, None
+        try:
+            url = f"{self.base_url}/v1/market/depth/{clean_sym}"
+            async with session.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=aiohttp.ClientTimeout(total=4),
+            ) as resp:
+                if resp.status != 200:
+                    return None, None
+                raw = await resp.json(content_type=None)
+            data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else (raw if isinstance(raw, dict) else {})
+            bids_raw = data.get("b") or data.get("bids") or []
+            asks_raw = data.get("a") or data.get("asks") or []
+            bid_prices: list[float] = []
+            for row in bids_raw:
+                try:
+                    p = float(row[0])
+                    if p > 0:
+                        bid_prices.append(p)
+                except Exception:
+                    continue
+            ask_prices: list[float] = []
+            for row in asks_raw:
+                try:
+                    p = float(row[0])
+                    if p > 0:
+                        ask_prices.append(p)
+                except Exception:
+                    continue
+            best_bid = max(bid_prices) if bid_prices else None
+            best_ask = min(ask_prices) if ask_prices else None
+            if best_bid is not None and best_ask is not None and best_bid > best_ask:
+                return None, None
+            return best_bid, best_ask
+        except Exception as exc:
+            logger.debug(f"[{getattr(self, 'account_label', 'Account')}] Shark BBO lookup failed for {clean_sym}: {exc}")
+            return None, None
+
+    @staticmethod
+    def _compute_chase_entry_from_bbo(
+        symbol: str,
+        side: str,
+        signal_entry: float,
+        sl_price: float,
+        best_bid: float | None,
+        best_ask: float | None,
+        max_chase_slippage_pct: float = 0.0035,
+    ) -> tuple[float, str | None]:
+        """Anchors a RunawayChase LIMIT entry cleanly to Shark BBO within slippage & SL bounds."""
+        clean_sym = clean_contract_symbol(symbol)
+        base_rounded = round_price(clean_sym, signal_entry)
+        if signal_entry <= 0:
+            return base_rounded, None
+        side_up = "BUY" if str(side).upper() in ("BUY", "LONG") else "SELL"
+        top = best_ask if side_up == "BUY" else best_bid
+        if top is None or top <= 0:
+            return base_rounded, None
+        drift_pct = (top - signal_entry) / signal_entry if side_up == "BUY" else (signal_entry - top) / signal_entry
+        if drift_pct > max_chase_slippage_pct:
+            return base_rounded, (
+                f"Shark BBO {top} already drifted {drift_pct*100:+.2f}% past signal entry "
+                f"{signal_entry} (cap +{max_chase_slippage_pct*100:.2f}%)"
+            )
+        if drift_pct < -0.03:
+            return base_rounded, None
+        if side_up == "BUY":
+            raw_anchor = min(top * 1.0008, signal_entry * (1.0 + max_chase_slippage_pct))
+            anchored = round_price(clean_sym, raw_anchor)
+            if anchored > signal_entry * (1.0 + max_chase_slippage_pct):
+                anchored = round_price(clean_sym, min(top, signal_entry * (1.0 + max_chase_slippage_pct)))
+            if sl_price > 0 and anchored <= sl_price:
+                return base_rounded, None
+            return anchored, None
+        raw_anchor = max(top * 0.9992, signal_entry * (1.0 - max_chase_slippage_pct))
+        anchored = round_price(clean_sym, raw_anchor)
+        if anchored < signal_entry * (1.0 - max_chase_slippage_pct):
+            anchored = round_price(clean_sym, max(top, signal_entry * (1.0 - max_chase_slippage_pct)))
+        if sl_price > 0 and anchored >= sl_price:
+            return base_rounded, None
+        return anchored, None
+
+    @staticmethod
+    def _evaluate_async_reject_recovery(
+        side: str,
+        order_price: float,
+        sl_price: float,
+        tp1_price: float,
+        best_bid: float | None,
+        best_ask: float | None,
+        remark: str = "",
+        is_runaway_chase: bool = False,
+        max_chase_slippage_pct: float = 0.0035,
+        max_limit_slippage_pct: float = 0.0015,
+    ) -> tuple[bool, float | None, str]:
+        """Decides whether an async REJECTED LIMIT order can safely fall back to MARKET."""
+        remark_up = str(remark or "").upper()
+        hard_refusals = (
+            "INSUFFICIENT",
+            "MARGIN",
+            "BALANCE",
+            "RISK LIMIT",
+            "MAX POSITION",
+            "LEVERAGE",
+            "LIQUIDAT",
+            "REDUCE ONLY",
+            "INVALID",
+            "PRECISION",
+            "MIN QTY",
+            "MIN NOTIONAL",
+            "SUSPENDED",
+            "HALT",
+            "CLOSED",
+            "NOT FOUND",
+            "2303",
+            "DISABLED",
+        )
+        if any(tok in remark_up for tok in hard_refusals):
+            return False, None, f"Hard broker refusal ({remark})"
+
+        side_up = "BUY" if str(side).upper() in ("BUY", "LONG") else "SELL"
+        ref_mkt = best_ask if side_up == "BUY" else best_bid
+        if ref_mkt is None or ref_mkt <= 0 or order_price <= 0:
+            return False, None, "Shark live BBO unavailable for safe MARKET slippage check"
+
+        if best_bid is not None and best_ask is not None and best_bid > 0 and best_ask >= best_bid:
+            spread_pct = (best_ask - best_bid) / ref_mkt
+            if spread_pct > 0.004:
+                return False, ref_mkt, f"Shark book spread too wide ({spread_pct*100:.2f}% > 0.40%) for safe MARKET fallback"
+
+        adverse_slip = (ref_mkt - order_price) / order_price if side_up == "BUY" else (order_price - ref_mkt) / order_price
+        max_adv = max_chase_slippage_pct if is_runaway_chase else max_limit_slippage_pct
+        if adverse_slip < -0.02:
+            return False, ref_mkt, f"Shark book quote anomaly ({adverse_slip*100:+.2f}% vs limit {order_price})"
+        if adverse_slip > max_adv:
+            return False, ref_mkt, (
+                f"Shark BBO {ref_mkt} drifted {adverse_slip*100:+.2f}% past limit {order_price} "
+                f"(max {max_adv*100:.2f}%)"
+            )
+
+        if sl_price > 0:
+            if side_up == "BUY" and ref_mkt <= sl_price * 1.002:
+                return False, ref_mkt, f"Shark BBO {ref_mkt} is already within 0.2% of SL {sl_price}"
+            if side_up == "SELL" and ref_mkt >= sl_price * 0.998:
+                return False, ref_mkt, f"Shark BBO {ref_mkt} is already within 0.2% of SL {sl_price}"
+
+        if sl_price > 0 and tp1_price > 0:
+            orig_risk = abs(order_price - sl_price)
+            orig_reward = abs(tp1_price - order_price)
+            orig_rr = (orig_reward / orig_risk) if orig_risk > 0 else 1.5
+            if side_up == "BUY":
+                new_risk = ref_mkt - sl_price
+                new_reward = tp1_price - ref_mkt
+            else:
+                new_risk = sl_price - ref_mkt
+                new_reward = ref_mkt - tp1_price
+            if new_risk <= 0 or new_reward <= 0:
+                return False, ref_mkt, f"TP/SL bracket would invert at MARKET {ref_mkt}"
+            min_rr = min(1.15, max(0.80, orig_rr * 0.85))
+            if (new_reward / new_risk) < min_rr:
+                return False, ref_mkt, f"Post-slippage R:R {(new_reward / new_risk):.2f} below {min_rr:.2f} floor"
+
+        return True, ref_mkt, "Eligible for BBO-guarded MARKET recovery after async LIMIT rejection"
 
     def _invalidate_order_caches(self) -> None:
         self._orders_cache = (0.0, None)
@@ -2422,6 +2832,8 @@ class SharkExchangeExecutor:
         auto_be_r: float = None,
         tf_label: str = "",
         unique_key: str = "",
+        is_runaway_chase: bool = False,
+        _bbo_pre_anchored: bool = False,
     ) -> dict:
         if not hasattr(self, "_exec_lock") or self._exec_lock is None:
             self._exec_lock = asyncio.Lock()
@@ -2441,6 +2853,8 @@ class SharkExchangeExecutor:
                 auto_be_r=auto_be_r,
                 tf_label=tf_label,
                 unique_key=unique_key,
+                is_runaway_chase=is_runaway_chase,
+                _bbo_pre_anchored=_bbo_pre_anchored,
             )
             return res
 
@@ -2468,6 +2882,8 @@ class SharkExchangeExecutor:
         auto_be_r: float = None,
         tf_label: str = "",
         unique_key: str = "",
+        is_runaway_chase: bool = False,
+        _bbo_pre_anchored: bool = False,
     ) -> dict:
         """
         Executes a new trade on Shark Exchange from a bot signal.
@@ -2479,6 +2895,8 @@ class SharkExchangeExecutor:
         if "PAXG" in clean_sym.upper():
             logger.info(f"EXCLUSION: {clean_sym} blocked per user directive. Only XAUUSDT is allowed for Gold.")
             return {"status": "skipped", "reason": "PAXG trading is permanently blocked. Only XAUUSDT is allowed for Gold."}
+        await refresh_shark_supported_contracts(session)
+        await self._ensure_auth_stream(session)
         if is_unsupported_shark_contract(clean_sym):
             return {"status": "skipped", "reason": f"{clean_sym} is not listed on Shark Exchange (Error 2303 — signal only).", "unsupported_contract": True}
 
@@ -2491,6 +2909,22 @@ class SharkExchangeExecutor:
             tp1 = tp1 * multiplier
             if tp2: tp2 = tp2 * multiplier
             if tp3: tp3 = tp3 * multiplier
+
+        if is_runaway_chase and (not force_market) and (not _bbo_pre_anchored):
+            bid_bbo, ask_bbo = await self.get_shark_bbo(session, clean_sym)
+            anchored_entry, bbo_skip = self._compute_chase_entry_from_bbo(
+                clean_sym, signal, entry, sl, bid_bbo, ask_bbo
+            )
+            if bbo_skip:
+                logger.info(f"⏭️ CHASE BBO SKIP: {clean_sym} [{signal}] — {bbo_skip}")
+                return {"status": "skipped", "reason": bbo_skip}
+            if anchored_entry > 0:
+                if abs(anchored_entry - entry) / max(entry, 1e-12) > 1e-6:
+                    logger.info(
+                        f"🎯 CHASE BBO ANCHORED: {clean_sym} [{signal}] "
+                        f"signal={entry} -> shark={anchored_entry} (bid={bid_bbo}, ask={ask_bbo})"
+                    )
+                entry = anchored_entry
 
         # 1. BTC / ETH / Commodities Weekend Rule (Weekdays Mon-Fri Allowed; Sat-Sun Execution Blocked)
         from config import is_weekend_trading_blocked
@@ -2755,7 +3189,9 @@ class SharkExchangeExecutor:
                 or (data.get("clientOrderId") if isinstance(data, dict) else None)
                 or ""
             )
-            # Detect Shark matching-engine asynchronous REJECTED orders (~90ms after HTTP 200 acceptance)
+            # Detect Shark matching-engine asynchronous REJECTED orders (~60-140ms after HTTP 200/201 acceptance)
+            recovered_from_async_reject = False
+            ord_chk: dict = {}
             _reject_status = str(resp_obj.get("status") or "").upper()
             _reject_filled = float(resp_obj.get("executedQty") or resp_obj.get("filledQty") or 0.0)
             if (
@@ -2765,7 +3201,17 @@ class SharkExchangeExecutor:
                 and (isinstance(session, aiohttp.ClientSession) or hasattr(self.shark_get, "assert_awaited"))
             ):
                 try:
-                    await asyncio.sleep(0.25)
+                    if isinstance(session, aiohttp.ClientSession):
+                        fail_ev = self._register_pending_order_event(str(actual_cid))
+                        if fail_ev is not None:
+                            try:
+                                await asyncio.wait_for(fail_ev.wait(), timeout=0.35)
+                            except asyncio.TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(0.35)
+                    else:
+                        await asyncio.sleep(0.05)
                     chk_st, chk_raw = await self.shark_get(session, "/v1/order", {"clientOrderId": str(actual_cid)})
                     if chk_st == 200 and isinstance(chk_raw, dict):
                         ord_chk = chk_raw.get("data") if isinstance(chk_raw.get("data"), dict) else chk_raw
@@ -2774,21 +3220,149 @@ class SharkExchangeExecutor:
                 except Exception as e_chk:
                     logger.debug(f"Post-place order verify skipped for {clean_sym}: {e_chk}")
 
+            _reject_remark = self._consume_order_failed_remark(str(actual_cid))
+            if not _reject_remark and isinstance(ord_chk, dict):
+                _reject_remark = str(
+                    ord_chk.get("remark")
+                    or ord_chk.get("reason")
+                    or ord_chk.get("rejectReason")
+                    or ""
+                ).strip()
+
             if _reject_status in ("REJECTED", "EXPIRED", "CANCELED", "CANCELLED") and _reject_filled <= 0.0:
-                self._expected_trade_meta.pop(clean_sym, None)
-                self._pending_entry_orders.pop(clean_sym, None)
-                self._session_active_symbols.pop(clean_sym, None)
-                self._tp_sl_heal_lock.pop(clean_sym + "_market_placing", None)
-                err_rj = f"Order {order_id} asynchronously {_reject_status} by Shark Exchange matching engine."
-                logger.warning(f"⚠️ SHARK ASYNC ORDER {_reject_status}: {clean_sym} [{side}] OrderID={order_id} ClientID={actual_cid}")
-                self._audit("entry", "error", err_rj, symbol=clean_sym, signal=side)
-                await self.send_alert(
-                    f"⚠️ <b>SHARK ORDER {_reject_status} BY EXCHANGE</b>\n\n"
-                    f"<b>Asset:</b> {clean_sym} [{side}]\n"
-                    f"<b>Order ID:</b> <code>{order_id}</code> | <b>Price:</b> {format_price(clean_entry)}\n"
-                    f"<i>Shark matching engine rejected the entry right after API acceptance; slot cleared cleanly.</i>"
+                logger.warning(
+                    f"⚠️ SHARK ASYNC ORDER {_reject_status}: {clean_sym} [{side}] "
+                    f"OrderID={order_id} ClientID={actual_cid} Remark={_reject_remark or 'none'} "
+                    f"Payload={ord_chk or resp_obj}"
                 )
-                return {"status": "error", "reason": err_rj, "order_id": order_id, "client_order_id": actual_cid}
+                rec_reason = ""
+                if not force_market:
+                    bid_rec, ask_rec = await self.get_shark_bbo(session, clean_sym)
+                    can_recover, rec_ref_price, rec_reason = self._evaluate_async_reject_recovery(
+                        side=side,
+                        order_price=float(clean_entry),
+                        sl_price=float(clean_sl),
+                        tp1_price=float(clean_tp1),
+                        best_bid=bid_rec,
+                        best_ask=ask_rec,
+                        remark=_reject_remark,
+                        is_runaway_chase=bool(is_runaway_chase),
+                    )
+                    if can_recover and rec_ref_price:
+                        rec_sl = enforce_sl_above_liquidation(
+                            clean_sym, round_price(clean_sym, rec_ref_price), clean_sl, side, self.leverage
+                        )
+                        mkt_payload = {
+                            "placeType": "ORDER_FORM",
+                            "symbol": clean_sym,
+                            "side": side,
+                            "type": "MARKET",
+                            "quantity": total_qty,
+                            "reduceOnly": False,
+                            "stopLossPrice": rec_sl,
+                        }
+                        self._tp_sl_heal_lock[clean_sym + "_market_placing"] = time.time()
+                        m_st, m_data, m_ok, m_resp = await self._post_order_with_precision_heal(
+                            session,
+                            clean_sym,
+                            mkt_payload,
+                            raw_entry=rec_ref_price,
+                            raw_sl=rec_sl,
+                            raw_qty=total_qty,
+                            retry_on_exc=False,
+                        )
+                        if m_ok:
+                            m_oid = (
+                                m_resp.get("orderId")
+                                or m_resp.get("id")
+                                or (m_data.get("orderId") if isinstance(m_data, dict) else None)
+                                or (m_data.get("id") if isinstance(m_data, dict) else None)
+                                or "CONFIRMED"
+                            )
+                            m_cid = str(
+                                m_resp.get("clientOrderId")
+                                or (m_data.get("clientOrderId") if isinstance(m_data, dict) else None)
+                                or ""
+                            )
+                            m_status = str(m_resp.get("status") or "").upper()
+                            m_filled = float(m_resp.get("executedQty") or m_resp.get("filledQty") or 0.0)
+                            if (
+                                m_status not in ("REJECTED", "EXPIRED", "CANCELED", "CANCELLED")
+                                and m_cid
+                                and isinstance(session, aiohttp.ClientSession)
+                            ):
+                                try:
+                                    m_ev = self._register_pending_order_event(m_cid)
+                                    if m_ev is not None:
+                                        try:
+                                            await asyncio.wait_for(m_ev.wait(), timeout=0.30)
+                                        except asyncio.TimeoutError:
+                                            pass
+                                    else:
+                                        await asyncio.sleep(0.25)
+                                    m_chk_st, m_chk_raw = await self.shark_get(session, "/v1/order", {"clientOrderId": m_cid})
+                                    if m_chk_st == 200 and isinstance(m_chk_raw, dict):
+                                        m_ord = m_chk_raw.get("data") if isinstance(m_chk_raw.get("data"), dict) else m_chk_raw
+                                        m_status = str(m_ord.get("status") or "").upper()
+                                        m_filled = float(m_ord.get("executedQty") or m_ord.get("filledQty") or 0.0)
+                                        if float(m_ord.get("avgPrice") or 0.0) > 0:
+                                            m_resp = m_ord
+                                except Exception:
+                                    pass
+                            _m_rem = self._consume_order_failed_remark(m_cid)
+                            if m_status not in ("REJECTED", "EXPIRED", "CANCELED", "CANCELLED") or m_filled > 0.0:
+                                orig_order_id = order_id
+                                recovered_from_async_reject = True
+                                force_market = True
+                                order_id = m_oid
+                                actual_cid = m_cid or actual_cid
+                                resp_obj = m_resp
+                                total_qty = mkt_payload["quantity"]
+                                tp1_qty = total_qty
+                                clean_sl = float(mkt_payload.get("stopLossPrice") or rec_sl)
+                                avg_p = float(m_resp.get("avgPrice") or m_resp.get("price") or 0.0)
+                                clean_entry = round_price(clean_sym, avg_p if avg_p > 0 else rec_ref_price)
+                                if clean_sym in self._expected_trade_meta:
+                                    self._expected_trade_meta[clean_sym].update({
+                                        "entry": clean_entry,
+                                        "entry_price": clean_entry,
+                                        "initial_sl": clean_sl,
+                                        "cur_sl": clean_sl,
+                                        "placed_ts": time.time(),
+                                    })
+                                logger.warning(
+                                    f"✅ ASYNC REJECT RECOVERED VIA MARKET: {clean_sym} [{side}] "
+                                    f"RejectedLimit={orig_order_id} -> MarketOrderID={order_id} Price={clean_entry}"
+                                )
+                            else:
+                                self._tp_sl_heal_lock.pop(clean_sym + "_market_placing", None)
+                                rec_reason = f"MARKET recovery also {m_status or 'rejected'}{f' ({_m_rem})' if _m_rem else ''}"
+                        else:
+                            self._tp_sl_heal_lock.pop(clean_sym + "_market_placing", None)
+                            rec_reason = f"MARKET recovery HTTP {m_st}"
+
+                if not recovered_from_async_reject:
+                    self._expected_trade_meta.pop(clean_sym, None)
+                    self._pending_entry_orders.pop(clean_sym, None)
+                    self._session_active_symbols.pop(clean_sym, None)
+                    self._tp_sl_heal_lock.pop(clean_sym + "_market_placing", None)
+                    err_parts = [f"Order {order_id} asynchronously {_reject_status} by Shark Exchange matching engine."]
+                    if _reject_remark:
+                        err_parts.append(f"Remark: {_reject_remark}.")
+                    if rec_reason:
+                        err_parts.append(f"Recovery: {rec_reason}.")
+                    err_rj = " ".join(err_parts)
+                    self._audit("entry", "error", err_rj, symbol=clean_sym, signal=side)
+                    rem_line = f"\n<b>Broker Remark:</b> {_reject_remark}" if _reject_remark else ""
+                    rec_line = f"\n<b>Auto-Recovery Guard:</b> {rec_reason}" if rec_reason else ""
+                    await self.send_alert(
+                        f"⚠️ <b>SHARK ORDER {_reject_status} BY EXCHANGE</b>\n\n"
+                        f"<b>Asset:</b> {clean_sym} [{side}]\n"
+                        f"<b>Order ID:</b> <code>{order_id}</code> | <b>Price:</b> {format_price(clean_entry)}"
+                        f"{rem_line}{rec_line}\n"
+                        f"<i>Shark matching engine rejected the entry right after API acceptance; slot cleared cleanly.</i>"
+                    )
+                    return {"status": "error", "reason": err_rj, "order_id": order_id, "client_order_id": actual_cid}
 
             used_margin_inr = round(margin_usdt * self.usd_inr_rate, 2)
             logger.info(f"SHARK ORDER PLACED SUCCESSFULLY: {clean_sym} OrderID={order_id} ClientID={actual_cid}")
@@ -2870,7 +3444,11 @@ class SharkExchangeExecutor:
                     title_txt = "MARKET ORDER EXECUTED" if force_market else "LIMIT ORDER PLACED"
                     entry_lbl = "Est. Market Entry:" if force_market else "Entry Limit:"
                     status_txt = (
-                        f"Status: Market position opened immediately. {r_label}{trail_note} Maker Limit TP armed."
+                        (
+                            f"Status: Market position opened (auto-recovered from async LIMIT reject). {r_label}{trail_note} Maker Limit TP armed."
+                            if recovered_from_async_reject
+                            else f"Status: Market position opened immediately. {r_label}{trail_note} Maker Limit TP armed."
+                        )
                         if force_market
                         else f"Status: Entry limit resting on order book. {r_label}{trail_note} Maker Limit TP armed."
                     )
@@ -2909,6 +3487,7 @@ class SharkExchangeExecutor:
                 "tp2": clean_tp2,
                 "tp3": clean_tp3,
                 "filled_immediately": bool(force_market),
+                "recovered_from_async_reject": bool(recovered_from_async_reject),
             }
         else:
             err_msg = str(data)
@@ -6547,6 +7126,7 @@ class MultiAccountExecutor:
         auto_be_r: float = None,
         tf_label: str = "",
         unique_key: str = "",
+        is_runaway_chase: bool = False,
     ) -> dict:
         """
         Executes trade across ALL eligible configured accounts concurrently (Copy Trading)!
@@ -6554,6 +7134,7 @@ class MultiAccountExecutor:
         Accounts listed in `skip_accounts` (e.g. already at Max 5 directional slots) are cleanly skipped.
         """
         clean_sym_chk = to_shark_symbol(symbol)
+        await refresh_shark_supported_contracts(session)
         if is_unsupported_shark_contract(clean_sym_chk):
             reason_un = f"{clean_sym_chk} is not listed on Shark Exchange (Error 2303 — signal only)."
             return {"status": "skipped", "reason": reason_un, "unsupported_contract": True, "failed_accounts": [], "account_results": []}
@@ -6565,6 +7146,9 @@ class MultiAccountExecutor:
             reason_msg = f"All accounts blocked or skipped ({', '.join(sorted(skip_set)) or 'None configured'})"
             logger.info(f"Skipping multi-account dispatch for {symbol} [{signal}]: {reason_msg}")
             return {"status": "skipped", "reason": reason_msg, "failed_accounts": [], "account_results": []}
+
+        for acc_ws in configured_accs:
+            await acc_ws._ensure_auth_stream(session)
 
         if not allow_during_maintenance:
             from config import is_night_maintenance_window, is_pre_night_purge_window
@@ -6600,12 +7184,35 @@ class MultiAccountExecutor:
                 logger.warning(f"🛡️ {opp_msg} Blocking dispatch cleanly.")
                 return {"status": "skipped", "reason": opp_msg, "failed_accounts": [], "account_results": []}
 
+        dispatch_entry = entry
+        bbo_pre_anchored = False
+        if is_runaway_chase and (not force_market) and configured_accs:
+            mult_chk = get_symbol_price_multiplier(clean_sym_chk, entry)
+            scaled_entry = entry * mult_chk
+            scaled_sl = sl * mult_chk
+            bid_bbo, ask_bbo = await configured_accs[0].get_shark_bbo(session, clean_sym_chk)
+            if bid_bbo is not None or ask_bbo is not None:
+                anchored_shark, bbo_skip = SharkExchangeExecutor._compute_chase_entry_from_bbo(
+                    clean_sym_chk, signal, scaled_entry, scaled_sl, bid_bbo, ask_bbo
+                )
+                if bbo_skip:
+                    logger.info(f"⏭️ MULTI-ACCOUNT CHASE BBO SKIP: {clean_sym_chk} [{signal}] — {bbo_skip}")
+                    return {"status": "skipped", "reason": bbo_skip, "failed_accounts": [], "account_results": []}
+                if anchored_shark > 0:
+                    dispatch_entry = (anchored_shark / mult_chk) if mult_chk > 0 else anchored_shark
+                    bbo_pre_anchored = True
+                    if abs(anchored_shark - scaled_entry) / max(scaled_entry, 1e-12) > 1e-6:
+                        logger.info(
+                            f"🎯 MULTI-ACCOUNT CHASE BBO ANCHORED: {clean_sym_chk} [{signal}] "
+                            f"{scaled_entry} -> {anchored_shark} (bid={bid_bbo}, ask={ask_bbo})"
+                        )
+
         sem = asyncio.Semaphore(max(1, getattr(self, "_max_concurrency", 10)))
 
         async def _run_acc(acc_obj):
             async with sem:
                 return await acc_obj.execute_signal_trade(
-                    session, symbol, signal, entry, sl, tp1, tp2,
+                    session, symbol, signal, dispatch_entry, sl, tp1, tp2,
                     tp3=tp3, aligned_count=aligned_count, adx=adx,
                     allow_during_maintenance=allow_during_maintenance,
                     force_market=force_market,
@@ -6619,6 +7226,8 @@ class MultiAccountExecutor:
                     auto_be_r=auto_be_r,
                     tf_label=tf_label,
                     unique_key=unique_key,
+                    is_runaway_chase=is_runaway_chase,
+                    _bbo_pre_anchored=bbo_pre_anchored,
                 )
 
         tasks = [_run_acc(acc) for acc in configured_accs]
@@ -6676,9 +7285,11 @@ class MultiAccountExecutor:
 
         combined_reasons = " | ".join([f"{f['account']}: {f['reason']}" for f in failed]) if failed else (primary_result.get("reason", "Execution failed") if isinstance(primary_result, dict) else "Execution failed")
         overall_status = "error" if any(f["status"] == "error" for f in failed) else "skipped"
+        unsupported_flag = any(isinstance(r, dict) and r.get("unsupported_contract") for r in results)
         return {
             "status": overall_status,
             "reason": combined_reasons,
+            "unsupported_contract": unsupported_flag,
             "failed_accounts": failed,
             "account_results": account_results,
         }
