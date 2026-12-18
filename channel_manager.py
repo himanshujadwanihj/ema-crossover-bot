@@ -26,6 +26,7 @@ CHANNELS = {
 }
 
 _members_cache = None
+_banned_cache = None
 _channel_bot = None
 
 def get_channel_bot():
@@ -114,6 +115,92 @@ def get_channel_members(chat_id: str) -> Dict[str, Any]:
 def get_all_channel_data() -> Dict[str, Any]:
     return _load_members()
 
+def _load_banned() -> Dict[str, Any]:
+    global _banned_cache
+    if _banned_cache is not None:
+        return _banned_cache
+
+    data = {}
+    if os.path.exists(CHANNEL_BANNED_FILE):
+        try:
+            with open(CHANNEL_BANNED_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception as e:
+            logger.error(f"Error loading {CHANNEL_BANNED_FILE}: {e}")
+
+    for ch_id, ch_title in CHANNELS.items():
+        if ch_id not in data or not isinstance(data[ch_id], dict):
+            data[ch_id] = {"title": ch_title, "banned": {}}
+        elif not isinstance(data[ch_id].get("banned"), dict):
+            data[ch_id]["banned"] = {}
+
+    _banned_cache = data
+    return _banned_cache
+
+def _save_banned(data: Dict[str, Any]) -> None:
+    global _banned_cache
+    _banned_cache = data
+    try:
+        os.makedirs(os.path.dirname(CHANNEL_BANNED_FILE) if os.path.dirname(CHANNEL_BANNED_FILE) else ".", exist_ok=True)
+        with open(CHANNEL_BANNED_FILE, "w", encoding="utf-8") as f:
+            json.dump(_banned_cache, f, indent=2)
+    except Exception as e:
+        logger.error(f"Error saving {CHANNEL_BANNED_FILE}: {e}")
+
+def record_channel_ban(chat_id: str, user_id: str, username: str = "", first_name: str = "") -> None:
+    """Persists a channel ban entry so admins can inspect and unban later."""
+    data = _load_banned()
+    cid = str(chat_id).strip()
+    uid = str(user_id).strip()
+    if cid not in data:
+        data[cid] = {"title": CHANNELS.get(cid, "Channel"), "banned": {}}
+    data[cid].setdefault("banned", {})[uid] = {
+        "username": username or "",
+        "first_name": first_name or "",
+        "banned_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _save_banned(data)
+
+def remove_channel_ban(chat_id: str, user_id: str) -> None:
+    """Removes a user from the persisted channel ban archive."""
+    data = _load_banned()
+    cid = str(chat_id).strip()
+    uid = str(user_id).strip()
+    banned_map = (data.get(cid) or {}).get("banned")
+    if isinstance(banned_map, dict) and uid in banned_map:
+        del banned_map[uid]
+        _save_banned(data)
+
+def get_banned_channel_users(chat_id: str = None) -> Dict[str, Any]:
+    """Returns persisted channel bans (per channel if chat_id passed, else merged by user_id)."""
+    data = _load_banned()
+    if chat_id is not None:
+        return dict((data.get(str(chat_id).strip()) or {}).get("banned") or {})
+    merged: Dict[str, Any] = {}
+    for cid, cinfo in data.items():
+        if not isinstance(cinfo, dict):
+            continue
+        title = cinfo.get("title") or CHANNELS.get(cid, "Channel")
+        for uid, binfo in (cinfo.get("banned") or {}).items():
+            uid_s = str(uid).strip()
+            bdict = binfo if isinstance(binfo, dict) else {}
+            entry = merged.setdefault(uid_s, {
+                "username": bdict.get("username", ""),
+                "first_name": bdict.get("first_name", ""),
+                "banned_at": bdict.get("banned_at", ""),
+                "channels": {},
+            })
+            if not entry["username"] and bdict.get("username"):
+                entry["username"] = bdict["username"]
+            if not entry["first_name"] and bdict.get("first_name"):
+                entry["first_name"] = bdict["first_name"]
+            if not entry["banned_at"] and bdict.get("banned_at"):
+                entry["banned_at"] = bdict["banned_at"]
+            entry["channels"][cid] = title
+    return merged
+
 async def kick_channel_member(bot, chat_id: str, user_id: str) -> tuple[bool, str]:
     """Kicks a member from a channel (bans then unbans so they are removed but not permanently blocked from re-joining)."""
     target_bot = bot or get_channel_bot()
@@ -134,8 +221,15 @@ async def ban_channel_member(bot, chat_id: str, user_id: str) -> tuple[bool, str
     try:
         cid = int(chat_id)
         uid = int(user_id)
+        existing = get_channel_members(str(chat_id)).get(str(user_id).strip(), {})
         await target_bot.ban_chat_member(chat_id=cid, user_id=uid)
         track_member_update(str(chat_id), str(user_id), status="kicked")
+        record_channel_ban(
+            str(chat_id),
+            str(user_id),
+            username=existing.get("username", ""),
+            first_name=existing.get("first_name", ""),
+        )
         return True, "Banned permanently"
     except Exception as e:
         logger.error(f"Failed to ban user {user_id} from {chat_id}: {e}")
@@ -148,6 +242,7 @@ async def unban_channel_member(bot, chat_id: str, user_id: str) -> tuple[bool, s
         cid = int(chat_id)
         uid = int(user_id)
         await target_bot.unban_chat_member(chat_id=cid, user_id=uid, only_if_banned=True)
+        remove_channel_ban(str(chat_id), str(user_id))
         return True, "Unbanned successfully"
     except Exception as e:
         logger.error(f"Failed to unban user {user_id} in {chat_id}: {e}")

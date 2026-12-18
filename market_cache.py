@@ -27,7 +27,8 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
     latest_price = 0.0
     
     for tf in VALID_TFS:
-        df = tf_data.get(tf) if tf_data.get(tf) is not None else tf_data.get(tf.upper())
+        from config import get_tf_df
+        df = get_tf_df(tf_data, tf)
         if df is None or len(df) < 15:
             tf_summary[tf] = {
                 "trend": "Neutral",
@@ -44,9 +45,12 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
             if latest_price == 0.0:
                 latest_price = current_close
                 
-            ema9 = row.get('ema_9', 0.0)
-            ema26 = row.get('ema_26', 0.0)
-            trend = "Bullish" if ema9 > ema26 else "Bearish"
+            ema9 = float(row.get('ema_9', 0.0) or 0.0)
+            ema26 = float(row.get('ema_26', 0.0) or 0.0)
+            if ema9 != ema9 or ema26 != ema26 or (ema9 == 0.0 and ema26 == 0.0):
+                trend = "Neutral"
+            else:
+                trend = "Bullish" if ema9 > ema26 else "Bearish"
             
             bars_ago = -1
             cross_price = None
@@ -118,21 +122,41 @@ def update_symbol_cache(symbol: str, tf_data: dict) -> None:
                 "pct_move": 0.0
             }
             
-    daily_ctx = extract_daily_bottom_context(tf_data.get("1D") if tf_data.get("1D") is not None else tf_data.get("1d"), latest_price)
+    daily_ctx = extract_daily_bottom_context(get_tf_df(tf_data, "1D"), latest_price)
     d_live = daily_ctx.get("daily_live_rsi")
+
+    extra_reclaim_tfs = {}
+    for ex_tf in ("3M", "5M", "30M"):
+        ex_df = get_tf_df(tf_data, ex_tf)
+        if ex_df is not None and len(ex_df) >= 28:
+            try:
+                ex_ind = _compute_indicators(ex_df)
+                r_c = ex_ind.iloc[-2]
+                r_p = ex_ind.iloc[-3]
+                cc, ee = float(r_c.get("close", 0.0) or 0.0), float(r_c.get("ema_26", 0.0) or 0.0)
+                pc, pe = float(r_p.get("close", 0.0) or 0.0), float(r_p.get("ema_26", 0.0) or 0.0)
+                if cc > 0 and ee > 0 and pc > 0 and pe > 0:
+                    extra_reclaim_tfs[ex_tf] = {
+                        "two_bar_below_ema26": bool(cc < ee and pc < pe),
+                        "two_bar_above_ema26": bool(cc > ee and pc > pe),
+                    }
+            except Exception:
+                pass
 
     MARKET_CACHE[symbol] = {
         "price": latest_price,
         "updated_at": datetime.now(timezone.utc),
         "timeframes": tf_summary,
+        "reclaim_tfs": extra_reclaim_tfs,
         "daily_live_rsi": d_live,
         "daily_closed_rsi": daily_ctx.get("daily_closed_rsi"),
         "pdl": daily_ctx.get("pdl"),
         "low_7d": daily_ctx.get("low_7d"),
         "in_daily_bottom_zone": bool(d_live is not None and d_live < 30.0),
     }
-    
-    if "BTC" in symbol.upper() and "USDT" in symbol.upper():
+
+    from config import is_btc_symbol
+    if is_btc_symbol(symbol):
         update_btc_pulse(tf_data)
 
 _BTC_PULSE = {}
@@ -156,9 +180,10 @@ def _max_recent_candle_range_pct(df) -> float:
 def update_btc_pulse(tf_data: dict) -> None:
     global _BTC_PULSE
     try:
-        df_15m = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
-        df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
-        df_4h = tf_data.get("4H") if tf_data.get("4H") is not None else tf_data.get("4h")
+        from config import get_tf_df
+        df_15m = get_tf_df(tf_data, "15M")
+        df_1h = get_tf_df(tf_data, "1H")
+        df_4h = get_tf_df(tf_data, "4H")
         
         dumping_15m = False
         pumping_15m = False
@@ -224,7 +249,9 @@ def update_btc_pulse(tf_data: dict) -> None:
 
         btc_4h_ret = 0.0
         if df_4h is not None and len(df_4h) >= 2:
-            btc_4h_ret = float(((df_4h['close'].iloc[-1] - df_4h['close'].iloc[-2]) / df_4h['close'].iloc[-2]) * 100.0)
+            prev_4h_c = float(df_4h['close'].iloc[-2] or 0.0)
+            if prev_4h_c > 0:
+                btc_4h_ret = float(((df_4h['close'].iloc[-1] - prev_4h_c) / prev_4h_c) * 100.0)
 
         btc_1h_range_pct = _max_recent_candle_range_pct(df_1h)
         btc_4h_range_pct = _max_recent_candle_range_pct(df_4h)
@@ -263,7 +290,7 @@ def update_btc_pulse(tf_data: dict) -> None:
                 if wick_sw_dn or imp_brk_dn:
                     sweep_rev_down = True
 
-        _BTC_PULSE = {
+        _BTC_PULSE.update({
             "btc_15m_dumping": dumping_15m,
             "btc_15m_pumping": pumping_15m,
             "btc_15m_sweep_reversal_up": sweep_rev_up,
@@ -279,7 +306,7 @@ def update_btc_pulse(tf_data: dict) -> None:
             "btc_1h_range_pct": btc_1h_range_pct,
             "btc_4h_range_pct": btc_4h_range_pct,
             "updated_at": datetime.now(timezone.utc)
-        }
+        })
     except Exception:
         pass
 
@@ -333,50 +360,15 @@ async def refresh_btc_pulse_async(session, semaphore) -> None:
         pass
 
 def is_commodity_symbol(symbol: str) -> bool:
-    """
-    Identifies whether a symbol belongs to the Commodities asset class
-    (Gold, Silver, Crude Oil, Natural Gas, Brent, etc.)
-    Decoupled from BTC correlation gates per user directive.
-    """
-    if not symbol:
-        return False
-    s = str(symbol).upper().strip()
-    clean = s.replace("/", "").replace("-", "").replace(":", "").replace("_", "")
-    
-    known_commodities = {
-        "XAUUSD", "XAUUSDT", "XAUTUSDT", "XAUTUSD", "GOLD", "GOLDUSDT",
-        "NATGASUSDT", "NATGASUSD", "NATGAS", "NGF",
-        "CLUSDT", "CLUSD", "CRUDEOIL", "CRUDEOILUSDT", "OILUSDT", "OILUSD", "WTIUSD", "WTICOUSD", "CLF",
-        "XAGUSDT", "XAGUSD", "SILVERUSDT", "SILVERUSD", "SIF",
-        "BZUSDT", "BZUSD", "BRENTUSDT", "BRENTUSD", "BZF",
-        "COPPERUSDT", "COPPERUSD", "HGUSD", "HGF"
-    }
-    if clean in known_commodities or s in known_commodities:
-        return True
-        
-    safe_prefixes = ("XAU", "XAUT", "GOLD", "NATGAS", "CRUDE", "WTI", "XAG", "SILVER", "BRENT")
-    if any(clean.startswith(p) for p in safe_prefixes):
-        return True
-        
-    # Crude Oil specific (avoids collision with CLV altcoin)
-    if clean.startswith("CLUSD") or clean == "CL":
-        return True
-        
-    return False
+    """Identifies Commodities (Gold, Silver, Crude Oil, Natgas, Brent, etc.). Single source in config.py."""
+    from config import is_commodity_symbol as _cfg_is_comm
+    return _cfg_is_comm(symbol)
 
 
 def is_stock_symbol(symbol: str) -> bool:
-    """Identifies US Equity synthetics/tokens decoupled from BTC."""
-    if not symbol:
-        return False
-    s = str(symbol).upper().strip()
-    clean = s.replace("/", "").replace("-", "").replace(":", "").replace("_", "")
-    stock_prefixes = (
-        "AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "GOOGL", "META", "AMD", "INTC",
-        "MSTR", "COIN", "PLTR", "NFLX", "BABA", "DIS", "PYPL", "BA", "XOM",
-        "SPY", "QQQ", "SOXL", "SOXS", "SPCX"
-    )
-    return any(clean.startswith(p) for p in stock_prefixes)
+    """Identifies US Equity synthetics/tokens decoupled from BTC. Single source in config.py."""
+    from config import is_us_stock_token
+    return is_us_stock_token(symbol)
 
 
 def is_btc_safe_for_altcoins(
@@ -387,10 +379,11 @@ def is_btc_safe_for_altcoins(
     is_bottom_reversal: bool = False,
     is_pullback_retest: bool = False,
 ) -> tuple:
-    clean_sym = symbol.upper().replace("/", "").replace("-", "").replace(":", "").replace("_", "")
-    
+    from config import clean_contract_symbol, is_btc_symbol
+    clean_sym = clean_contract_symbol(symbol)
+
     # 1. BTC itself is exempt
-    if clean_sym.startswith("BTC") or clean_sym.startswith("WBTC"):
+    if is_btc_symbol(clean_sym) or clean_sym.startswith("WBTC"):
         return True, "Exempt (BTC)"
 
     # 2. USER DIRECTIVE: Commodities are 100% exempt from BTC Micro-Gate & correlation
@@ -576,7 +569,17 @@ def validate_runaway_chase(
     unaligned trigger-candle taker delta. During a confirmed clean cascade, uses responsive
     15M trend/volume/delta thresholds so early cascades are not blocked by lagging 1H ADX(14).
     """
-    sig_u = "BUY" if str(signal or "").upper() in ("BUY", "LONG") else "SELL"
+    from config import safe_float, normalize_trade_side
+    sig_u = normalize_trade_side(signal)
+    adx_1h = safe_float(adx_1h)
+    adx_15m = safe_float(adx_15m)
+    vol_ratio = safe_float(vol_ratio)
+    body_ratio = safe_float(body_ratio)
+    upper_wick = safe_float(upper_wick)
+    lower_wick = safe_float(lower_wick)
+    delta_pct = safe_float(delta_pct)
+    rsi = safe_float(rsi)
+
     if is_clean_cascade:
         adx_1h_ok = (adx_1h is None or float(adx_1h) >= 15.0)
         adx_15m_ok = (adx_15m is not None and float(adx_15m) >= 22.0)
@@ -759,10 +762,12 @@ def normalize_timeframe_tokens(tokens: list) -> list:
     lookup = {"15m": "15m", "15M": "15m", "1H": "1H", "4H": "4H", "8H": "8H", "1D": "1D", "1W": "1W",
               "15": "15m", "1": "1H", "4": "4H", "8": "8H", "D": "1D", "W": "1W"}
     for raw in tokens:
-        clean = raw.upper().strip().replace("/", "").replace("+", "").replace("-", "")
-        # handle glued combos like '1H1D' or '1H4H'
+        clean = str(raw or "").upper().strip().replace("/", "").replace("+", "").replace("-", "")
+        # handle glued combos like '1H1D' or '15M1H' without matching '4H' inside '24H'
+        import re as _re
         for tf in VALID_TFS:
-            if (tf in clean or tf.upper() in clean) and tf not in normalized:
+            tf_pat = rf"(?<![0-9]){_re.escape(tf.upper())}(?![A-Z])"
+            if (_re.search(tf_pat, clean)) and tf not in normalized:
                 normalized.append(tf)
         if clean in lookup and lookup[clean] not in normalized:
             normalized.append(lookup[clean])
@@ -1078,7 +1083,8 @@ def summarize_market_regime_snapshot() -> dict:
         t4h = str((tfs.get("4H") or {}).get("trend") or "Neutral")
         t1d = str((tfs.get("1D") or {}).get("trend") or "Neutral")
 
-        if "BTC" in sym.upper() and "USDT" in sym.upper():
+        from config import is_btc_symbol
+        if is_btc_symbol(sym):
             btc_trends = {"1H": t1h, "4H": t4h, "1D": t1d}
 
         htf_vals = [t for t in (t1h, t4h, t1d) if t in ("Bullish", "Bearish")]
@@ -1122,10 +1128,10 @@ def _canon_conflict_symbol(symbol: str) -> str:
         return str(symbol or "").upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
 
 
-def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]:
-    """Returns cached latest closed (1H ADX, previous 1H ADX) for `symbol` if available."""
+def _get_market_cache_entry(symbol: str, max_age_sec: float = 7200.0) -> dict | None:
+    """Finds fresh MARKET_CACHE entry by exact or canonical Shark symbol."""
     if not symbol or not MARKET_CACHE:
-        return None, None
+        return None
     entry = MARKET_CACHE.get(symbol)
     if entry is None:
         target_canon = _canon_conflict_symbol(symbol)
@@ -1134,42 +1140,49 @@ def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]
                 entry = v
                 break
     if not isinstance(entry, dict):
+        return None
+    upd = entry.get("updated_at")
+    if isinstance(upd, datetime):
+        try:
+            u_dt = upd.replace(tzinfo=timezone.utc) if upd.tzinfo is None else upd.astimezone(timezone.utc)
+            if (datetime.now(timezone.utc) - u_dt).total_seconds() > max_age_sec:
+                return None
+        except Exception:
+            pass
+    return entry
+
+
+def get_symbol_1h_adx_snapshot(symbol: str) -> tuple[float | None, float | None]:
+    """Returns cached latest closed (1H ADX, previous 1H ADX) for `symbol` if available."""
+    entry = _get_market_cache_entry(symbol)
+    if entry is None:
         return None, None
     tf_1h = (entry.get("timeframes") or {}).get("1H") or {}
-    try:
-        adx_cur = float(tf_1h.get("adx") or 0.0)
-    except (TypeError, ValueError):
-        adx_cur = 0.0
-    try:
-        adx_prev = float(tf_1h.get("adx_prev") or 0.0)
-    except (TypeError, ValueError):
-        adx_prev = 0.0
+    from config import safe_float
+    adx_cur = safe_float(tf_1h.get("adx"), 0.0) or 0.0
+    adx_prev = safe_float(tf_1h.get("adx_prev"), 0.0) or 0.0
     return (adx_cur if adx_cur > 0 else None), (adx_prev if adx_prev > 0 else None)
 
 
 def get_symbol_tf_ema26_reclaim_snapshot(symbol: str, tf_label: str = "1H") -> dict:
     """Returns cached 2-bar closed EMA26 reclaim flags for `symbol` on `tf_label` (default 1H)."""
-    if not symbol or not MARKET_CACHE:
-        return {}
-    entry = MARKET_CACHE.get(symbol)
+    entry = _get_market_cache_entry(symbol)
     if entry is None:
-        target_canon = _canon_conflict_symbol(symbol)
-        for k, v in MARKET_CACHE.items():
-            if _canon_conflict_symbol(k) == target_canon:
-                entry = v
-                break
-    if not isinstance(entry, dict):
         return {}
-    tfs = entry.get("timeframes") or {}
-    tf_u = str(tf_label or "1H").upper().replace("MIN", "M").strip() or "1H"
-    tf_obj = tfs.get(tf_u)
+    from config import canon_tf_label
+    tf_u = canon_tf_label(tf_label, default="1H")
+    extra_tfs = entry.get("reclaim_tfs") or {}
+    tf_obj = extra_tfs.get(tf_u)
     if not isinstance(tf_obj, dict):
-        tf_obj = next(
-            (v for k, v in tfs.items() if str(k).upper().replace("MIN", "M").strip() == tf_u),
-            None,
-        )
-    if not isinstance(tf_obj, dict):
-        tf_obj = tfs.get("1H") or {}
+        tfs = entry.get("timeframes") or {}
+        tf_obj = tfs.get(tf_u)
+        if not isinstance(tf_obj, dict):
+            tf_obj = next(
+                (v for k, v in tfs.items() if canon_tf_label(k) == tf_u),
+                None,
+            )
+        if not isinstance(tf_obj, dict):
+            tf_obj = tfs.get("1H") or {}
     if not isinstance(tf_obj, dict):
         return {}
     return {

@@ -101,10 +101,11 @@ _TRADFI_EQUITY_EXTRA_BASES = {
     "SNDK", "SKHY", "SKHYNIX", "KORU", "SPCX", "MU", "SNXX", "ANT", "CRCL",
     "EWY", "TQQQ", "SAMSUNG",
 }
-_STABLE_PREFIXES = ("USD", "EUR", "GBP", "AUD", "CAD", "JPY", "CHF", "BRL", "TRY")
+_STABLE_PREFIXES = ("USD", "EUR", "GBP", "CAD", "JPY", "CHF", "BRL")
 _KNOWN_STABLES = {
     "U", "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDD", "RLUSD", "RWUSD", "BFUSD", "LDUSD",
     "AEUR", "PYUSD", "USDE", "USD1", "USD0", "USDS", "WBTC", "CBETH", "WBETH", "STETH", "SUSD", "XUSD",
+    "AUD", "AUDS", "AUDC", "AUDD", "AUDT", "TRY", "TRYB",
 }
 
 
@@ -112,17 +113,20 @@ def is_non_crypto_futures_symbol(symbol: str) -> bool:
     """Return True for stablecoins, commodities, PAXG, and TradFi/US/KR equity tokens."""
     if not symbol:
         return True
-    clean = str(symbol).upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
-    base = clean[:-4] if clean.endswith("USDT") else (clean[:-3] if clean.endswith("USD") else clean)
+    from config import clean_contract_symbol, extract_base_asset, is_commodity_symbol, is_us_stock_token
+    clean = clean_contract_symbol(symbol)
+    base = extract_base_asset(clean)
     if not base:
         return True
     if "PAXG" in clean or base in _KNOWN_STABLES or base.endswith("USD") or any(base.startswith(p) for p in _STABLE_PREFIXES):
         return True
-    if base in _TRADFI_COMMODITY_BASES:
+    if base in _TRADFI_COMMODITY_BASES or is_commodity_symbol(clean):
         return True
-    from config import US_STOCK_TOKENS
-    us_stock_set = {s.upper() for s in US_STOCK_TOKENS} | _TRADFI_EQUITY_EXTRA_BASES
-    if base in us_stock_set or (len(base) > 3 and base.endswith("B") and base[:-1] in us_stock_set):
+    if (
+        base in _TRADFI_EQUITY_EXTRA_BASES
+        or (len(base) > 3 and base.endswith("B") and base[:-1] in _TRADFI_EQUITY_EXTRA_BASES)
+        or is_us_stock_token(clean)
+    ):
         return True
     return False
 
@@ -409,7 +413,7 @@ async def _fetch_usdt_commodity_futures_ohlcv_async(
                     rows = [
                         [
                             int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
-                            float(x[5]), float(x[5]) * 0.5,
+                            float(x[5]), float("nan"),
                         ]
                         for x in items
                     ]
@@ -706,11 +710,12 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
             logger.warning(f"Commodity route returned no data for {symbol} {interval}")
 
         # 2. ALL OTHER ASSETS USE NATIVE USDT TOKENS (Binance Futures API)
-        binance_symbol = symbol.replace("/", "").upper()
+        from config import clean_contract_symbol, is_us_stock_token
+        binance_symbol = clean_contract_symbol(symbol)
         target_symbols = [binance_symbol]
         if binance_symbol in STOCK_ALIAS_MAP:
             target_symbols.insert(0, STOCK_ALIAS_MAP[binance_symbol])
-        elif binance_symbol.endswith("BUSDT"):
+        elif binance_symbol.endswith("BUSDT") and is_us_stock_token(binance_symbol):
             target_symbols.append(binance_symbol[:-5] + "USDT")
 
         # Crypto Ticker Aliases & 1000x mapping for Binance klines

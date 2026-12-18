@@ -387,7 +387,9 @@ def _infer_tf_label_from_df(df: pd.DataFrame = None) -> str:
     if df is None or len(df) < 2:
         return ""
     try:
-        mins = abs((pd.Timestamp(df.index[-1]) - pd.Timestamp(df.index[-2])).total_seconds()) / 60.0
+        recent_n = min(10, len(df))
+        diffs_sec = pd.Series(df.index[-recent_n:]).diff().dropna().dt.total_seconds().abs()
+        mins = float(diffs_sec.median()) / 60.0 if len(diffs_sec) > 0 else abs((pd.Timestamp(df.index[-1]) - pd.Timestamp(df.index[-2])).total_seconds()) / 60.0
         if mins <= 4:
             return "3M"
         if mins <= 10:
@@ -435,7 +437,8 @@ def _collect_external_liquidity_pools(
             if lows[k] < lows[k - 1] and lows[k] < lows[k - 2] and lows[k] < lows[k + 1] and lows[k] < lows[k + 2]:
                 ssl_levels.append(float(lows[k]))
 
-        if symbol in ["BTC/USDT", "ETH/USDT"] and (for_tp or not is_intraday_scalp):
+        from config import is_btc_or_eth_symbol
+        if is_btc_or_eth_symbol(symbol) and (for_tp or not is_intraday_scalp):
             try:
                 t_df = sub.copy()
                 if not isinstance(t_df.index, pd.DatetimeIndex):
@@ -751,6 +754,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             else (float(row.get('vol_sma_20', 0)) if not pd.isna(row.get('vol_sma_20', 0)) else 0.0)
         )
 
+        from config import safe_float as safe_float_fn
         signals.append({
             "type": cross_name,
             "signal": sig_type,
@@ -764,10 +768,10 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
             "lbl2": lbl2,
             "rsi": float(rsi_val) if not pd.isna(rsi_val) else None,
             "adx": float(adx_val) if not pd.isna(adx_val) else 25.0,
-            "volume": float(row.get('volume', 0)),
+            "volume": safe_float_fn(row.get('volume')),
             "volume_sma": vol_sma_out,
-            "macd_line": float(row.get('macd_line', 0)),
-            "macd_signal": float(row.get('macd_signal', 0)),
+            "macd_line": safe_float_fn(row.get('macd_line')),
+            "macd_signal": safe_float_fn(row.get('macd_signal')),
             "body_ratio": body_ratio,
             # Backward compatibility single fields
             "tp": tp1,
@@ -796,7 +800,7 @@ def get_trend_state(df: pd.DataFrame) -> str:
 
 def find_last_crossover_time(df: pd.DataFrame, signal: str, cross_type: str = "9/26 EMA Cross") -> str:
     """Finds the most recent crossover time of the specified type and direction."""
-    if df is None or len(df) < 201: return "Unknown"
+    if df is None or len(df) < 30: return "Unknown"
     df = _compute_indicators(df)
     
     # Iterate backwards starting from the most recently completed candle
@@ -1907,7 +1911,7 @@ def evaluate_sl_protection_plan(
                     "extra_lock_suffixes": [],
                     "is_trailed": True,
                     "persist_be_hit": True,
-                    "state_updates": {"be_hit_time_shield": True},
+                    "state_updates": {"be_hit": True, "be_hit_time_shield": True},
                     "meta": {"shock_dir": s_ctx.get("direction")},
                 })
 

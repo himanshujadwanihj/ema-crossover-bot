@@ -607,6 +607,7 @@ def _serialize_fanout_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
         "is_btc_continuation_trail", "setup_type", "reason",
         "target_r", "full_trail_mode", "trail_trigger_r", "trail_lock_r",
         "trail_gap_r", "auto_be_r", "limit_expire_mins", "unique_key", "tf_label",
+        "candle_ts", "is_eth_tight_squeeze", "quality_score",
     ):
         if k in cand:
             v = cand[k]
@@ -665,7 +666,7 @@ async def forward_batch_to_saas_web(
 
     safe_shock = {}
     if isinstance(shock_ctx, dict):
-        for sk in ("active", "is_clean_cascade", "reason", "pct_move"):
+        for sk in ("active", "is_clean_cascade", "direction", "reason", "pct_move"):
             if sk in shock_ctx and (isinstance(shock_ctx[sk], (str, int, float, bool)) or shock_ctx[sk] is None):
                 safe_shock[sk] = shock_ctx[sk]
 

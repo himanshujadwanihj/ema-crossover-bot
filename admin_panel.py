@@ -141,9 +141,10 @@ def build_admin_overview() -> tuple[str, InlineKeyboardMarkup]:
     """Builds the clean /admin overview — showing active users with their filter preferences."""
     users = get_all_users_combined()
     banned_alpha = user_prefs.get_banned_users()
+    banned_channels = channel_manager.get_banned_channel_users()
 
     active_count = len(users)
-    banned_count = len(banned_alpha)
+    banned_count = len(set(banned_alpha.keys()) | set(banned_channels.keys()))
 
     msg = "👑 <b>UNIFIED ADMIN CONTROL PANEL</b>\n"
     msg += f"Active Users: <b>{active_count}</b> | Banned Users: <b>{banned_count}</b>\n"
@@ -193,30 +194,57 @@ def build_admin_overview() -> tuple[str, InlineKeyboardMarkup]:
 def build_banned_users_overview() -> tuple[str, InlineKeyboardMarkup]:
     """Builds dedicated Banned Users overview screen."""
     banned_alpha = user_prefs.get_banned_users()
-    banned_count = len(banned_alpha)
+    banned_channels = channel_manager.get_banned_channel_users()
+    all_banned_ids = list(dict.fromkeys(list(banned_alpha.keys()) + list(banned_channels.keys())))
+    banned_count = len(all_banned_ids)
 
     msg = "🚫 <b>BANNED USERS ARCHIVE</b>\n"
     msg += f"Total Banned: <b>{banned_count}</b>\n"
     msg += "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
 
     buttons = []
-    if not banned_alpha:
+    if not all_banned_ids:
         msg += "<i>No users are currently banned. Everything is clean! ✨</i>\n\n"
     else:
-        for idx, (bid, binfo) in enumerate(banned_alpha.items(), 1):
-            bname = binfo.get("first_name") or binfo.get("username") or f"User {bid[-4:]}"
-            buname = f"@{binfo.get('username')}" if binfo.get("username") else "—"
-            banned_at = binfo.get("banned_at", "")[:19].replace("T", " ") if binfo.get("banned_at") else "—"
-            reason = binfo.get("reason") or "Manual Admin Ban"
+        for idx, bid in enumerate(all_banned_ids, 1):
+            binfo = banned_alpha.get(bid) or {}
+            cinfo = banned_channels.get(bid) or {}
+            ch_map = cinfo.get("channels") or {}
+            bname = (
+                binfo.get("first_name")
+                or cinfo.get("first_name")
+                or binfo.get("username")
+                or cinfo.get("username")
+                or f"User {bid[-4:]}"
+            )
+            uname_raw = binfo.get("username") or cinfo.get("username")
+            buname = f"@{uname_raw}" if uname_raw else "—"
+            banned_raw = binfo.get("banned_at") or cinfo.get("banned_at") or ""
+            banned_at = banned_raw[:19].replace("T", " ") if banned_raw else "—"
+            reason = binfo.get("reason") or ("Channel Ban" if ch_map else "Manual Admin Ban")
+            scopes = []
+            if bid in banned_alpha:
+                scopes.append("Alpha")
+            if SCANNER_CHAT_ID in ch_map:
+                scopes.append("EMA Scanner")
+            if CROSS_CHAT_ID in ch_map:
+                scopes.append("EMA Cross")
+            scope_str = ", ".join(scopes) if scopes else "Alpha"
+
             msg += f"<b>{idx}. {bname}</b> ({buname})\n"
-            msg += f"   🆔 <code>{bid}</code>\n"
+            msg += f"   🆔 <code>{bid}</code> · <i>{scope_str}</i>\n"
             msg += f"   📅 Banned: <i>{banned_at} UTC</i>\n"
             msg += f"   📝 Reason: <i>{reason}</i>\n\n"
 
-            buttons.append([
-                InlineKeyboardButton(f"✅ Unban {bname[:14]}", callback_data=f"act_unban_alpha_{bid}"),
-                InlineKeyboardButton("⚙️ Manage", callback_data=f"act_user_{bid}"),
-            ])
+            row_btns = []
+            if bid in banned_alpha:
+                row_btns.append(InlineKeyboardButton(f"✅ Unban Alpha {bname[:10]}", callback_data=f"act_unban_alpha_{bid}"))
+            elif SCANNER_CHAT_ID in ch_map:
+                row_btns.append(InlineKeyboardButton(f"✅ Unban Scan {bname[:10]}", callback_data=f"act_unban_scan_{bid}"))
+            elif CROSS_CHAT_ID in ch_map:
+                row_btns.append(InlineKeyboardButton(f"✅ Unban Cross {bname[:10]}", callback_data=f"act_unban_cross_{bid}"))
+            row_btns.append(InlineKeyboardButton("⚙️ Manage", callback_data=f"act_user_{bid}"))
+            buttons.append(row_btns)
 
     buttons.append([
         InlineKeyboardButton("🔙 Back to Active Users", callback_data="act_back_users"),
@@ -230,13 +258,24 @@ def build_user_action_menu(user_id: str) -> tuple[str, InlineKeyboardMarkup]:
     uid = str(user_id).strip()
     alpha_users = user_prefs._load_prefs()
     banned_alpha = user_prefs.get_banned_users()
-    is_banned = uid in banned_alpha or user_prefs.is_user_banned(uid)
+    banned_channels = channel_manager.get_banned_channel_users()
+    is_banned = uid in banned_alpha or uid in banned_channels or user_prefs.is_user_banned(uid)
 
     prefs = alpha_users.get(uid) or {}
     binfo = banned_alpha.get(uid) or {}
+    cinfo = banned_channels.get(uid) or {}
 
-    name = prefs.get("first_name") or binfo.get("first_name") or prefs.get("username") or binfo.get("username") or f"User {uid[-4:]}"
-    uname = f"@{prefs.get('username') or binfo.get('username')}" if (prefs.get("username") or binfo.get("username")) else "None"
+    name = (
+        prefs.get("first_name")
+        or binfo.get("first_name")
+        or cinfo.get("first_name")
+        or prefs.get("username")
+        or binfo.get("username")
+        or cinfo.get("username")
+        or f"User {uid[-4:]}"
+    )
+    uname_val = prefs.get("username") or binfo.get("username") or cinfo.get("username")
+    uname = f"@{uname_val}" if uname_val else "None"
 
     status_label = "🔴 BANNED" if is_banned else ("🟢 ACTIVE" if prefs.get("enabled", True) else "🟡 PAUSED")
 

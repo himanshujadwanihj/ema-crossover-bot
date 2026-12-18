@@ -338,12 +338,13 @@ async def evaluate_1h_squeeze_and_t5_engine(
                         sq_signal = "BUY"
 
             if sq_signal and is_btc_eth_1h:
+                from config import safe_float
                 target_tr_1h = "bullish" if sq_signal == "BUY" else "bearish"
                 h4_cur = str(tf_states.get("4H", "")).lower()
                 d1_cur = str(tf_states.get("1D", "")).lower()
-                bb_mid_chk = float(df_1h["close"].iloc[-21:-1].mean()) if len(df_1h) >= 21 else 0.0
-                bb_std_chk = float(df_1h["close"].iloc[-21:-1].std()) if len(df_1h) >= 21 else 0.0
-                bb_w_chk = ((4.0 * bb_std_chk) / bb_mid_chk * 100.0) if bb_mid_chk > 0 else 99.0
+                bb_mid_chk = safe_float(df_1h["close"].iloc[-21:-1].mean(), 0.0) if len(df_1h) >= 21 else 0.0
+                bb_std_chk = safe_float(df_1h["close"].iloc[-21:-1].std(), 0.0) if len(df_1h) >= 21 else 0.0
+                bb_w_chk = safe_float((4.0 * bb_std_chk) / bb_mid_chk * 100.0, 99.0) if bb_mid_chk > 0 else 99.0
                 if not is_valid_consolidation:
                     logger.info(f"FILTERED BTC/ETH 1H SQUEEZE: {symbol} box {range_width_pct:.2%} outside [0.6%-4.5%].")
                     sq_signal = None

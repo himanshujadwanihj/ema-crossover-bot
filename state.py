@@ -96,22 +96,37 @@ def _make_key(symbol: str, tf: str, signal: str, candle_ts: str) -> str:
 
 def is_coin_on_cooldown(symbol: str, tf: str = None, max_hours: float = 0.25) -> bool:
     state = _load()
-    key = f"COOLDOWN|{symbol}|{tf}" if tf else f"COOLDOWN|{symbol}"
-    last_sent_str = state.get(key)
-    if not last_sent_str:
-        return False
-    try:
-        last_sent = _normalize_utc_dt(last_sent_str)
-        if (datetime.now(timezone.utc) - last_sent) < timedelta(hours=max_hours):
-            return True
-    except Exception:
-        pass
+    from config import canon_tf_label
+    tf_norm = canon_tf_label(tf) if tf else None
+    clean_sym = clean_contract_symbol(symbol)
+    shark_sym = to_shark_symbol(symbol)
+    cand_keys = []
+    if tf:
+        cand_keys.extend([f"COOLDOWN|{symbol}|{tf}", f"COOLDOWN|{shark_sym}|{tf_norm}", f"COOLDOWN|{clean_sym}|{tf_norm}"])
+    else:
+        cand_keys.extend([f"COOLDOWN|{symbol}", f"COOLDOWN|{shark_sym}", f"COOLDOWN|{clean_sym}"])
+    for key in dict.fromkeys(cand_keys):
+        last_sent_str = state.get(key)
+        if not last_sent_str:
+            continue
+        try:
+            last_sent = _normalize_utc_dt(last_sent_str)
+            if (datetime.now(timezone.utc) - last_sent) < timedelta(hours=max_hours):
+                return True
+        except Exception:
+            pass
     return False
 
 def set_coin_cooldown(symbol: str, tf: str = None) -> None:
     state = _load()
+    from config import canon_tf_label
+    tf_norm = canon_tf_label(tf) if tf else None
     key = f"COOLDOWN|{symbol}|{tf}" if tf else f"COOLDOWN|{symbol}"
-    state[key] = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    state[key] = now_iso
+    shark_sym = to_shark_symbol(symbol)
+    if shark_sym and shark_sym != symbol:
+        state[f"COOLDOWN|{shark_sym}|{tf_norm}" if tf_norm else f"COOLDOWN|{shark_sym}"] = now_iso
     _save(state)
 
 
@@ -192,7 +207,7 @@ def record_shark_order_state(sym: str, sig: str, cand: dict, total_qty: float, f
     existing_is_live = (
         isinstance(existing, dict)
         and bool(existing.get("shark_order_placed"))
-        and not str(existing.get("outcome") or "").upper().startswith("CANCELLED_")
+        and str(existing.get("outcome") or "PENDING").upper() == "PENDING"
     )
     if not existing_is_live:
         mark_sent(
@@ -302,6 +317,7 @@ def has_executed_recent_signal(symbol: str, tf: str = None, max_hours: float = 1
 
 
 def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
+    from config import canon_tf_label, normalize_trade_side
     state = _load()
     exact_key = _make_key(symbol, tf, signal, candle_ts)
     exact_val = state.get(exact_key)
@@ -310,23 +326,31 @@ def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
             return True
 
     target_ts_clean = str(candle_ts).strip()
-    prefix = f"{symbol}|{tf}|"
+    clean_sym = clean_contract_symbol(symbol)
+    shark_sym = to_shark_symbol(symbol)
+    tf_norm = canon_tf_label(tf)
+    sig_norm = normalize_trade_side(signal, default=str(signal or "").upper())
     for key, val in state.items():
         if isinstance(val, dict) and str(val.get("outcome") or "").upper().startswith("CANCELLED_"):
             continue
-        if key.startswith(prefix):
-            parts = key.split("|")
-            if len(parts) >= 4:
-                k_signal = parts[2]
-                k_ts = parts[3].strip()
-                if k_signal == signal:
-                    # Check exact timestamp match or non-empty ISO prefix match
-                    if k_ts == target_ts_clean or (
-                        target_ts_clean
-                        and k_ts
-                        and (target_ts_clean.startswith(k_ts[:16]) or k_ts.startswith(target_ts_clean[:16]))
-                    ):
-                        return True
+        parts = key.split("|")
+        if len(parts) < 4:
+            continue
+        k_sym, k_tf, k_signal = parts[0], parts[1], parts[2]
+        sym_match = (k_sym == symbol) or (shark_sym and to_shark_symbol(k_sym) == shark_sym) or (clean_sym and clean_contract_symbol(k_sym) == clean_sym)
+        if not sym_match:
+            continue
+        if canon_tf_label(k_tf) != tf_norm:
+            continue
+        if normalize_trade_side(k_signal, default=str(k_signal or "").upper()) != sig_norm:
+            continue
+        k_ts = parts[3].strip()
+        if k_ts == target_ts_clean or (
+            target_ts_clean
+            and k_ts
+            and (target_ts_clean.startswith(k_ts[:16]) or k_ts.startswith(target_ts_clean[:16]))
+        ):
+            return True
     return False
 
 
@@ -445,8 +469,10 @@ def mark_sent(symbol: str, tf: str, signal: str, candle_ts: str, entry: float = 
     if eff_target_r <= 0:
         eff_target_r = FULL_TRAIL_DEFAULT_TARGET_R
 
-    eff_tp1 = tp1 if (tp1 and tp1 != entry) else (entry + eff_target_r * risk if signal == "BUY" else entry - eff_target_r * risk)
-    if signal == "BUY":
+    from config import is_buy_dir
+    is_buy = is_buy_dir(signal)
+    eff_tp1 = tp1 if (tp1 and tp1 != entry) else (entry + eff_target_r * risk if is_buy else entry - eff_target_r * risk)
+    if is_buy:
         eff_tp2 = tp2 if (tp2 and tp2 >= eff_tp1) else eff_tp1
         eff_tp3 = tp3 if (tp3 and tp3 >= eff_tp2) else eff_tp2
     else:
@@ -514,14 +540,25 @@ def update_trade_progress(key: str, tp1_hit: bool = None, tp2_hit: bool = None, 
     state = _load()
     target_key = key
     if target_key not in state or not isinstance(state[target_key], dict):
-        # Fallback: key might be using normalized symbol or variation
+        # Fallback: prioritize TF+signal match before bare symbol match
         parts = key.split("|")
         sym_raw = parts[0]
-        for k in reversed(list(state.keys())):
+        tf_raw = parts[1].upper() if len(parts) >= 2 else ""
+        sig_raw = parts[2].upper() if len(parts) >= 3 else ""
+        rev_keys = list(reversed(list(state.keys())))
+        matched_exact_meta = None
+        matched_sym_only = None
+        for k in rev_keys:
+            if not isinstance(state.get(k), dict):
+                continue
             k_parts = k.split("|")
             if len(k_parts) >= 3 and (to_shark_symbol(k_parts[0]) == to_shark_symbol(sym_raw) or clean_contract_symbol(k_parts[0]) == clean_contract_symbol(sym_raw)):
-                target_key = k
-                break
+                if tf_raw and sig_raw and k_parts[1].upper() == tf_raw and k_parts[2].upper() == sig_raw:
+                    matched_exact_meta = k
+                    break
+                if matched_sym_only is None:
+                    matched_sym_only = k
+        target_key = matched_exact_meta or matched_sym_only or target_key
 
     if target_key in state and isinstance(state[target_key], dict):
         if tp1_hit is not None: state[target_key]["tp1_hit"] = tp1_hit
@@ -631,7 +668,7 @@ def get_all_signals() -> list:
                 })
         except Exception:
             pass
-    signals.sort(key=lambda x: x["sent_at"], reverse=True)
+    signals.sort(key=lambda x: str(x.get("sent_at") or ""), reverse=True)
     return signals
 
 
@@ -699,10 +736,9 @@ def record_pre_squeeze_radar(symbol: str, radar_data: dict, is_broadcast: bool =
         )
         if end_str:
             try:
-                end_dt = datetime.fromisoformat(end_str)
-                if end_dt.tzinfo is None:
-                    end_dt = end_dt.replace(tzinfo=timezone.utc)
-                if (now_dt - end_dt).total_seconds() < 14400:
+                from config import parse_utc_dt
+                end_dt = parse_utc_dt(end_str)
+                if end_dt is not None and (now_dt - end_dt).total_seconds() < 14400:
                     return
             except Exception:
                 pass
@@ -795,8 +831,8 @@ def _normalize_post_sl_dir(direction: str) -> str:
 
 def set_post_sl_cooldown(symbol: str, direction: str) -> None:
     """Arms a 3-hour per-symbol, per-direction post-SL cooldown cleanly."""
-    clean_sym = clean_contract_symbol(symbol)
-    if not clean_sym:
+    shark_sym = to_shark_symbol(symbol) or clean_contract_symbol(symbol)
+    if not shark_sym:
         return
     norm_dir = _normalize_post_sl_dir(direction)
     state = _load()
@@ -811,18 +847,19 @@ def set_post_sl_cooldown(symbol: str, direction: str) -> None:
                     state.pop(k, None)
             except Exception:
                 state.pop(k, None)
-    state[f"POST_SL_COOLDOWN|{clean_sym}|{norm_dir}"] = now_dt.isoformat()
+    state[f"POST_SL_COOLDOWN|{shark_sym}|{norm_dir}"] = now_dt.isoformat()
     _save(state)
 
 
 def is_post_sl_cooldown(symbol: str, direction: str, max_hours: float = 3.0) -> tuple:
     """Returns (active: bool, remaining_minutes: float) if `(symbol, direction)` hit SL within `max_hours`."""
+    shark_sym = to_shark_symbol(symbol)
     clean_sym = clean_contract_symbol(symbol)
-    if not clean_sym:
+    if not (shark_sym or clean_sym):
         return False, 0.0
     norm_dir = _normalize_post_sl_dir(direction)
     state = _load()
-    raw_ts = state.get(f"POST_SL_COOLDOWN|{clean_sym}|{norm_dir}")
+    raw_ts = state.get(f"POST_SL_COOLDOWN|{shark_sym}|{norm_dir}") or state.get(f"POST_SL_COOLDOWN|{clean_sym}|{norm_dir}")
     if not raw_ts:
         return False, 0.0
     try:
@@ -939,7 +976,7 @@ def record_trade_result(
     now_ts = time.time()
     triggered = False
 
-    sym_norm = clean_contract_symbol(symbol) if symbol else ""
+    sym_norm = (to_shark_symbol(symbol) or clean_contract_symbol(symbol)) if symbol else ""
     last_event_key = f"{sym_norm}|{'SL' if is_sl else 'TP'}"
     recent_events = cb.get("recent_events")
     if not isinstance(recent_events, dict):
@@ -980,9 +1017,10 @@ def record_trade_result(
                     "pause_minutes": int(pause_minutes)
                 })
                 triggered = True
+                from config import format_ist_display
                 logger.warning(
                     f"🚨 CIRCUIT BREAKER TRIGGERED: {cb['consecutive_sl_count']}/{max_consecutive_sl} consecutive SLs/BEs hit. "
-                    f"Trading PAUSED for {int(pause_minutes)}m until {datetime.fromtimestamp(cb['paused_until']).strftime('%Y-%m-%d %H:%M:%S')}!"
+                    f"Trading PAUSED for {int(pause_minutes)}m until {format_ist_display(cb['paused_until'])}!"
                 )
     else:
         # Only genuine TP Wins reset consecutive SL streak back to 0 cleanly (BE never resets)

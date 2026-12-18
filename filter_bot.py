@@ -653,12 +653,11 @@ async def on_user_text_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-
     data = query.data
     chat_id = str(query.message.chat_id)
 
     if data == "noop":
+        await query.answer()
         return
 
     # ── Multi-Account Copy Trading Switcher Callbacks ────────────────
@@ -677,16 +676,19 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         import admin_panel
         if data == "act_refresh" or data == "act_back_users":
+            await query.answer()
             text, kb = admin_panel.build_admin_overview()
             await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
             return
 
         if data == "act_view_banned":
+            await query.answer()
             text, kb = admin_panel.build_banned_users_overview()
             await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
             return
 
         if data.startswith("act_user_"):
+            await query.answer()
             target_uid = data.replace("act_user_", "").strip()
             text, kb = admin_panel.build_user_action_menu(target_uid)
             await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
@@ -702,6 +704,8 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             status_emoji = "✅" if ok else "⚠️"
             await query.edit_message_text(f"{status_emoji} <b>{res_msg}</b>\n\n" + text, reply_markup=kb, parse_mode="HTML")
             return
+        await query.answer()
+        return
 
 
     # ── Admin User Removal Callbacks ──────────────────────────────────
@@ -711,6 +715,7 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if chat_id != admin_id:
             await query.answer("Access Denied.", show_alert=True)
             return
+        await query.answer()
         target_uid = data.replace("adm_rm_", "").strip()
         confirm_kb = InlineKeyboardMarkup([
             [
@@ -733,6 +738,7 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if chat_id != admin_id:
             await query.answer("Access Denied.", show_alert=True)
             return
+        await query.answer()
         target_uid = data.replace("adm_cfm_rm_", "").strip()
         user_prefs.remove_user(target_uid)
         await query.edit_message_text(
@@ -755,6 +761,7 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if chat_id != admin_id:
             await query.answer("Access Denied.", show_alert=True)
             return
+        await query.answer()
         target_uid = data.replace("adm_cfm_ban_", "").strip()
         user_prefs.ban_user(target_uid)
         await query.edit_message_text(
@@ -772,13 +779,16 @@ async def on_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     elif data == "adm_cancel_rm":
+        await query.answer()
         await query.edit_message_text("🔙 User removal action cancelled.", parse_mode="HTML")
         return
 
     if data.startswith("tf_"):
         await query.answer("Timeframes are managed automatically (1H+ & 30M Early Cross).")
         return
-    elif data.startswith("sig_"):
+    if data not in ("back_to_dashboard", "refresh_menu"):
+        await query.answer()
+    if data.startswith("sig_"):
         sig = data.replace("sig_", "")
         user_prefs.toggle_signal_type(chat_id, sig)
         await query.edit_message_text(
@@ -1111,6 +1121,7 @@ async def start_filter_bot_service():
         _filter_app_instance.add_handler(CommandHandler(["positions", "paper", "wallet"], cmd_positions))
         _filter_app_instance.add_handler(CommandHandler(["radar", "radars", "coiling", "squeezes"], cmd_radar))
         _filter_app_instance.add_handler(CommandHandler(["sync", "syncaccounts", "copysync"], cmd_sync))
+        _filter_app_instance.add_handler(MessageHandler(filters.Regex(r"^/(rm|ban|unban)_(scan|scanner|cross|alpha)_\d+|^/(remove|ban|unban)_\d+"), cmd_quick_admin_action))
         _filter_app_instance.add_handler(CallbackQueryHandler(on_account_filter_callback, pattern=r"^acc_"))
         _filter_app_instance.add_handler(CallbackQueryHandler(on_button_callback))
         _filter_app_instance.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_user_text_message))

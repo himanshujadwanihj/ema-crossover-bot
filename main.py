@@ -267,11 +267,12 @@ async def resolve_pending_trades_async(session: aiohttp.ClientSession, semaphore
 
                 if not has_pos and now_utc > limit_cutoff:
                     outcome = "CANCELLED_UNFILLED"
-                    from executor import executor as _exec
-                    await _exec.cancel_all_open_orders(session, symbol)
+                    if shark_order_placed:
+                        from executor import executor as _exec
+                        await _exec.cancel_all_open_orders(session, symbol)
+                        from state import release_unfilled_cooldowns
+                        release_unfilled_cooldowns(symbol)
                     update_trade_outcome(key, outcome)
-                    from state import release_unfilled_cooldowns
-                    release_unfilled_cooldowns(symbol)
                     continue
 
             for row in after_signal.itertuples(index=True):
@@ -405,23 +406,23 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
             tf_data = await fetch_all_timeframes_async(session, symbol, semaphore)
         if not tf_data: return 0
 
-        # Weekend Analysis Suppression: Commodities & US Equities closed Sat/Sun; BTC & ETH analyze 7 days/week.
-        from config import is_weekend_analysis_blocked, is_btc_or_eth_symbol, is_btc_symbol, is_eth_symbol
+        from config import get_tf_df, is_weekend_analysis_blocked, is_btc_or_eth_symbol, is_btc_symbol, is_eth_symbol
         if is_weekend_analysis_blocked(symbol):
             logger.info(f"WEEKEND ANALYSIS PAUSED: {symbol} skipped — commodities and US stocks closed on Saturday/Sunday.")
             return 0
 
         if tf_states is None:
             from telegram_bot import TF_ORDER
-            tf_states = {l: get_trend_state(tf_data.get(l)) for l in TF_ORDER}
+            tf_states = {l: get_trend_state(get_tf_df(tf_data, l)) for l in TF_ORDER}
             
         signals_sent = 0
         sq_candidate = None
 
         macro_struct = "Unknown"
-        if "1D" in tf_data:
+        df_1d_m = get_tf_df(tf_data, "1D")
+        if df_1d_m is not None:
             from indicators import get_macro_structure
-            macro_struct = get_macro_structure(tf_data["1D"])
+            macro_struct = get_macro_structure(df_1d_m)
             
         from scanner_engines import (
             evaluate_1h_squeeze_and_t5_engine,
@@ -432,14 +433,14 @@ async def process_symbol_async(session, symbol, semaphore, tf_data=None, shock_c
         )
 
         # -- 0. DEDICATED SQUEEZE & T5 BOTTOM RECLAIM ENGINE (Completely decoupled from EMA Crossovers) --
-        df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+        df_1h = get_tf_df(tf_data, "1H")
         sq_candidate = await evaluate_1h_squeeze_and_t5_engine(
             session, symbol, df_1h, tf_data, tf_states, macro_struct, in_crypto_shock
         )
 
         # -- 0B. 15M 8H/4H-BREAKOUT RUNAWAY CHASE ENGINE (Wide 1H ATR SL, 2.2R) --
         rc_candidate = None
-        df_15m_rc = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
+        df_15m_rc = get_tf_df(tf_data, "15M")
         rc_meta = await evaluate_15m_runaway_chase_setup(
             session, symbol, df_1h, df_15m_rc, tf_data, tf_states, macro_struct, in_crypto_shock, shock_ctx
         )
@@ -530,18 +531,19 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
         for k_tf, df_raw in list(tf_data.items()):
             if k_tf != "1H_raw" and isinstance(df_raw, pd.DataFrame) and len(df_raw) >= 5:
                 tf_data[k_tf] = _compute_indicators(df_raw)
-        if "1H" in tf_data:
-            tf_data["1H_raw"] = tf_data["1H"]
+        from config import get_tf_df, is_weekend_analysis_blocked
+        df_1h_raw = get_tf_df(tf_data, "1H")
+        if df_1h_raw is not None:
+            tf_data["1H_raw"] = df_1h_raw
 
         from indicators import get_trend_state
         from telegram_bot import TF_ORDER
         from market_cache import is_commodity_symbol, is_stock_symbol
-        from config import is_weekend_analysis_blocked
         in_crypto_shock = bool(
             shock_ctx and shock_ctx.get("active")
             and not is_commodity_symbol(symbol) and not is_stock_symbol(symbol)
         )
-        tf_states = {l: get_trend_state(tf_data.get(l)) for l in TF_ORDER}
+        tf_states = {l: get_trend_state(get_tf_df(tf_data, l)) for l in TF_ORDER}
         clean_sym = symbol.upper()
         is_super = any(m in clean_sym for m in ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "XAU", "GOLD"])
         weekend_blocked = is_weekend_analysis_blocked(symbol)
@@ -551,7 +553,7 @@ async def scan_single_symbol_async(session, symbol, semaphore, shock_ctx=None):
             if in_crypto_shock or weekend_blocked:
                 return None
             try:
-                df_1h = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get("1h")
+                df_1h = get_tf_df(tf_data, "1H")
                 if df_1h is not None and len(df_1h) >= 25:
                     from fetcher import fetch_futures_microstructure_async
                     micro_radar = await fetch_futures_microstructure_async(session, symbol, signal=None, df=df_1h)
@@ -999,7 +1001,7 @@ async def main_loop():
                     try:
                         now_wd = time.time()
                         from config import is_night_maintenance_window as _wd_night, is_weekend_trading_blocked as _wd_wknd
-                        _in_pause = _wd_night() or _wd_wknd()
+                        _in_pause = _wd_night() or _wd_wknd("BTCUSDT")
                         _scan_stale_sec = now_wd - _algo_wd["last_scan_ok_ts"]
                         if (not _in_pause) and (now_wd - BOT_START_TIME >= 600) and (
                             (_scan_stale_sec >= 600) or (_algo_wd["consec_scan_errors"] >= 3)
@@ -1343,7 +1345,7 @@ async def main_loop():
                                         )
 
                             if eligible_candidates and executor.is_configured():
-                                from executor import clean_contract_symbol
+                                from config import extract_base_asset
                                 TIER_1_SUPER_MAJORS = {"BTC", "ETH", "SOL", "BNB", "XAUT", "XAU", "XAG", "CL", "OIL", "COPPER", "BRONZE", "HG"}
                                 TIER_2_MAJOR_ALTS   = {"AVAX", "LINK", "SUI", "NEAR", "ADA", "DOT", "LTC", "BCH", "ARB", "AAVE", "XRP", "DOGE", "SHIB", "TRX"}
 
@@ -1352,10 +1354,10 @@ async def main_loop():
                                 # Tier 2: High Volume Major Alts (AVAX, LINK, SUI, NEAR, ARB, AAVE, etc.)
                                 # Tier 1: Standard Altcoins (UNI, POL, RENDER, JUP, etc.)
                                 def _coin_tier_rank(c):
-                                    sym_clean = clean_contract_symbol(c.get("symbol", ""))
-                                    if sym_clean in TIER_1_SUPER_MAJORS or c.get("is_special"):
+                                    sym_base = extract_base_asset(c.get("symbol", ""), strip_multiplier=True)
+                                    if sym_base in TIER_1_SUPER_MAJORS or c.get("is_special"):
                                         tier = 3
-                                    elif sym_clean in TIER_2_MAJOR_ALTS:
+                                    elif sym_base in TIER_2_MAJOR_ALTS:
                                         tier = 2
                                     else:
                                         tier = 1
