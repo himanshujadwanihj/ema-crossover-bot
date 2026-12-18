@@ -5383,6 +5383,588 @@ class SharkExchangeExecutor:
 
         return mark_p, live_sl_order_p, sl_orders
 
+    async def _reconcile_pending_entry_orders(
+        self,
+        session: aiohttp.ClientSession,
+        live_syms: set,
+        entry_syms: set,
+        now_ts: float,
+    ) -> None:
+        """Tracks active session symbols and detects entry limits silently cancelled by Shark."""
+        from state import get_latest_symbol_state
+
+        for s_live in (live_syms | entry_syms):
+            if s_live not in self._session_active_symbols:
+                self._session_active_symbols[s_live] = now_ts
+        for s_open_pos in live_syms:
+            self._pending_entry_orders.pop(s_open_pos, None)
+        for s_local, ts_val in list(self._session_active_symbols.items()):
+            if s_local not in live_syms and s_local not in entry_syms and (now_ts - ts_val >= 120.0):
+                self._session_active_symbols.pop(s_local, None)
+
+        for s_pend, p_meta in list(self._pending_entry_orders.items()):
+            placed_at = float((p_meta or {}).get("placed_at") or 0.0)
+            if not (
+                placed_at > 0
+                and (now_ts - placed_at) >= 20.0
+                and s_pend not in live_syms
+                and s_pend not in entry_syms
+                and s_pend not in self._known_live_positions
+            ):
+                continue
+
+            ex_ord_status = ""
+            pend_cid = str((p_meta or {}).get("clientOrderId") or "").strip()
+            pend_oid = str((p_meta or {}).get("orderId") or "").strip()
+            ord_q = {"clientOrderId": pend_cid} if pend_cid else ({"orderId": pend_oid} if pend_oid else None)
+            if ord_q and (isinstance(session, aiohttp.ClientSession) or hasattr(self.shark_get, "assert_awaited")):
+                try:
+                    st_v, d_v = await self.shark_get(session, "/v1/order", ord_q)
+                    if st_v == 200 and isinstance(d_v, dict):
+                        o_v = d_v.get("data") if isinstance(d_v.get("data"), dict) else d_v
+                        ex_ord_status = str(o_v.get("status") or "").upper()
+                except Exception:
+                    pass
+            if ex_ord_status in ("FILLED", "PARTIALLY_FILLED"):
+                self._pending_entry_orders.pop(s_pend, None)
+                logger.info(f"✅ Entry order for {s_pend} confirmed {ex_ord_status} on Shark; cleared pending tracker without false cancel.")
+                continue
+            if ex_ord_status in ("NEW", "OPEN", "PENDING", "UNTRIGGERED"):
+                logger.debug(f"Entry order for {s_pend} still {ex_ord_status} on Shark; keeping pending.")
+                continue
+
+            self._pending_entry_orders.pop(s_pend, None)
+            self._session_active_symbols.pop(s_pend, None)
+            self._expected_trade_meta.pop(s_pend, None)
+            status_tag = f" ({ex_ord_status})" if ex_ord_status else ""
+            if self.account_id is not None:
+                try:
+                    self._persist_account_trade_state(s_pend, str(p_meta.get("side") or "BUY"), "cancelled")
+                except Exception:
+                    pass
+            if self._can_mutate_global_state():
+                try:
+                    from state import release_unfilled_cooldowns, update_latest_shark_state
+                    st_pend = get_latest_symbol_state(s_pend)
+                    if st_pend and str(st_pend.get("outcome") or "PENDING").upper() == "PENDING" and not st_pend.get("limit_filled") and not st_pend.get("tp1_hit"):
+                        update_latest_shark_state(s_pend, {"outcome": "CANCELLED_EXCHANGE"})
+                    release_unfilled_cooldowns(s_pend)
+                except Exception:
+                    pass
+            logger.warning(f"⚠️ EXCHANGE AUTO-CANCEL DETECTED{status_tag}: {s_pend} entry order {p_meta.get('orderId')} disappeared unfilled from Shark.")
+            await self.send_alert(
+                f"⚠️ <b>SHARK ORDER CANCELLED BY EXCHANGE{status_tag}</b>\n\n"
+                f"<b>Asset:</b> {s_pend} [{p_meta.get('side', '?')}]\n"
+                f"<b>Order ID:</b> <code>{p_meta.get('orderId', '?')}</code> | <b>Price:</b> {p_meta.get('price', '?')}\n"
+                f"<i>Order was cancelled/rejected{status_tag.lower()} on Shark before filling; slot released.</i>"
+            )
+
+    async def _process_closed_positions_sync(
+        self,
+        session: aiohttp.ClientSession,
+        just_closed: set,
+        prev_live_map: dict,
+        prev_orders_map: dict,
+    ) -> None:
+        """Handles recently closed exchange positions: DB/global state persistence, alerts, CB, and manual probes."""
+        closed_matches_by_sym = {}
+        if just_closed:
+            for c_sym_done in just_closed:
+                self._reset_symbol_locks(c_sym_done)
+                self._pending_entry_orders.pop(c_sym_done, None)
+                self._expected_trade_meta.pop(c_sym_done, None)
+                self._recent_closed_ts[c_sym_done] = time.time()
+            st_cl, closed_raw = await self.shark_get(session, "/v1/positions/CLOSED")
+            closed_list = (
+                closed_raw if isinstance(closed_raw, list)
+                else (closed_raw.get("data") or closed_raw.get("positions") or [] if isinstance(closed_raw, dict) else [])
+            )
+            if st_cl == 200 and isinstance(closed_list, list):
+                for c_sym in just_closed:
+                    matched = next((cp for cp in closed_list if clean_contract_symbol(self.clean_sym(cp)) == c_sym), None)
+                    if matched:
+                        closed_matches_by_sym[c_sym] = matched
+                    pos_id = str(matched.get("positionId") or matched.get("id") or "") if matched else ""
+                    if not matched and self.account_id is not None:
+                        st_fb = self._load_account_symbol_state(c_sym)
+                        if st_fb:
+                            fb_dir = str(st_fb.get("direction") or st_fb.get("signal") or "BUY").upper()
+                            self._persist_account_trade_state(c_sym, fb_dir, "closed")
+                    if matched and pos_id not in self._notified_closed_ids:
+                        self._notified_closed_ids.add(pos_id)
+                        pnl_inr = float(matched.get("realizedProfitInMarginAsset") or 0.0)
+                        pnl_usd = float(matched.get("realizedProfit") or 0.0)
+                        pos_dir = str(matched.get("positionType") or "SHORT").upper()
+                        entry_p = float(matched.get("entryPrice") or 0.0)
+                        qty = abs(float(matched.get("quantity") or matched.get("positionAmount") or 0.0))
+                        st_sym = self._load_account_symbol_state(c_sym)
+                        tp1_was_hit = bool(st_sym and st_sym.get("tp1_hit"))
+                        tp2_was_hit = bool(st_sym and st_sym.get("tp2_hit"))
+                        self._persist_account_trade_state(
+                            c_sym, pos_dir, "closed",
+                            realized_pnl_inr=pnl_inr, entry_price=entry_p, quantity=qty,
+                        )
+                        self._audit("close", "closed", f"Closed {c_sym} [{pos_dir}] PnL=₹{pnl_inr:,.2f}", symbol=c_sym, signal=pos_dir)
+                        is_trailed_tp = bool(st_sym and st_sym.get("continuation_trailed"))
+                        is_any_trailed_close = bool(is_trailed_tp or (st_sym and st_sym.get("full_trail_armed")))
+                        trail_suffix = " (TRAILED TARGET)" if is_trailed_tp else ""
+
+                        pnl_note = ""
+                        is_chop_cash_locked = bool(st_sym and st_sym.get("chop_be_locked"))
+                        init_sl_chk = float((st_sym or {}).get("initial_sl") or 0.0)
+                        risk_cls = classify_closed_position_risk(
+                            pnl_inr=pnl_inr,
+                            entry_price=entry_p,
+                            qty=qty,
+                            usd_inr_rate=self.usd_inr_rate,
+                            initial_sl=init_sl_chk,
+                            tp1_hit=tp1_was_hit,
+                            tp2_hit=tp2_was_hit,
+                            is_chop_cash_locked=is_chop_cash_locked,
+                            is_continuation_trailed=is_any_trailed_close,
+                        )
+                        bucket = risk_cls["bucket"]
+                        closed_outcome_tag = risk_cls["outcome_tag"]
+                        is_sl_outcome = risk_cls["is_sl_outcome"]
+                        is_pure_sl = risk_cls["is_pure_sl"]
+                        cb_neutral = risk_cls["cb_neutral"]
+                        if bucket == "WIN":
+                            status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
+                            if is_trailed_tp:
+                                pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
+                        elif bucket == "TRAIL_LOCK":
+                            status_txt = "🛡️ <b>REAL LIVE TRADE: NEXT-TRAIL PROFIT LOCK CUT (+Profit Kept) 💰</b>"
+                            pnl_note = "\n🛡️ <i>Trailed profit cut after BE: skipped from 3h SL cooldown and CB SL streak; same coin remains open for next valid setup.</i>"
+                        elif bucket == "CHOP_LOCK":
+                            status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
+                        elif bucket == "BE":
+                            status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
+                        else:
+                            status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
+
+                        if self._can_mutate_global_state():
+                            try:
+                                from state import update_latest_shark_state
+                                close_st_updates = {"outcome": closed_outcome_tag}
+                                if closed_outcome_tag == "SHARK_WIN":
+                                    close_st_updates["tp1_hit"] = True
+                                    close_st_updates["tp2_hit"] = True
+                                update_latest_shark_state(c_sym, close_st_updates)
+                            except Exception:
+                                pass
+                            from state import record_trade_result, set_post_sl_cooldown
+                            if is_pure_sl:
+                                set_post_sl_cooldown(c_sym, pos_dir)
+                            if not cb_neutral:
+                                cb_triggered, cb_state = record_trade_result(
+                                    is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
+                                    pause_minutes=120, max_consecutive_sl=5,
+                                )
+                                if cb_triggered:
+                                    from telegram_bot import send_circuit_breaker_alert
+                                    await send_circuit_breaker_alert(
+                                        cb_state["paused_until"],
+                                        cb_state["consecutive_sl_count"],
+                                        c_sym,
+                                        pause_minutes=120,
+                                    )
+
+                        sign = "+" if pnl_inr >= 0 else ""
+                        alert_msg = (
+                            f"{status_txt}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"<b>Asset:</b> {c_sym} [{pos_dir}]\n"
+                            f"<b>Entry Price:</b> ${entry_p}\n"
+                            f"<b>Quantity:</b> {qty}\n"
+                            f"<b>Total Position PnL:</b> <b>{sign}₹{pnl_inr:,.2f} INR</b> ({sign}${pnl_usd:.2f} USDT)\n"
+                            f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"<i>Broker Position Closed on Shark Exchange</i>{pnl_note}"
+                        )
+                        try:
+                            await self.send_alert(alert_msg)
+                        except Exception as e_alert:
+                            logger.error(f"Failed to send close alert for {c_sym}: {e_alert}")
+                    self._known_live_positions.pop(c_sym, None)
+
+        if getattr(self, "_monitor_manual_close", False):
+            if just_closed:
+                probe_q = self.__dict__.setdefault("_manual_close_probe_queue", {})
+                for c_sym_m in just_closed:
+                    prev_p_m = prev_live_map.get(c_sym_m)
+                    matched_m = closed_matches_by_sym.get(c_sym_m)
+                    pid_m = str((matched_m or prev_p_m or {}).get("positionId") or (matched_m or prev_p_m or {}).get("id") or "").strip()
+                    if not self._is_bot_initiated_close(c_sym_m, pid_m):
+                        probe_q[c_sym_m] = {
+                            "prev_pos": prev_p_m,
+                            "prev_orders": prev_orders_map.get(c_sym_m, []),
+                            "closed_row": matched_m,
+                            "attempts": 0,
+                            "queued_ts": time.time(),
+                        }
+            if self.__dict__.get("_manual_close_probe_queue"):
+                await self._check_manual_close_probes(session)
+
+    async def _manage_maker_tp_fallback_and_hits(
+        self,
+        session: aiohttp.ClientSession,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        pos_qty_abs: float,
+        orig_qty: float,
+        realized_pnl_inr: float,
+        mark_p: float,
+        tp1: float,
+        price_at_tp1: bool,
+        target_r: float,
+        prev_tp_count: int,
+        current_tp_count: int,
+        tps_hit: int,
+        state_entry: dict | None,
+    ) -> bool:
+        """
+        Manages Smart Maker-First 30s TP fallback / reversal exit, false TP1 recovery,
+        and exchange TP hit triggers. Returns True if position was closed at market.
+        """
+        if tp1 and mark_p > 0 and pos_qty_abs > 0:
+            tp1_is_profitable = True if entry_price <= 0 else (
+                (direction == "BUY" and tp1 > entry_price * 1.001)
+                or (direction == "SELL" and tp1 < entry_price * 0.999)
+            )
+            armed_tp = self._tp_touch_target.get(sym)
+            if armed_tp is not None and abs(float(armed_tp) - float(tp1)) > 1e-8:
+                self._tp_touch_timer.pop(sym, None)
+                self._tp_touch_target.pop(sym, None)
+            if not tp1_is_profitable:
+                self._tp_touch_timer.pop(sym, None)
+                self._tp_touch_target.pop(sym, None)
+            else:
+                price_reached_tp = (direction == "BUY" and mark_p >= tp1 * 0.999) or (direction == "SELL" and mark_p <= tp1 * 1.001)
+                if price_reached_tp:
+                    if sym not in self._tp_touch_timer:
+                        self._tp_touch_timer[sym] = time.time()
+                        self._tp_touch_target[sym] = float(tp1)
+                        logger.info(f"🎯 MAKER TP WATCH: {sym} mark price {mark_p} reached TP1 {tp1}. Waiting for Maker LIMIT fill...")
+
+                    elapsed = time.time() - self._tp_touch_timer[sym]
+                    if elapsed >= 30.0:
+                        logger.warning(f"⚠️ {sym} LIMIT TP order did not fill after {elapsed:.1f}s on exchange. Activating Market Fallback to lock profit!")
+                        logger.info(f"🎯 TP GUARD FALLBACK: Executing 100% MARKET profit booking for {sym} [{direction}] (qty={pos_qty_abs}).")
+                        is_trailed_m = bool(state_entry and state_entry.get("continuation_trailed"))
+                        mkt_reason = f"TP1 HIT ({target_r:.1f}R {'TRAILED ' if is_trailed_m else ''}100% TARGET)"
+                        closed_ok = await self.close_position_market(session, sym, reason=mkt_reason)
+                        if closed_ok:
+                            self._tp_touch_timer.pop(sym, None)
+                            self._tp_touch_target.pop(sym, None)
+                            if state_entry:
+                                state_entry["tp1_hit"] = True
+                                state_entry["tp2_hit"] = True
+                                state_entry["outcome"] = "TP1_HIT_100_PERCENT"
+                            if self._can_mutate_global_state():
+                                from state import _load, _save
+                                st_map = _load()
+                                for k_st in list(st_map.keys()):
+                                    if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
+                                        st_map[k_st]["tp1_hit"] = True
+                                        st_map[k_st]["tp2_hit"] = True
+                                        st_map[k_st]["outcome"] = "TP1_HIT_100_PERCENT"
+                                        _save(st_map)
+                                        break
+                            self._tp_order_count_cache.pop(sym, None)
+                            self._known_live_positions.pop(sym, None)
+                            return True
+                elif sym in self._tp_touch_timer:
+                    touch_age = time.time() - self._tp_touch_timer[sym]
+                    is_reversing = (direction == "BUY" and mark_p < tp1 * 0.994) or (direction == "SELL" and mark_p > tp1 * 1.006)
+                    pos_in_profit = True if entry_price <= 0 else (
+                        (direction == "BUY" and mark_p > entry_price * 1.002)
+                        or (direction == "SELL" and mark_p < entry_price * 0.998)
+                    )
+                    if is_reversing and touch_age > 10.0:
+                        if not pos_in_profit:
+                            logger.info(f"Clearing stale _tp_touch_timer for {sym} (mark {mark_p} not in profit vs entry {entry_price}).")
+                            self._tp_touch_timer.pop(sym, None)
+                            self._tp_touch_target.pop(sym, None)
+                        else:
+                            logger.warning(f"⚠️ {sym} touched TP1 earlier but is now reversing back! Protecting profit via Market Exit.")
+                            closed_ok = await self.close_position_market(session, sym, reason="TP1 REVERSAL PROTECTION")
+                            if closed_ok:
+                                self._tp_touch_timer.pop(sym, None)
+                                self._tp_touch_target.pop(sym, None)
+                                self._tp_order_count_cache.pop(sym, None)
+                                self._known_live_positions.pop(sym, None)
+                                return True
+                    elif not is_reversing and touch_age > 120.0:
+                        self._tp_touch_timer.pop(sym, None)
+                        self._tp_touch_target.pop(sym, None)
+
+        if state_entry and state_entry.get("tp1_hit"):
+            if pos_qty_abs >= (orig_qty * 0.85) and realized_pnl_inr <= 0 and not price_at_tp1:
+                logger.warning(
+                    f"🛡️ FALSE TP1 RECOVERY: {sym} had tp1_hit=True in state, but exchange position is still full size "
+                    f"({pos_qty_abs}/{orig_qty}) and mark price ({mark_p}) has not reached TP1 ({tp1}). Resetting tp1_hit=False!"
+                )
+                state_entry["tp1_hit"] = False
+                state_entry.pop("tp1_hit_at", None)
+                if self._can_mutate_global_state():
+                    from state import _load, _save
+                    st_map = _load()
+                    for k_st in list(st_map.keys()):
+                        if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
+                            st_map[k_st]["tp1_hit"] = False
+                            st_map[k_st].pop("tp1_hit_at", None)
+                            _save(st_map)
+                            break
+
+        if tps_hit > 0:
+            logger.info(f"🎯 TP MONITOR: {sym} [{direction}] TPs {prev_tp_count}→{current_tp_count}")
+            is_genuine_tp1_fill = (price_at_tp1 and (pos_qty_abs <= orig_qty * 0.60 or realized_pnl_inr > 0))
+            if (not state_entry or not state_entry.get("tp1_hit")) and current_tp_count >= 1:
+                if is_genuine_tp1_fill:
+                    logger.info(f"  → PARTIAL TP1 FILL CONFIRMED (Qty {orig_qty}→{pos_qty_abs}): trailing SL to CTC")
+                    await self.update_trailing_sl_on_tp_hit(session, sym, "TP1", entry_price, tp1, tp1, tp1)
+                else:
+                    logger.info(
+                        f"  → TP order count shifted for {sym} ({prev_tp_count}→{current_tp_count}) "
+                        f"but NOT confirmed by exchange (Pos: {pos_qty_abs}/{orig_qty}, Mark: {mark_p}, TP1: {tp1}, RealizedPnL: {realized_pnl_inr}). "
+                        f"Ignoring false trigger (orders refreshing/re-healing)."
+                    )
+            elif current_tp_count == 0:
+                if pos_qty_abs == 0:
+                    logger.info(f"  → 100% FULL WIN: position closed on exchange at target TP1={tp1}")
+                    await self.update_trailing_sl_on_tp_hit(session, sym, "TP1", entry_price, tp1, tp1, tp1)
+                else:
+                    logger.warning(f"⚠️ {sym}: 0 TPs while position is STILL OPEN (qty={pos_qty_abs}) — auto-healing 100% TP1 limit order now!")
+                    st_heal = state_entry or self._load_direction_matched_state(sym, direction)
+                    sl_val = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price
+                    await self.place_tp_limits(session, sym, direction, entry_price, tp1, tp1, tp1, initial_sl=sl_val)
+        return False
+
+    async def _heal_position_sl_and_tp_brackets(
+        self,
+        session: aiohttp.ClientSession,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        pos_qty_abs: float,
+        live_liq: float,
+        mark_p: float,
+        risk_step: float,
+        orig_risk_step: float,
+        implied_tp_r_ft: float,
+        sl_orders: list,
+        tp_orders: list,
+        live_sl_order_p: float,
+        tps_hit: int,
+        state_entry: dict | None,
+    ) -> tuple[bool, int]:
+        """
+        Ensures exchange SL and TP brackets exist, match live qty, respect liquidation & min SL floor,
+        and executes emergency market close if an unprotected SL has already been breached.
+        """
+        from indicators import get_min_sl_percent, infer_tf_label_from_state
+
+        min_sl_pct = get_min_sl_percent(sym, tf_label=infer_tf_label_from_state(state_entry))
+        safe_sl_threshold = enforce_sl_above_liquidation(
+            sym, entry_price, entry_price * (0.97 if direction == "BUY" else 1.03),
+            direction, self.leverage, live_liq,
+        )
+
+        if len(sl_orders) == 0 and pos_qty_abs > 0:
+            last_heal = self._tp_sl_heal_lock.get(sym + "_sl", 0)
+            if time.time() - last_heal > 15:
+                logger.warning(f"🚨 SL MISSING on Shark for active position {sym} (Qty: {pos_qty_abs}) — placing emergency SL immediately!")
+                st_heal = state_entry or self._load_direction_matched_state(sym, direction)
+                raw_sl = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or safe_sl_threshold) if st_heal else safe_sl_threshold
+                safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq)
+                sl_ok = await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
+                if sl_ok:
+                    self._tp_sl_heal_lock[sym + "_sl"] = time.time()
+                else:
+                    live_sl_chk = await self._has_live_sl_on_exchange(session, sym, min_qty=pos_qty_abs)
+                    if live_sl_chk is not None:
+                        self._tp_sl_heal_lock[sym + "_sl"] = time.time()
+                    else:
+                        sl_already_breached = mark_p > 0 and (
+                            (direction == "BUY" and mark_p <= safe_sl * 1.001)
+                            or (direction == "SELL" and mark_p >= safe_sl * 0.999)
+                        )
+                        if sl_already_breached:
+                            logger.critical(
+                                f"🚨 NAKED SL BREACHED EXIT [{sym}]: modify_stop_loss failed and Mark {mark_p} "
+                                f"already crossed SL {safe_sl}. Closing unprotected position at market!"
+                            )
+                            await self._alert_critical_worker_error(
+                                f"naked_sl_exit_{sym}",
+                                "Naked Position SL Breach Exit",
+                                RuntimeError(f"{sym} [{direction}] had 0 SL with Mark {mark_p} past SL {safe_sl} — emergency market exit"),
+                                cooldown_sec=300.0,
+                            )
+                            await self.close_position_market(session, sym, reason="UNPROTECTED_SL_BREACHED_EMERGENCY_EXIT")
+                            return True, len(tp_orders)
+                        self._tp_sl_heal_lock[sym + "_sl"] = time.time() - 10.0
+                        await self._alert_critical_worker_error(
+                            f"naked_sl_{sym}",
+                            "Unprotected Position SL Heal Failure",
+                            RuntimeError(f"{sym} [{direction}] SL MISSING and placement failed @ {safe_sl} (Mark={mark_p})"),
+                            cooldown_sec=300.0,
+                        )
+        elif sl_orders and pos_qty_abs > 0:
+            if len(sl_orders) > 1:
+                sl_orders = await self._purge_excess_protective_orders(
+                    session, sym, sl_orders, pos_qty_abs,
+                    kind="SL", direction=direction, live_liq=live_liq,
+                )
+            total_sl_qty = sum(self.extract_order_qty(o) for o in sl_orders)
+            if total_sl_qty > 0 and (len(sl_orders) > 1 or total_sl_qty < (pos_qty_abs * 0.90) or total_sl_qty > (pos_qty_abs * 1.10)):
+                last_heal = self._tp_sl_heal_lock.get(sym + "_sl_scalein", 0)
+                if len(sl_orders) > 1 or (time.time() - last_heal > 60):
+                    logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order(s) cover {total_sl_qty} (count={len(sl_orders)}). Resizing SL to match exact remaining position size!")
+                    st_heal = state_entry or self._load_direction_matched_state(sym, direction)
+                    sl_p_cur = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("price") or (st_heal.get("cur_sl") if st_heal else 0) or safe_sl_threshold)
+                    safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq)
+                    await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
+                    self._tp_sl_heal_lock[sym + "_sl_scalein"] = time.time()
+
+            for o_sl in sl_orders:
+                sl_p_raw = float(o_sl.get("stopLossPrice") or o_sl.get("stopPrice") or o_sl.get("price") or 0)
+                if sl_p_raw <= 0:
+                    continue
+                is_beyond_liq = (direction == "BUY" and live_liq > 0 and sl_p_raw <= live_liq) or (direction == "SELL" and live_liq > 0 and sl_p_raw >= live_liq)
+                st_sig_ah = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
+                st_dir_ah = (not st_sig_ah) or ((st_sig_ah in ("BUY", "LONG")) == (direction == "BUY"))
+                cur_st_sl = float((state_entry or {}).get("cur_sl") or 0.0)
+                init_st_sl = float((state_entry or {}).get("initial_sl") or 0.0)
+                is_trailed_state_sl = bool(
+                    st_dir_ah and cur_st_sl > 0 and init_st_sl > 0 and (
+                        (direction == "BUY" and cur_st_sl > init_st_sl * 1.0005)
+                        or (direction == "SELL" and cur_st_sl < init_st_sl * 0.9995)
+                    )
+                )
+                is_cont_protected = bool(self._tp_sl_heal_lock.get(sym + "_continuation_trail")) or bool(
+                    state_entry and st_dir_ah and (state_entry.get("continuation_trailed") or is_trailed_state_sl)
+                )
+                is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0)) or is_cont_protected
+                is_intentionally_tightened = bool(
+                    state_entry and st_dir_ah and state_entry.get("early_cut_locked")
+                ) or any(
+                    bool(self._tp_sl_heal_lock.get(sym + suf))
+                    for suf in (
+                        "_failed_reclaim_done", "_stagnation_done", "_mid_lock",
+                        "_btc_sweep_pre", "_btc_sweep_lock", "_full_trail", "_auto_be",
+                        "_night_be", "_shock_be", "_cont_entry_sl",
+                    )
+                )
+                is_at_or_in_profit_sl = self._is_sl_at_breakeven(direction, sl_p_raw, entry_price) or self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
+                is_protected = is_trailed or is_at_or_in_profit_sl or is_intentionally_tightened
+                min_dist_threshold = round_price(sym, entry_price * (1.0 - min_sl_pct if direction == "BUY" else 1.0 + min_sl_pct))
+                is_too_tight = not is_protected and ((direction == "BUY" and sl_p_raw > min_dist_threshold) or (direction == "SELL" and sl_p_raw < min_dist_threshold))
+
+                if is_beyond_liq:
+                    logger.critical(f"🚨 DANGER: SL {sl_p_raw} for {sym} [{direction}] is beyond liquidation {live_liq}! Upgrading SL above liquidation now!")
+                    fixed_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_raw, direction, self.leverage, live_liq)
+                    await self.modify_stop_loss(session, sym, direction, fixed_sl, pos_qty_abs)
+                    break
+                elif is_too_tight:
+                    last_heal = self._tp_sl_heal_lock.get(sym + "_sl_adjust", 0)
+                    if time.time() - last_heal > 60:
+                        logger.info(f"🛡️ AUTO-HEAL: Upgrading SL for active position {sym} [{direction}] from {sl_p_raw} to safe floor {min_dist_threshold}")
+                        await self.modify_stop_loss(session, sym, direction, min_dist_threshold, pos_qty_abs)
+                        self._tp_sl_heal_lock[sym + "_sl_adjust"] = time.time()
+                        if min_dist_threshold > 0 and min_dist_threshold != entry_price:
+                            risk_step = abs(entry_price - min_dist_threshold)
+                            self._record_initial_risk_snapshot(sym, direction, entry_price, initial_sl=min_dist_threshold, overwrite_sl=True)
+                            self._tp_sl_heal_lock.pop(sym + "_enforced_tp1", None)
+                            self._tp_sl_heal_lock.pop(sym + "_tp1_realigned", None)
+                            self._tp_sl_heal_lock.pop(sym + "_tp", None)
+                            if self._can_mutate_global_state():
+                                try:
+                                    from state import update_latest_shark_state
+                                    update_latest_shark_state(sym, {"initial_sl": min_dist_threshold, "cur_sl": min_dist_threshold})
+                                except Exception:
+                                    pass
+                        break
+
+        tp1_already_hit = bool(state_entry and state_entry.get("tp1_hit"))
+        tp_orders = await self._purge_excess_protective_orders(session, sym, tp_orders, pos_qty_abs, kind="TP")
+        current_tp_count = len(tp_orders)
+        total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
+
+        is_tp_undersized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count > 0 and total_tp_qty > 0 and total_tp_qty < (pos_qty_abs * 0.95))
+        is_tp_oversized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count == 1 and total_tp_qty > (pos_qty_abs * 1.15))
+
+        realigned_key = sym + "_tp1_realigned"
+        has_distant_tp1 = False
+        st_heal = state_entry or self._load_direction_matched_state(sym, direction)
+        is_continuation_trailed = bool(
+            (st_heal and st_heal.get("continuation_trailed"))
+            or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
+        )
+        is_sl_protected_or_be = self._has_trailed_or_be_sl(sym, direction, entry_price, live_sl_order_p, st_heal or state_entry)
+        target_r = _resolve_target_r(st_heal) if st_heal else 1.5
+        if implied_tp_r_ft >= 1.35 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
+            target_r = round(implied_tp_r_ft, 2)
+
+        if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
+            valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
+            if valid_tp_prices:
+                if direction == "BUY":
+                    nearest_tp = min(valid_tp_prices)
+                    if nearest_tp > (entry_price + (target_r + 0.15) * risk_step) or nearest_tp < (entry_price + (target_r - 0.15) * risk_step):
+                        has_distant_tp1 = True
+                else:
+                    nearest_tp = max(valid_tp_prices)
+                    if nearest_tp < (entry_price - (target_r + 0.15) * risk_step) or nearest_tp > (entry_price - (target_r - 0.15) * risk_step):
+                        has_distant_tp1 = True
+
+        should_heal_tp = (current_tp_count == 0 or is_tp_undersized or is_tp_oversized or has_distant_tp1) and pos_qty_abs > 0 and tps_hit == 0 and not tp1_already_hit
+        if should_heal_tp:
+            last_heal = self._tp_sl_heal_lock.get(sym + "_tp", 0)
+            never_healed = last_heal == 0
+            if never_healed or (time.time() - last_heal > 60):
+                trailed_tp_val = float((st_heal.get("tp1") if st_heal else 0) or 0)
+                if is_tp_oversized and tp_orders:
+                    live_tp_px = float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or trailed_tp_val or 0)
+                    calc_tp1 = round_price(sym, live_tp_px) if live_tp_px > 0 else round_price(sym, entry_price)
+                elif (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
+                    calc_tp1 = round_price(sym, trailed_tp_val)
+                else:
+                    tp_risk_step = orig_risk_step if (is_sl_protected_or_be and orig_risk_step > 0) else risk_step
+                    calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
+                reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("oversized TP resize" if is_tp_oversized else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal")))
+                logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
+                st_heal = state_entry or self._load_direction_matched_state(sym, direction)
+                orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
+                sl_from_order = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
+                if is_sl_protected_or_be and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
+                    sl_val = orig_st_sl_heal
+                else:
+                    sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
+                tp_healed_ok = await self.place_tp_limits(session, sym, direction, entry_price, calc_tp1, calc_tp1, calc_tp1, initial_sl=sl_val)
+                self._tp_sl_heal_lock[sym + "_tp"] = time.time()
+                if not tp_healed_ok and pos_qty_abs > 0:
+                    await self._alert_critical_worker_error(
+                        f"tp_heal_fail_{sym}",
+                        "TP Heal Failure",
+                        RuntimeError(f"{sym} [{direction}] open qty={pos_qty_abs} failed TP placement @ {calc_tp1}"),
+                        cooldown_sec=600.0,
+                    )
+                if has_distant_tp1:
+                    self._tp_sl_heal_lock[realigned_key] = True
+                    self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1
+                    if self.account_id is not None:
+                        self._persist_account_trade_state(sym, direction, "open", tp1=calc_tp1, quantity=pos_qty_abs)
+                    if self._can_mutate_global_state():
+                        try:
+                            from state import update_latest_shark_state
+                            update_latest_shark_state(sym, {"tp1": calc_tp1, "tp2": calc_tp1, "tp3": calc_tp1})
+                        except Exception:
+                            pass
+                if is_tp_undersized and self._can_mutate_global_state():
+                    from state import update_latest_shark_state
+                    update_latest_shark_state(sym, {"tp1_hit": False, "total_qty": pos_qty_abs})
+
+        return False, current_tp_count
+
     async def sync_and_manage_live_orders(self, session: aiohttp.ClientSession) -> None:
         """
         UNIFIED LIVE EXCHANGE LIFECYCLE MONITOR:
@@ -5442,70 +6024,7 @@ class SharkExchangeExecutor:
             entry_syms.discard("")
 
             now_ts = time.time()
-            for s_live in (live_syms | entry_syms):
-                if s_live not in self._session_active_symbols:
-                    self._session_active_symbols[s_live] = now_ts
-            for s_open_pos in live_syms:
-                self._pending_entry_orders.pop(s_open_pos, None)
-            # Prune symbols older than 120s that are no longer in positions or entry orders
-            for s_local, ts_val in list(self._session_active_symbols.items()):
-                if s_local not in live_syms and s_local not in entry_syms and (now_ts - ts_val >= 120.0):
-                    self._session_active_symbols.pop(s_local, None)
-
-            # Detect entry LIMIT orders silently cancelled/rejected by Shark Exchange matching engine
-            for s_pend, p_meta in list(self._pending_entry_orders.items()):
-                placed_at = float((p_meta or {}).get("placed_at") or 0.0)
-                if (
-                    placed_at > 0
-                    and (now_ts - placed_at) >= 20.0
-                    and s_pend not in live_syms
-                    and s_pend not in entry_syms
-                    and s_pend not in self._known_live_positions
-                ):
-                    ex_ord_status = ""
-                    pend_cid = str((p_meta or {}).get("clientOrderId") or "").strip()
-                    pend_oid = str((p_meta or {}).get("orderId") or "").strip()
-                    ord_q = {"clientOrderId": pend_cid} if pend_cid else ({"orderId": pend_oid} if pend_oid else None)
-                    if ord_q and (isinstance(session, aiohttp.ClientSession) or hasattr(self.shark_get, "assert_awaited")):
-                        try:
-                            st_v, d_v = await self.shark_get(session, "/v1/order", ord_q)
-                            if st_v == 200 and isinstance(d_v, dict):
-                                o_v = d_v.get("data") if isinstance(d_v.get("data"), dict) else d_v
-                                ex_ord_status = str(o_v.get("status") or "").upper()
-                        except Exception:
-                            pass
-                    if ex_ord_status in ("FILLED", "PARTIALLY_FILLED"):
-                        self._pending_entry_orders.pop(s_pend, None)
-                        logger.info(f"✅ Entry order for {s_pend} confirmed {ex_ord_status} on Shark; cleared pending tracker without false cancel.")
-                        continue
-                    if ex_ord_status in ("NEW", "OPEN", "PENDING", "UNTRIGGERED"):
-                        logger.debug(f"Entry order for {s_pend} still {ex_ord_status} on Shark; keeping pending.")
-                        continue
-                    self._pending_entry_orders.pop(s_pend, None)
-                    self._session_active_symbols.pop(s_pend, None)
-                    self._expected_trade_meta.pop(s_pend, None)
-                    status_tag = f" ({ex_ord_status})" if ex_ord_status else ""
-                    if self.account_id is not None:
-                        try:
-                            self._persist_account_trade_state(s_pend, str(p_meta.get("side") or "BUY"), "cancelled")
-                        except Exception:
-                            pass
-                    if self._can_mutate_global_state():
-                        try:
-                            from state import release_unfilled_cooldowns, update_latest_shark_state
-                            st_pend = get_latest_symbol_state(s_pend)
-                            if st_pend and str(st_pend.get("outcome") or "PENDING").upper() == "PENDING" and not st_pend.get("limit_filled") and not st_pend.get("tp1_hit"):
-                                update_latest_shark_state(s_pend, {"outcome": "CANCELLED_EXCHANGE"})
-                            release_unfilled_cooldowns(s_pend)
-                        except Exception:
-                            pass
-                    logger.warning(f"⚠️ EXCHANGE AUTO-CANCEL DETECTED{status_tag}: {s_pend} entry order {p_meta.get('orderId')} disappeared unfilled from Shark.")
-                    await self.send_alert(
-                        f"⚠️ <b>SHARK ORDER CANCELLED BY EXCHANGE{status_tag}</b>\n\n"
-                        f"<b>Asset:</b> {s_pend} [{p_meta.get('side', '?')}]\n"
-                        f"<b>Order ID:</b> <code>{p_meta.get('orderId', '?')}</code> | <b>Price:</b> {p_meta.get('price', '?')}\n"
-                        f"<i>Order was cancelled/rejected{status_tag.lower()} on Shark before filling; slot released.</i>"
-                    )
+            await self._reconcile_pending_entry_orders(session, live_syms, entry_syms, now_ts)
 
             if not positions and not all_orders and not self._known_live_positions:
                 if getattr(self, "_monitor_manual_close", False) and self.__dict__.get("_manual_close_probe_queue"):
@@ -5526,153 +6045,7 @@ class SharkExchangeExecutor:
             }
             current_syms = {clean_contract_symbol(self.clean_sym(p)) for p in positions if clean_contract_symbol(self.clean_sym(p))}
             just_closed = set(prev_live_map.keys()) - current_syms
-            closed_matches_by_sym = {}
-            if just_closed:
-                for c_sym_done in just_closed:
-                    self._reset_symbol_locks(c_sym_done)
-                    self._pending_entry_orders.pop(c_sym_done, None)
-                    self._expected_trade_meta.pop(c_sym_done, None)
-                    self._recent_closed_ts[c_sym_done] = time.time()
-                st_cl, closed_raw = await self.shark_get(session, "/v1/positions/CLOSED")
-                closed_list = (
-                    closed_raw if isinstance(closed_raw, list)
-                    else (closed_raw.get("data") or closed_raw.get("positions") or [] if isinstance(closed_raw, dict) else [])
-                )
-                if st_cl == 200 and isinstance(closed_list, list):
-                    for c_sym in just_closed:
-                        matched = next((cp for cp in closed_list if clean_contract_symbol(self.clean_sym(cp)) == c_sym), None)
-                        if matched:
-                            closed_matches_by_sym[c_sym] = matched
-                        pos_id = str(matched.get("positionId") or matched.get("id") or "") if matched else ""
-                        if not matched and self.account_id is not None:
-                            st_fb = self._load_account_symbol_state(c_sym)
-                            if st_fb:
-                                fb_dir = str(st_fb.get("direction") or st_fb.get("signal") or "BUY").upper()
-                                self._persist_account_trade_state(c_sym, fb_dir, "closed")
-                        if matched and pos_id not in self._notified_closed_ids:
-                            self._notified_closed_ids.add(pos_id)
-                            pnl_inr = float(matched.get("realizedProfitInMarginAsset") or 0.0)
-                            pnl_usd = float(matched.get("realizedProfit") or 0.0)
-                            pos_dir = str(matched.get("positionType") or "SHORT").upper()
-                            entry_p = float(matched.get("entryPrice") or 0.0)
-                            qty = abs(float(matched.get("quantity") or matched.get("positionAmount") or 0.0))
-                            st_sym = self._load_account_symbol_state(c_sym)
-                            tp1_was_hit = bool(st_sym and st_sym.get("tp1_hit"))
-                            tp2_was_hit = bool(st_sym and st_sym.get("tp2_hit"))
-                            be_shield_hit = bool(st_sym and (st_sym.get("be_hit_time_shield") or st_sym.get("be_hit")))
-                            self._persist_account_trade_state(
-                                c_sym,
-                                pos_dir,
-                                "closed",
-                                realized_pnl_inr=pnl_inr,
-                                entry_price=entry_p,
-                                quantity=qty,
-                            )
-                            self._audit(
-                                "close",
-                                "closed",
-                                f"Closed {c_sym} [{pos_dir}] PnL=₹{pnl_inr:,.2f}",
-                                symbol=c_sym,
-                                signal=pos_dir,
-                            )
-                            is_trailed_tp = bool(st_sym and st_sym.get("continuation_trailed"))
-                            is_any_trailed_close = bool(is_trailed_tp or (st_sym and st_sym.get("full_trail_armed")))
-                            trail_suffix = " (TRAILED TARGET)" if is_trailed_tp else ""
-
-                            pnl_note = ""
-                            is_chop_cash_locked = bool(st_sym and st_sym.get("chop_be_locked"))
-                            init_sl_chk = float((st_sym or {}).get("initial_sl") or 0.0)
-                            risk_cls = classify_closed_position_risk(
-                                pnl_inr=pnl_inr,
-                                entry_price=entry_p,
-                                qty=qty,
-                                usd_inr_rate=self.usd_inr_rate,
-                                initial_sl=init_sl_chk,
-                                tp1_hit=tp1_was_hit,
-                                tp2_hit=tp2_was_hit,
-                                is_chop_cash_locked=is_chop_cash_locked,
-                                is_continuation_trailed=is_any_trailed_close,
-                            )
-                            bucket = risk_cls["bucket"]
-                            closed_outcome_tag = risk_cls["outcome_tag"]
-                            is_sl_outcome = risk_cls["is_sl_outcome"]
-                            is_pure_sl = risk_cls["is_pure_sl"]
-                            cb_neutral = risk_cls["cb_neutral"]
-                            if bucket == "WIN":
-                                status_txt = f"🎯 <b>REAL LIVE TRADE: 100% TAKE PROFIT HIT{trail_suffix} ✅</b>"
-                                if is_trailed_tp:
-                                    pnl_note = f"\n🚀 <i>100% full position closed at trailed Target! Net Profit: +₹{pnl_inr:,.2f} INR.</i>"
-                            elif bucket == "TRAIL_LOCK":
-                                status_txt = "🛡️ <b>REAL LIVE TRADE: NEXT-TRAIL PROFIT LOCK CUT (+Profit Kept) 💰</b>"
-                                pnl_note = "\n🛡️ <i>Trailed profit cut after BE: skipped from 3h SL cooldown and CB SL streak; same coin remains open for next valid setup.</i>"
-                            elif bucket == "CHOP_LOCK":
-                                status_txt = "🛡️ <b>REAL LIVE TRADE: CHOP CASH-LOCK EXIT (+0.22% LOCKED) 💰</b>"
-                            elif bucket == "BE":
-                                status_txt = "🛡️ <b>REAL LIVE TRADE: BREAKEVEN EXIT (CTC) 🤝</b>"
-                            else:
-                                status_txt = "🛑 <b>REAL LIVE TRADE: STOP-LOSS HIT ❌</b>"
-
-                            # RISK CIRCUIT BREAKER & STATE CLOSE: strictly driven by Primary non-tenant account only
-                            if self._can_mutate_global_state():
-                                try:
-                                    from state import update_latest_shark_state
-                                    close_st_updates = {"outcome": closed_outcome_tag}
-                                    if closed_outcome_tag == "SHARK_WIN":
-                                        close_st_updates["tp1_hit"] = True
-                                        close_st_updates["tp2_hit"] = True
-                                    update_latest_shark_state(c_sym, close_st_updates)
-                                except Exception:
-                                    pass
-                                from state import record_trade_result, set_post_sl_cooldown
-                                if is_pure_sl:
-                                    set_post_sl_cooldown(c_sym, pos_dir)
-                                if not cb_neutral:
-                                    cb_triggered, cb_state = record_trade_result(
-                                        is_sl=is_sl_outcome, symbol=c_sym, pnl=pnl_inr,
-                                        pause_minutes=120, max_consecutive_sl=5,
-                                    )
-                                    if cb_triggered:
-                                        from telegram_bot import send_circuit_breaker_alert
-                                        await send_circuit_breaker_alert(
-                                            cb_state["paused_until"],
-                                            cb_state["consecutive_sl_count"],
-                                            c_sym,
-                                            pause_minutes=120,
-                                        )
-
-                            sign = "+" if pnl_inr >= 0 else ""
-                            alert_msg = (
-                                f"{status_txt}\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"<b>Asset:</b> {c_sym} [{pos_dir}]\n"
-                                f"<b>Entry Price:</b> ${entry_p}\n"
-                                f"<b>Quantity:</b> {qty}\n"
-                                f"<b>Total Position PnL:</b> <b>{sign}₹{pnl_inr:,.2f} INR</b> ({sign}${pnl_usd:.2f} USDT)\n"
-                                f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"<i>Broker Position Closed on Shark Exchange</i>{pnl_note}"
-                            )
-                            try:
-                                await self.send_alert(alert_msg)
-                            except Exception as e_alert:
-                                logger.error(f"Failed to send close alert for {c_sym}: {e_alert}")
-                        self._known_live_positions.pop(c_sym, None)
-
-            if getattr(self, "_monitor_manual_close", False):
-                if just_closed:
-                    probe_q = self.__dict__.setdefault("_manual_close_probe_queue", {})
-                    for c_sym_m in just_closed:
-                        prev_p_m = prev_live_map.get(c_sym_m)
-                        matched_m = closed_matches_by_sym.get(c_sym_m)
-                        pid_m = str((matched_m or prev_p_m or {}).get("positionId") or (matched_m or prev_p_m or {}).get("id") or "").strip()
-                        if not self._is_bot_initiated_close(c_sym_m, pid_m):
-                            probe_q[c_sym_m] = {
-                                "prev_pos": prev_p_m,
-                                "prev_orders": prev_orders_map.get(c_sym_m, []),
-                                "closed_row": matched_m,
-                                "attempts": 0,
-                                "queued_ts": time.time(),
-                            }
-                if self.__dict__.get("_manual_close_probe_queue"):
-                    await self._check_manual_close_probes(session)
+            await self._process_closed_positions_sync(session, just_closed, prev_live_map, prev_orders_map)
             
             prev_known_snapshot = dict(self._known_live_positions)
             self._known_live_positions = {clean_contract_symbol(self.clean_sym(p)): p for p in positions if clean_contract_symbol(self.clean_sym(p))}
@@ -5934,377 +6307,22 @@ class SharkExchangeExecutor:
                 if tp1 and mark_p > 0:
                     price_at_tp1 = (direction == "BUY" and mark_p >= tp1 * 0.999) or (direction == "SELL" and mark_p <= tp1 * 1.001)
 
-                # ── SMART MAKER-FIRST HYBRID TP EXECUTION (FEES MINIMIZATION) ────────
-                # 1. Primary: Native LIMIT order sits on the exchange orderbook for lowest MAKER fees!
-                # 2. Maker Grace Window (30s): When price reaches TP1, we give the exchange orderbook
-                #    up to 30 seconds to fill natively as Maker, saving commissions.
-                # 3. Reversal Protection: If price reaches TP1 and then starts reversing back towards entry,
-                #    OR if 30s elapse without the LIMIT order filling, we trigger Market Fallback to lock profit.
-                if tp1 and mark_p > 0 and pos_qty_abs > 0:
-                    tp1_is_profitable = True if entry_price <= 0 else (
-                        (direction == "BUY" and tp1 > entry_price * 1.001)
-                        or (direction == "SELL" and tp1 < entry_price * 0.999)
-                    )
-                    armed_tp = self._tp_touch_target.get(sym)
-                    if armed_tp is not None and abs(float(armed_tp) - float(tp1)) > 1e-8:
-                        self._tp_touch_timer.pop(sym, None)
-                        self._tp_touch_target.pop(sym, None)
-                    if not tp1_is_profitable:
-                        self._tp_touch_timer.pop(sym, None)
-                        self._tp_touch_target.pop(sym, None)
-                    else:
-                        price_reached_tp = (direction == "BUY" and mark_p >= tp1 * 0.999) or (direction == "SELL" and mark_p <= tp1 * 1.001)
-                        if price_reached_tp:
-                            if sym not in self._tp_touch_timer:
-                                self._tp_touch_timer[sym] = time.time()
-                                self._tp_touch_target[sym] = float(tp1)
-                                logger.info(f"🎯 MAKER TP WATCH: {sym} mark price {mark_p} reached TP1 {tp1}. Waiting for Maker LIMIT fill...")
+                if await self._manage_maker_tp_fallback_and_hits(
+                    session, sym, direction, entry_price, pos_qty_abs,
+                    orig_qty, realized_pnl_inr, mark_p, tp1, price_at_tp1,
+                    target_r, prev_tp_count, current_tp_count, tps_hit, state_entry,
+                ):
+                    continue
 
-                            elapsed = time.time() - self._tp_touch_timer[sym]
-                            should_fallback_market = False
-
-                            # Condition A: 30s Grace Period expired without LIMIT fill
-                            if elapsed >= 30.0:
-                                logger.warning(f"⚠️ {sym} LIMIT TP order did not fill after {elapsed:.1f}s on exchange. Activating Market Fallback to lock profit!")
-                                should_fallback_market = True
-                            
-                            if should_fallback_market:
-                                logger.info(
-                                    f"🎯 TP GUARD FALLBACK: Executing 100% MARKET profit booking for {sym} [{direction}] (qty={pos_qty_abs})."
-                                )
-                                is_trailed_m = bool(state_entry and state_entry.get("continuation_trailed"))
-                                mkt_reason = f"TP1 HIT ({target_r:.1f}R {'TRAILED ' if is_trailed_m else ''}100% TARGET)"
-                                closed_ok = await self.close_position_market(session, sym, reason=mkt_reason)
-                                if closed_ok:
-                                    self._tp_touch_timer.pop(sym, None)
-                                    self._tp_touch_target.pop(sym, None)
-                                    if state_entry:
-                                        state_entry["tp1_hit"] = True
-                                        state_entry["tp2_hit"] = True
-                                        state_entry["outcome"] = "TP1_HIT_100_PERCENT"
-                                    if self._can_mutate_global_state():
-                                        from state import _load, _save
-                                        st_map = _load()
-                                        for k_st in list(st_map.keys()):
-                                            if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                                st_map[k_st]["tp1_hit"] = True
-                                                st_map[k_st]["tp2_hit"] = True
-                                                st_map[k_st]["outcome"] = "TP1_HIT_100_PERCENT"
-                                                _save(st_map)
-                                                break
-                                    self._tp_order_count_cache.pop(sym, None)
-                                    self._known_live_positions.pop(sym, None)
-                                    continue
-                        else:
-                            # Price is not at TP1 — if it previously touched and is now pulling back > 0.6%, close only if genuinely in profit
-                            if sym in self._tp_touch_timer:
-                                touch_age = time.time() - self._tp_touch_timer[sym]
-                                is_reversing = (direction == "BUY" and mark_p < tp1 * 0.994) or (direction == "SELL" and mark_p > tp1 * 1.006)
-                                pos_in_profit = True if entry_price <= 0 else (
-                                    (direction == "BUY" and mark_p > entry_price * 1.002)
-                                    or (direction == "SELL" and mark_p < entry_price * 0.998)
-                                )
-                                if is_reversing and touch_age > 10.0:
-                                    if not pos_in_profit:
-                                        logger.info(f"Clearing stale _tp_touch_timer for {sym} (mark {mark_p} not in profit vs entry {entry_price}).")
-                                        self._tp_touch_timer.pop(sym, None)
-                                        self._tp_touch_target.pop(sym, None)
-                                    else:
-                                        logger.warning(f"⚠️ {sym} touched TP1 earlier but is now reversing back! Protecting profit via Market Exit.")
-                                        closed_ok = await self.close_position_market(session, sym, reason="TP1 REVERSAL PROTECTION")
-                                        if closed_ok:
-                                            self._tp_touch_timer.pop(sym, None)
-                                            self._tp_touch_target.pop(sym, None)
-                                            self._tp_order_count_cache.pop(sym, None)
-                                            self._known_live_positions.pop(sym, None)
-                                            continue
-                                elif not is_reversing and touch_age > 120.0:
-                                    self._tp_touch_timer.pop(sym, None)
-                                    self._tp_touch_target.pop(sym, None)
-
-                # Self-Healing False TP1 State Correction:
-                # If state mistakenly claims tp1_hit=True, but position on exchange is still full size (pos_qty_abs >= orig_qty * 0.85)
-                # and price has not reached TP1 and no profit realized, reset tp1_hit to False!
-                if state_entry and state_entry.get("tp1_hit"):
-                    if pos_qty_abs >= (orig_qty * 0.85) and realized_pnl_inr <= 0 and not price_at_tp1:
-                        logger.warning(
-                            f"🛡️ FALSE TP1 RECOVERY: {sym} had tp1_hit=True in state, but exchange position is still full size "
-                            f"({pos_qty_abs}/{orig_qty}) and mark price ({mark_p}) has not reached TP1 ({tp1}). Resetting tp1_hit=False!"
-                        )
-                        state_entry["tp1_hit"] = False
-                        state_entry.pop("tp1_hit_at", None)
-                        if self._can_mutate_global_state():
-                            from state import _load, _save
-                            st_map = _load()
-                            for k_st in list(st_map.keys()):
-                                if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                    st_map[k_st]["tp1_hit"] = False
-                                    st_map[k_st].pop("tp1_hit_at", None)
-                                    _save(st_map)
-                                    break
-
-                # Fire unified 100% TP1 exit handler when TP order fills on exchange
-                if tps_hit > 0:
-                    logger.info(f"🎯 TP MONITOR: {sym} [{direction}] TPs {prev_tp_count}→{current_tp_count}")
-
-                    # STRICT TRIPLE-VERIFICATION FOR PARTIAL FILL (only if open position remains with extra TP order):
-                    is_genuine_tp1_fill = (price_at_tp1 and (pos_qty_abs <= orig_qty * 0.60 or realized_pnl_inr > 0))
-
-                    # 1. Partial TP reduction (legacy multi-TP safety)
-                    if (not state_entry or not state_entry.get("tp1_hit")) and current_tp_count >= 1:
-                        if is_genuine_tp1_fill:
-                            logger.info(f"  → PARTIAL TP1 FILL CONFIRMED (Qty {orig_qty}→{pos_qty_abs}): trailing SL to CTC")
-                            await self.update_trailing_sl_on_tp_hit(
-                                session, sym, "TP1", entry_price, tp1, tp1, tp1)
-                        else:
-                            logger.info(
-                                f"  → TP order count shifted for {sym} ({prev_tp_count}→{current_tp_count}) "
-                                f"but NOT confirmed by exchange (Pos: {pos_qty_abs}/{orig_qty}, Mark: {mark_p}, TP1: {tp1}, RealizedPnL: {realized_pnl_inr}). "
-                                f"Ignoring false trigger (orders refreshing/re-healing)."
-                            )
-
-                    # 2. Final 100% Exit: 0 TPs remaining
-                    elif current_tp_count == 0:
-                        if pos_qty_abs == 0:
-                            logger.info(f"  → 100% FULL WIN: position closed on exchange at target TP1={tp1}")
-                            await self.update_trailing_sl_on_tp_hit(
-                                session, sym, "TP1", entry_price, tp1, tp1, tp1)
-                        else:
-                            logger.warning(f"⚠️ {sym}: 0 TPs while position is STILL OPEN (qty={pos_qty_abs}) — auto-healing 100% TP1 limit order now!")
-                            st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                            sl_val = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price
-                            await self.place_tp_limits(
-                                session, sym, direction, entry_price, tp1, tp1, tp1, initial_sl=sl_val)
-
-                # ── USER DIRECTIVE: Fixed 100% TP1 (1.5R / 2.2R) based on SL. Trailing ONLY occurs if a NEW continuation signal arrives for the same coin (handled in trail_position_on_new_signal).
-                # No artificial automated price-ladder pushing TP away, ensuring clean 100% profit booking at target!
-
-                # SL GUARD: Ensure SL exists and enforces safe liquidation floor & distance for live positions
-                pos_qty_abs = abs(pos_qty)
                 live_liq = float(pos.get("liquidationPrice") or pos.get("liqPrice") or pos.get("forceClosePrice") or 0)
-                from indicators import get_min_sl_percent, infer_tf_label_from_state
-                min_sl_pct = get_min_sl_percent(sym, tf_label=infer_tf_label_from_state(state_entry))
-
-                # Default fallback threshold
-                safe_sl_threshold = enforce_sl_above_liquidation(sym, entry_price, entry_price * (0.97 if direction == "BUY" else 1.03), direction, self.leverage, live_liq)
-
-                # 1. Check if SL order is completely MISSING on exchange for an active position:
-                if len(sl_orders) == 0 and pos_qty_abs > 0:
-                    last_heal = self._tp_sl_heal_lock.get(sym + "_sl", 0)
-                    if time.time() - last_heal > 15:  # immediate protection, max once per 15s (5s on failure)
-                        logger.warning(f"🚨 SL MISSING on Shark for active position {sym} (Qty: {pos_qty_abs}) — placing emergency SL immediately!")
-                        st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                        raw_sl = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or safe_sl_threshold) if st_heal else safe_sl_threshold
-                        safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq)
-                        sl_ok = await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
-                        if sl_ok:
-                            self._tp_sl_heal_lock[sym + "_sl"] = time.time()
-                        else:
-                            live_sl_chk = await self._has_live_sl_on_exchange(session, sym, min_qty=pos_qty_abs)
-                            if live_sl_chk is not None:
-                                self._tp_sl_heal_lock[sym + "_sl"] = time.time()
-                            else:
-                                sl_already_breached = mark_p > 0 and (
-                                    (direction == "BUY" and mark_p <= safe_sl * 1.001)
-                                    or (direction == "SELL" and mark_p >= safe_sl * 0.999)
-                                )
-                                if sl_already_breached:
-                                    logger.critical(
-                                        f"🚨 NAKED SL BREACHED EXIT [{sym}]: modify_stop_loss failed and Mark {mark_p} "
-                                        f"already crossed SL {safe_sl}. Closing unprotected position at market!"
-                                    )
-                                    await self._alert_critical_worker_error(
-                                        f"naked_sl_exit_{sym}",
-                                        "Naked Position SL Breach Exit",
-                                        RuntimeError(f"{sym} [{direction}] had 0 SL with Mark {mark_p} past SL {safe_sl} — emergency market exit"),
-                                        cooldown_sec=300.0,
-                                    )
-                                    await self.close_position_market(session, sym, reason="UNPROTECTED_SL_BREACHED_EMERGENCY_EXIT")
-                                    continue
-                                self._tp_sl_heal_lock[sym + "_sl"] = time.time() - 10.0
-                                await self._alert_critical_worker_error(
-                                    f"naked_sl_{sym}",
-                                    "Unprotected Position SL Heal Failure",
-                                    RuntimeError(f"{sym} [{direction}] SL MISSING and placement failed @ {safe_sl} (Mark={mark_p})"),
-                                    cooldown_sec=300.0,
-                                )
-
-                # 2. Check if existing SL order is duplicated, oversized/undersized, beyond liquidation, or too tight:
-                elif sl_orders and pos_qty_abs > 0:
-                    if len(sl_orders) > 1:
-                        sl_orders = await self._purge_excess_protective_orders(
-                            session, sym, sl_orders, pos_qty_abs,
-                            kind="SL", direction=direction, live_liq=live_liq,
-                        )
-                    # Check if existing SL order quantity is misaligned with live position (scale-in or partial fills)
-                    total_sl_qty = sum(self.extract_order_qty(o) for o in sl_orders)
-                    if total_sl_qty > 0 and (len(sl_orders) > 1 or total_sl_qty < (pos_qty_abs * 0.90) or total_sl_qty > (pos_qty_abs * 1.10)):
-                        last_heal = self._tp_sl_heal_lock.get(sym + "_sl_scalein", 0)
-                        if len(sl_orders) > 1 or (time.time() - last_heal > 60):
-                            logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order(s) cover {total_sl_qty} (count={len(sl_orders)}). Resizing SL to match exact remaining position size!")
-                            st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                            sl_p_cur = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("price") or (st_heal.get("cur_sl") if st_heal else 0) or safe_sl_threshold)
-                            safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq)
-                            await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
-                            self._tp_sl_heal_lock[sym + "_sl_scalein"] = time.time()
-
-                    for o_sl in sl_orders:
-                        sl_p_raw = float(o_sl.get("stopLossPrice") or o_sl.get("stopPrice") or o_sl.get("price") or 0)
-                        if sl_p_raw > 0:
-                            # Strict Liquidation Check: Is SL on or beyond liquidation price?
-                            is_beyond_liq = (direction == "BUY" and live_liq > 0 and sl_p_raw <= live_liq) or                                             (direction == "SELL" and live_liq > 0 and sl_p_raw >= live_liq)
-                            # Noise check: Is SL too tight on an UNTRAILED / FRESH trade?
-                            # Check per-account live BE/profit SL directly so shared state_entry never skips Account 2 healing!
-                            st_sig_ah = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
-                            st_dir_ah = (not st_sig_ah) or ((st_sig_ah in ("BUY", "LONG")) == (direction == "BUY"))
-                            cur_st_sl = float((state_entry or {}).get("cur_sl") or 0.0)
-                            init_st_sl = float((state_entry or {}).get("initial_sl") or 0.0)
-                            is_trailed_state_sl = bool(
-                                st_dir_ah and cur_st_sl > 0 and init_st_sl > 0 and (
-                                    (direction == "BUY" and cur_st_sl > init_st_sl * 1.0005)
-                                    or (direction == "SELL" and cur_st_sl < init_st_sl * 0.9995)
-                                )
-                            )
-                            is_cont_protected = bool(self._tp_sl_heal_lock.get(sym + "_continuation_trail")) or bool(
-                                state_entry and st_dir_ah and (state_entry.get("continuation_trailed") or is_trailed_state_sl)
-                            )
-                            is_trailed = bool(state_entry and (state_entry.get("tp1_hit") or (state_entry.get("trail_stage") or 0) > 0)) or is_cont_protected
-                            is_intentionally_tightened = bool(
-                                state_entry and st_dir_ah and state_entry.get("early_cut_locked")
-                            ) or any(
-                                bool(self._tp_sl_heal_lock.get(sym + suf))
-                                for suf in (
-                                    "_failed_reclaim_done", "_stagnation_done", "_mid_lock",
-                                    "_btc_sweep_pre", "_btc_sweep_lock", "_full_trail", "_auto_be",
-                                    "_night_be", "_shock_be", "_cont_entry_sl",
-                                )
-                            )
-                            is_at_or_in_profit_sl = self._is_sl_at_breakeven(direction, sl_p_raw, entry_price) or self._is_sl_at_breakeven(direction, live_sl_order_p, entry_price)
-                            is_protected = is_trailed or is_at_or_in_profit_sl or is_intentionally_tightened
-                            min_dist_threshold = round_price(sym, entry_price * (1.0 - min_sl_pct if direction == "BUY" else 1.0 + min_sl_pct))
-                            is_too_tight = not is_protected and ((direction == "BUY" and sl_p_raw > min_dist_threshold) or (direction == "SELL" and sl_p_raw < min_dist_threshold))
-
-                            if is_beyond_liq:
-                                logger.critical(f"🚨 DANGER: SL {sl_p_raw} for {sym} [{direction}] is beyond liquidation {live_liq}! Upgrading SL above liquidation now!")
-                                fixed_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_raw, direction, self.leverage, live_liq)
-                                await self.modify_stop_loss(session, sym, direction, fixed_sl, pos_qty_abs)
-                                break
-                            elif is_too_tight:
-                                last_heal = self._tp_sl_heal_lock.get(sym + "_sl_adjust", 0)
-                                if time.time() - last_heal > 60:
-                                    logger.info(f"🛡️ AUTO-HEAL: Upgrading SL for active position {sym} [{direction}] from {sl_p_raw} to safe floor {min_dist_threshold}")
-                                    await self.modify_stop_loss(session, sym, direction, min_dist_threshold, pos_qty_abs)
-                                    self._tp_sl_heal_lock[sym + "_sl_adjust"] = time.time()
-                                    if min_dist_threshold > 0 and min_dist_threshold != entry_price:
-                                        risk_step = abs(entry_price - min_dist_threshold)
-                                        self._record_initial_risk_snapshot(sym, direction, entry_price, initial_sl=min_dist_threshold, overwrite_sl=True)
-                                        self._tp_sl_heal_lock.pop(sym + "_enforced_tp1", None)
-                                        self._tp_sl_heal_lock.pop(sym + "_tp1_realigned", None)
-                                        self._tp_sl_heal_lock.pop(sym + "_tp", None)
-                                        if self._can_mutate_global_state():
-                                            try:
-                                                from state import update_latest_shark_state
-                                                update_latest_shark_state(sym, {"initial_sl": min_dist_threshold, "cur_sl": min_dist_threshold})
-                                            except Exception:
-                                                pass
-                                    break
-
-                # TP HEAL & SCALE-IN: Purge duplicate/oversized TPs, or re-place/resize 100% 1-TP if missing/mismatched
-                tp1_already_hit = bool(state_entry and state_entry.get("tp1_hit"))
-                tp_orders = await self._purge_excess_protective_orders(
-                    session, sym, tp_orders, pos_qty_abs, kind="TP"
+                emergency_closed, healed_tp_count = await self._heal_position_sl_and_tp_brackets(
+                    session, sym, direction, entry_price, pos_qty_abs, live_liq, mark_p,
+                    risk_step, orig_risk_step, implied_tp_r_ft,
+                    sl_orders, tp_orders, live_sl_order_p, tps_hit, state_entry,
                 )
-                current_tp_count = len(tp_orders)
-                total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
-
-                is_tp_undersized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count > 0 and total_tp_qty > 0 and total_tp_qty < (pos_qty_abs * 0.95))
-                is_tp_oversized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count == 1 and total_tp_qty > (pos_qty_abs * 1.15))
-
-                # Realign distant TP strictly ONCE per position to avoid infinite cancellation/replacement loops
-                # Target floor: 2.2R for Breakdown continuation, 1.5R for standard
-                realigned_key = sym + "_tp1_realigned"
-                has_distant_tp1 = False
-                st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                is_continuation_trailed = bool(
-                    (st_heal and st_heal.get("continuation_trailed"))
-                    or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
-                )
-                is_sl_protected_or_be = self._has_trailed_or_be_sl(
-                    sym, direction, entry_price, live_sl_order_p, st_heal or state_entry
-                )
-                target_r = 1.5
-                if st_heal:
-                    target_r = _resolve_target_r(st_heal)
-                if implied_tp_r_ft >= 1.35 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
-                    target_r = round(implied_tp_r_ft, 2)
-
-                if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
-                    valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
-                    if valid_tp_prices:
-                        if direction == "BUY":
-                            nearest_tp = min(valid_tp_prices)
-                            if (
-                                nearest_tp > (entry_price + (target_r + 0.15) * risk_step)
-                                or nearest_tp < (entry_price + (target_r - 0.15) * risk_step)
-                            ):
-                                has_distant_tp1 = True
-                        else:
-                            nearest_tp = max(valid_tp_prices)
-                            if (
-                                nearest_tp < (entry_price - (target_r + 0.15) * risk_step)
-                                or nearest_tp > (entry_price - (target_r - 0.15) * risk_step)
-                            ):
-                                has_distant_tp1 = True
-
-                should_heal_tp = (current_tp_count == 0 or is_tp_undersized or is_tp_oversized or has_distant_tp1) and pos_qty_abs > 0 and tps_hit == 0 and not tp1_already_hit
-                if should_heal_tp:
-                    last_heal = self._tp_sl_heal_lock.get(sym + "_tp", 0)
-                    never_healed = last_heal == 0  # Fresh fill — first time we see 0 TPs
-                    if never_healed or (time.time() - last_heal > 60):
-                        trailed_tp_val = float((st_heal.get("tp1") if st_heal else 0) or 0)
-                        if is_tp_oversized and tp_orders:
-                            live_tp_px = float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or trailed_tp_val or 0)
-                            calc_tp1 = round_price(sym, live_tp_px) if live_tp_px > 0 else round_price(sym, entry_price)
-                        elif (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
-                            calc_tp1 = round_price(sym, trailed_tp_val)
-                        else:
-                            tp_risk_step = orig_risk_step if (is_sl_protected_or_be and orig_risk_step > 0) else risk_step
-                            calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
-                        reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("oversized TP resize" if is_tp_oversized else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal")))
-                        logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
-                        st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                        orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
-                        sl_from_order = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
-                        if is_sl_protected_or_be and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
-                            sl_val = orig_st_sl_heal
-                        else:
-                            sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
-                        tp_healed_ok = await self.place_tp_limits(
-                            session, sym, direction, entry_price, calc_tp1, calc_tp1, calc_tp1, initial_sl=sl_val)
-                        self._tp_sl_heal_lock[sym + "_tp"] = time.time()
-                        if not tp_healed_ok and pos_qty_abs > 0:
-                            await self._alert_critical_worker_error(
-                                f"tp_heal_fail_{sym}",
-                                "TP Heal Failure",
-                                RuntimeError(f"{sym} [{direction}] open qty={pos_qty_abs} failed TP placement @ {calc_tp1}"),
-                                cooldown_sec=600.0,
-                            )
-                        if has_distant_tp1:
-                            self._tp_sl_heal_lock[realigned_key] = True
-                            self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1
-                            if self.account_id is not None:
-                                self._persist_account_trade_state(sym, direction, "open", tp1=calc_tp1, quantity=pos_qty_abs)
-                            if self._can_mutate_global_state():
-                                try:
-                                    from state import update_latest_shark_state
-                                    update_latest_shark_state(sym, {"tp1": calc_tp1, "tp2": calc_tp1, "tp3": calc_tp1})
-                                except Exception:
-                                    pass
-                        if is_tp_undersized and self._can_mutate_global_state():
-                            from state import update_latest_shark_state
-                            update_latest_shark_state(sym, {"tp1_hit": False, "total_qty": pos_qty_abs})
-
-                self._tp_order_count_cache[sym] = current_tp_count
+                if emergency_closed:
+                    continue
+                self._tp_order_count_cache[sym] = healed_tp_count
 
         except Exception as e:
             logger.error(f"Error in sync_and_manage_live_orders: {e}")

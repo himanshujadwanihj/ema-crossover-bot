@@ -8999,5 +8999,51 @@ class TestUnifiedSLProtectionPlan(unittest.TestCase):
         self.assertAlmostEqual(peak_small["new_peak_r"], 0.45, places=4)
 
 
+class TestPhase2ModularRefactor(unittest.IsolatedAsyncioTestCase):
+    async def test_scanner_engines_exports_and_eligibility_delegation(self):
+        import scanner_engines
+
+        for fn_name in (
+            "evaluate_1h_squeeze_and_t5_engine",
+            "evaluate_15m_runaway_chase_setup",
+            "evaluate_eth_15m_tight_squeeze_engine",
+            "evaluate_ema_crossover_engine",
+            "dispatch_btc_3m_scalp_alert",
+            "evaluate_auto_trade_eligibility",
+        ):
+            self.assertTrue(callable(getattr(scanner_engines, fn_name, None)))
+
+        check_elig = _extract_eligibility_fn()
+        with patch("config.is_night_maintenance_window", return_value=True):
+            ok, reason = await check_elig({"symbol": "BTC/USDT", "signal": "BUY", "aligned_count": 4})
+        self.assertFalse(ok)
+        self.assertIn("Night Maintenance", reason)
+
+    async def test_executor_decomposed_sync_substeps_behave_deterministically(self):
+        ex = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+        for m_name in (
+            "_reconcile_pending_entry_orders",
+            "_process_closed_positions_sync",
+            "_manage_maker_tp_fallback_and_hits",
+            "_heal_position_sl_and_tp_brackets",
+        ):
+            self.assertTrue(callable(getattr(ex, m_name, None)))
+
+        # Verify _manage_maker_tp_fallback_and_hits triggers 30s Market Fallback and signals caller continue (True)
+        ex._tp_touch_timer["BTCUSDT"] = 0.0
+        ex._tp_touch_target["BTCUSDT"] = 105.0
+        ex.close_position_market = AsyncMock(return_value=True)
+        ex.update_trailing_sl_on_tp_hit = AsyncMock()
+        ex.place_tp_limits = AsyncMock(return_value=True)
+        with patch.object(ex, "_can_mutate_global_state", return_value=False):
+            closed_early = await ex._manage_maker_tp_fallback_and_hits(
+                MagicMock(), "BTCUSDT", "BUY", 100.0, 0.5, 0.5, 0.0, 105.2, 105.0,
+                True, 1.5, 1, 1, 0, {"tp1_hit": False},
+            )
+        self.assertTrue(closed_early)
+        ex.close_position_market.assert_awaited_once()
+        self.assertNotIn("BTCUSDT", ex._tp_touch_timer)
+
+
 if __name__ == "__main__":
     unittest.main()
