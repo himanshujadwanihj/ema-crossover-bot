@@ -172,11 +172,11 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
         return False
 
     # RETEST TIMEFRAME RULE:
-    # Gold (XAU/USDT, XAUT/USDT): Scalping retests on 5M and 15M are fully active per user directive!
-    # All other coins: Retests are strictly 1-Hour (1H) and Above (1H, 4H, 1D, 1W).
-    is_gold_asset = any(k in symbol.upper() for k in ["XAU", "XAUT"])
-    if is_gold_asset:
-        tf_map = {"5m": "5M", "15m": "15M", "1h": "1H", "4h": "4H", "1d": "1D", "1w": "1W"}
+    # All commodities (XAU, XAG, NATGAS, CL, BZ): 15M + 1H+ (15M, 1H, 4H, 1D, 1W; no 5M).
+    # All standard crypto coins: strictly 1H+ (1H, 4H, 1D, 1W).
+    from market_cache import is_commodity_symbol
+    if is_commodity_symbol(symbol):
+        tf_map = {"15m": "15M", "1h": "1H", "4h": "4H", "1d": "1D", "1w": "1W"}
     else:
         tf_map = {"1h": "1H", "4h": "4H", "1d": "1D", "1w": "1W"}
 
@@ -326,18 +326,10 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     or is_already_sent(symbol, unified_key, sig_type, dedup_ts)
                 )
 
-                # 2. Strict Per-Coin Anti-Spam Cooldown
-                is_gold_asset = any(k in symbol.upper() for k in ["XAU", "XAUT"])
-                if tf_label in ["5M", "15M"]:
-                    cooldown_hours = 0.35 if tf_label == "5M" else 0.75  # 20m for 5M, 45m for 15M Gold scalps
-                    cd_hit = is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours)
-                    gold_htf_exec_lock = False
-                else:
-                    # Reserve 3h global Gold lockout strictly for actually executed Shark HTF trades (set in main.py);
-                    # unexecuted/rejected Telegram alerts keep 1.0h per-TF anti-spam so Gold is not locked for 4h.
-                    cooldown_hours = 1.0
-                    cd_hit = is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours)
-                    gold_htf_exec_lock = bool(is_gold_asset and is_coin_on_cooldown(symbol, max_hours=3.0))
+                # 2. Strict Per-Coin Anti-Spam Cooldown (unified across all commodities on 15M & 1H+)
+                cooldown_hours = 0.75 if tf_label == "15M" else 1.0
+                cd_hit = is_coin_on_cooldown(symbol, tf_label, max_hours=cooldown_hours)
+                gold_htf_exec_lock = bool(is_commodity_symbol(symbol) and is_coin_on_cooldown(symbol, max_hours=3.0))
 
                 if gold_htf_exec_lock:
                     logger.info(f"COOLDOWN: {symbol} {tf_label} alert suppressed - already notified/executed in cooldown window.")

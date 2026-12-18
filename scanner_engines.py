@@ -1073,10 +1073,11 @@ async def evaluate_ema_crossover_engine(
         "1d": 86400, "1D": 86400,
         "1w": 604800, "1W": 604800,
     }
-    is_gold = symbol in ["XAU/USDT", "XAUT/USDT", "XAUTUSDT"] or "XAU" in symbol.upper()
+    from market_cache import is_commodity_symbol
+    is_comm_15m = is_commodity_symbol(symbol)
 
-    for label in ["5M", "15M", "30M", "1H", "4H", "1D", "1W"]:
-        if label in ["5M", "5m", "15M", "15m"] and not is_gold:
+    for label in ["15M", "30M", "1H", "4H", "1D", "1W"]:
+        if label in ("15M", "15m") and not is_comm_15m:
             continue
 
         df = tf_data.get(label)

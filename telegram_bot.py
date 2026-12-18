@@ -377,17 +377,18 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     is_t5_bottom = bool(kwargs.get("is_t5_bottom_long", False) or ("Bottom Reclaim" in cross_type) or ("T5 " in cross_type))
     is_trap_type = ("Trap" in cross_type) or ("SFP" in cross_type) or kwargs.get("is_trap_reversal", False) or is_t5_bottom
     is_squeeze_type = ("Squeeze" in cross_type) or ("Breakout" in cross_type) or ("Breakdown" in cross_type) or is_trap_type
-    is_gold_scalp = (symbol in ALLOWED_15M_COINS or "XAU" in symbol.upper()) and (is_15m or is_5m)
+    from market_cache import is_commodity_symbol
+    is_gold_scalp = (symbol in ALLOWED_15M_COINS or is_commodity_symbol(symbol)) and is_15m
 
     if is_3m and not is_btc_3m_scalp:
         logger.info(f"BLOCKED 3M signal for {symbol} — 3M strictly BTC only.")
         return False
 
-    if is_5m and not is_gold_scalp:
-        logger.info(f"BLOCKED 5M signal for {symbol} — 5M strictly Gold only.")
+    if is_5m:
+        logger.info(f"BLOCKED 5M signal for {symbol} — 5M scalps disabled across all assets.")
         return False
 
-    if is_15m and (symbol not in ALLOWED_15M_COINS) and (not is_squeeze_type) and (not is_runaway_chase):
+    if is_15m and (symbol not in ALLOWED_15M_COINS and not is_commodity_symbol(symbol)) and (not is_squeeze_type) and (not is_runaway_chase):
         logger.info(f"BLOCKED 15M signal for {symbol} — not in ALLOWED_15M_COINS.")
         return False
 
@@ -410,7 +411,7 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
         if is_btc_3m_scalp or is_btc_cont_trail:
             pass
         elif is_15m or is_5m:
-            if (symbol not in ALLOWED_15M_COINS and "XAU" not in symbol.upper()) and (not is_squeeze_type) and (not is_runaway_chase):
+            if (symbol not in ALLOWED_15M_COINS and not is_commodity_symbol(symbol)) and (not is_squeeze_type) and (not is_runaway_chase):
                 logger.info(f"BLOCKED {tf_label} crossover for {symbol} — not in ALLOWED_15M_COINS.")
                 return False
         else:
@@ -1171,7 +1172,7 @@ async def flush_alerts():
         item for item in BATCH_CROSSOVERS
         if _in_canon_pool(item["symbol"], CURATED_SCANNER_POOL, curated_pool_canon) and (
             canon_tf_label(item.get("tf_label", "")) not in ("5M", "15M")
-            or "XAU" in item["symbol"].upper()
+            or item["symbol"] in ALLOWED_15M_COINS
             or item.get("is_squeeze", False)
             or "Squeeze" in item.get("cross_type", "")
         )
