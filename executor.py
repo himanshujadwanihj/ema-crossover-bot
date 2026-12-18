@@ -34,7 +34,7 @@ import json
 import logging
 import asyncio
 import aiohttp
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import random
 
 # Runtime contract capability caches shared across Shark accounts
@@ -741,6 +741,7 @@ class SharkExchangeExecutor:
         self._consumed_manual_exit_order_ids = set()  # exit order IDs already processed as manual closes
         self._last_positions_fetch_ok = True
         self._last_orders_fetch_ok = True
+        self._consec_api_fail_count = 0
         self._sweep_first_seen = {}  # order/symbol key -> UTC datetime fallback if exchange payload omits timestamp
         self._missing_ts_logged = set()
         self._worker_error_alert_ts = {}  # error_key -> last Telegram alert epoch sec (rate-limited)
@@ -1552,7 +1553,7 @@ class SharkExchangeExecutor:
                 raw_ts = st.get("limit_placed_at") or st.get("opened_at")
                 if raw_ts:
                     try:
-                        from datetime import datetime, timezone
+                        from datetime import datetime, timezone, timedelta
                         dt_st = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
                         if dt_st.tzinfo is None:
                             dt_st = dt_st.replace(tzinfo=timezone.utc)
@@ -4564,6 +4565,64 @@ class SharkExchangeExecutor:
                             should_cancel = True
                             cancel_reason = f"Entry limit not filled within {int(order_expire_mins)} minutes."
                         else:
+                            raw_outcome_u = str((st_exp or {}).get("outcome") or "PENDING").upper()
+                            if (
+                                st_exp
+                                and raw_outcome_u not in ("PENDING", "OPEN", "")
+                                and sym not in (getattr(self, "_known_live_positions", {}) or {})
+                            ):
+                                ord_side_s = str(o.get("side") or "").upper()
+                                st_dir_s = str(st_exp.get("direction") or st_exp.get("signal") or "").upper()
+                                dir_ok = (not ord_side_s) or (not st_dir_s) or (
+                                    (ord_side_s in ("BUY", "LONG")) == (st_dir_s in ("BUY", "LONG"))
+                                )
+                                closed_after_ord = False
+                                placed_match = False
+                                c_raw = st_exp.get("closed_at") or st_exp.get("tp1_hit_at")
+                                if c_raw:
+                                    try:
+                                        c_dt = datetime.fromisoformat(str(c_raw).replace("Z", "+00:00"))
+                                        if c_dt.tzinfo is None:
+                                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                                        closed_after_ord = c_dt > (order_time + timedelta(seconds=15))
+                                    except Exception:
+                                        pass
+                                p_raw = st_exp.get("limit_placed_at") or st_exp.get("sent_at")
+                                if p_raw and dir_ok:
+                                    try:
+                                        p_dt = datetime.fromisoformat(str(p_raw).replace("Z", "+00:00"))
+                                        if p_dt.tzinfo is None:
+                                            p_dt = p_dt.replace(tzinfo=timezone.utc)
+                                        placed_match = abs((p_dt - order_time).total_seconds()) <= 180.0
+                                    except Exception:
+                                        pass
+                                if closed_after_ord or placed_match:
+                                    should_cancel = True
+                                    cancel_reason = (
+                                        f"Parent signal already closed ({raw_outcome_u}) — "
+                                        f"cancelled orphan unfilled entry limit at ₹0 loss."
+                                    )
+
+                            if (not should_cancel) and st_exp and raw_outcome_u == "PENDING" and elapsed_mins >= 1.0:
+                                cur_mkt_o = float(o.get("curMarketPrice") or 0.0)
+                                entry_o = float(st_exp.get("entry") or 0.0)
+                                tp1_o = float(st_exp.get("tp1") or 0.0)
+                                side_o = str(o.get("side") or st_exp.get("direction") or st_exp.get("signal") or "").upper()
+                                if cur_mkt_o > 0 and entry_o > 0 and tp1_o > 0:
+                                    if side_o in ("BUY", "LONG") and tp1_o > entry_o and (cur_mkt_o - entry_o) >= 0.85 * (tp1_o - entry_o):
+                                        should_cancel = True
+                                        cancel_reason = (
+                                            f"Market already ran >=85% to TP1 ({cur_mkt_o:.6g} vs {tp1_o:.6g}) "
+                                            f"before BUY limit filled — cancelled stale chase trap."
+                                        )
+                                    elif side_o in ("SELL", "SHORT") and tp1_o < entry_o and (entry_o - cur_mkt_o) >= 0.85 * (entry_o - tp1_o):
+                                        should_cancel = True
+                                        cancel_reason = (
+                                            f"Market already ran >=85% to TP1 ({cur_mkt_o:.6g} vs {tp1_o:.6g}) "
+                                            f"before SELL limit filled — cancelled stale chase trap."
+                                        )
+
+                        if not should_cancel:
                             pending_st = st_exp if (st_exp and st_exp.get("outcome", "PENDING") == "PENDING") else {}
                             meta_exp = {} if (st_exp and st_exp.get("outcome", "PENDING") != "PENDING") else (getattr(self, "_expected_trade_meta", {}).get(sym) or {})
                             uk_exp = str(
@@ -4756,11 +4815,23 @@ class SharkExchangeExecutor:
             all_orders = await self.get_open_orders(session)
 
             if not self._last_positions_fetch_ok or not self._last_orders_fetch_ok:
+                fail_cnt = int(getattr(self, "_consec_api_fail_count", 0)) + 1
+                self._consec_api_fail_count = fail_cnt
                 logger.warning(
                     f"sync_and_manage_live_orders: API query failed (positions_ok={self._last_positions_fetch_ok}, "
-                    f"orders_ok={self._last_orders_fetch_ok}). Skipping iteration to protect state integrity."
+                    f"orders_ok={self._last_orders_fetch_ok}, streak={fail_cnt}). Skipping iteration to protect state integrity."
                 )
+                if fail_cnt >= 12:
+                    await self._alert_critical_worker_error(
+                        f"api_blind_{self.name}",
+                        "Shark API Blindness Watchdog",
+                        RuntimeError(
+                            f"{fail_cnt} consecutive sync cycles failed "
+                            f"(positions_ok={self._last_positions_fetch_ok}, orders_ok={self._last_orders_fetch_ok})"
+                        ),
+                    )
                 return
+            self._consec_api_fail_count = 0
 
             self._last_sync_at = time.monotonic()
 
@@ -5904,13 +5975,43 @@ class SharkExchangeExecutor:
                 # 1. Check if SL order is completely MISSING on exchange for an active position:
                 if len(sl_orders) == 0 and pos_qty_abs > 0:
                     last_heal = self._tp_sl_heal_lock.get(sym + "_sl", 0)
-                    if time.time() - last_heal > 15:  # immediate protection, max once per 15s
+                    if time.time() - last_heal > 15:  # immediate protection, max once per 15s (5s on failure)
                         logger.warning(f"🚨 SL MISSING on Shark for active position {sym} (Qty: {pos_qty_abs}) — placing emergency SL immediately!")
                         st_heal = state_entry or self._load_direction_matched_state(sym, direction)
                         raw_sl = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or safe_sl_threshold) if st_heal else safe_sl_threshold
                         safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq)
-                        await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
-                        self._tp_sl_heal_lock[sym + "_sl"] = time.time()
+                        sl_ok = await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
+                        if sl_ok:
+                            self._tp_sl_heal_lock[sym + "_sl"] = time.time()
+                        else:
+                            live_sl_chk = await self._has_live_sl_on_exchange(session, sym, min_qty=pos_qty_abs)
+                            if live_sl_chk is not None:
+                                self._tp_sl_heal_lock[sym + "_sl"] = time.time()
+                            else:
+                                sl_already_breached = mark_p > 0 and (
+                                    (direction == "BUY" and mark_p <= safe_sl * 1.001)
+                                    or (direction == "SELL" and mark_p >= safe_sl * 0.999)
+                                )
+                                if sl_already_breached:
+                                    logger.critical(
+                                        f"🚨 NAKED SL BREACHED EXIT [{sym}]: modify_stop_loss failed and Mark {mark_p} "
+                                        f"already crossed SL {safe_sl}. Closing unprotected position at market!"
+                                    )
+                                    await self._alert_critical_worker_error(
+                                        f"naked_sl_exit_{sym}",
+                                        "Naked Position SL Breach Exit",
+                                        RuntimeError(f"{sym} [{direction}] had 0 SL with Mark {mark_p} past SL {safe_sl} — emergency market exit"),
+                                        cooldown_sec=300.0,
+                                    )
+                                    await self.close_position_market(session, sym, reason="UNPROTECTED_SL_BREACHED_EMERGENCY_EXIT")
+                                    continue
+                                self._tp_sl_heal_lock[sym + "_sl"] = time.time() - 10.0
+                                await self._alert_critical_worker_error(
+                                    f"naked_sl_{sym}",
+                                    "Unprotected Position SL Heal Failure",
+                                    RuntimeError(f"{sym} [{direction}] SL MISSING and placement failed @ {safe_sl} (Mark={mark_p})"),
+                                    cooldown_sec=300.0,
+                                )
 
                 # 2. Check if existing SL order is duplicated, oversized/undersized, beyond liquidation, or too tight:
                 elif sl_orders and pos_qty_abs > 0:
@@ -6062,9 +6163,16 @@ class SharkExchangeExecutor:
                             sl_val = orig_st_sl_heal
                         else:
                             sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
-                        await self.place_tp_limits(
+                        tp_healed_ok = await self.place_tp_limits(
                             session, sym, direction, entry_price, calc_tp1, calc_tp1, calc_tp1, initial_sl=sl_val)
                         self._tp_sl_heal_lock[sym + "_tp"] = time.time()
+                        if not tp_healed_ok and pos_qty_abs > 0:
+                            await self._alert_critical_worker_error(
+                                f"tp_heal_fail_{sym}",
+                                "TP Heal Failure",
+                                RuntimeError(f"{sym} [{direction}] open qty={pos_qty_abs} failed TP placement @ {calc_tp1}"),
+                                cooldown_sec=600.0,
+                            )
                         if has_distant_tp1:
                             self._tp_sl_heal_lock[realigned_key] = True
                             self._tp_sl_heal_lock[sym + "_enforced_tp1"] = calc_tp1

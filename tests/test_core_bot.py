@@ -7088,6 +7088,245 @@ class TestRetestGuardAndTpDedup(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
 
+    async def test_watchdog_api_blindness_naked_sl_breach_orphan_sweep_and_hourly_card(self):
+        """
+        Verifies 24/7 watchdogs & reporting:
+        1) API blindness streak alerts on 12th consecutive failed fetch and resets on recovery.
+        2) Naked SL heal failure executes emergency market close if mark price already breached safe SL;
+           otherwise schedules a fast 5s retry and triggers critical alert.
+        3) Orphan entry order sweeper cancels UNFILLED limits after state already closed OR >=85% TP move.
+        4) Hourly lookout card exposes SL_MISSING / DUP_TP(2) instead of masking missing SL via state,
+           and reports healthy SL+TP+API status when brackets match position qty.
+        """
+        import time
+        from datetime import datetime, timezone
+        import executor as ex_mod
+        import market_cache as mc
+        import telegram_bot as tg_mod
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["BTCUSDT"] = {"price_precision": 1, "qty_precision": 3, "min_qty": 0.001, "min_notional": 5.0}
+            mc.MARKET_CACHE["ETHUSDT"] = {"price_precision": 2, "qty_precision": 3, "min_qty": 0.001, "min_notional": 5.0}
+            mc.MARKET_CACHE["DOGEUSDT"] = {"price_precision": 4, "qty_precision": 0, "min_qty": 1.0, "min_notional": 5.0}
+
+            # 1. API Blindness Watchdog (12 consecutive failed sync cycles -> critical alert; healthy tick resets)
+            ex_api = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1")
+            ex_api.enabled = True
+            ex_api.send_alert = AsyncMock()
+            ex_api._alert_critical_worker_error = AsyncMock()
+            ex_api.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            api_healthy = {"ok": False}
+
+            async def _api_pos(_s):
+                ex_api._last_positions_fetch_ok = api_healthy["ok"]
+                return []
+
+            async def _api_ord(_s):
+                ex_api._last_orders_fetch_ok = api_healthy["ok"]
+                return []
+
+            ex_api.get_open_positions = AsyncMock(side_effect=_api_pos)
+            ex_api.get_open_orders = AsyncMock(side_effect=_api_ord)
+
+            with patch("state._load", return_value={}), patch("state._save"):
+                for _ in range(11):
+                    await ex_api.sync_and_manage_live_orders(MagicMock())
+                self.assertEqual(ex_api._consec_api_fail_count, 11)
+                ex_api._alert_critical_worker_error.assert_not_awaited()
+
+                await ex_api.sync_and_manage_live_orders(MagicMock())
+                self.assertEqual(ex_api._consec_api_fail_count, 12)
+                ex_api._alert_critical_worker_error.assert_awaited_once()
+                self.assertEqual(ex_api._alert_critical_worker_error.call_args.args[0], "api_blind_Main_Account")
+
+                api_healthy["ok"] = True
+                await ex_api.sync_and_manage_live_orders(MagicMock())
+                self.assertEqual(ex_api._consec_api_fail_count, 0)
+
+            # 2a. Naked SL missing + mark price breached safe_sl -> immediate emergency market exit
+            ex_brk = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1")
+            ex_brk.enabled = True
+            ex_brk.leverage = 10
+            ex_brk.send_alert = AsyncMock()
+            ex_brk._alert_critical_worker_error = AsyncMock()
+            ex_brk.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            ex_brk.modify_stop_loss = AsyncMock(return_value=False)
+            ex_brk._has_live_sl_on_exchange = AsyncMock(return_value=None)
+            ex_brk.place_tp_limits = AsyncMock(return_value=True)
+            ex_brk.close_position_market = AsyncMock(return_value=True)
+            ex_brk._known_live_positions["BTCUSDT"] = {"symbol": "BTCUSDT", "positionId": "pos_btc"}
+            ex_brk._tp_order_count_cache["BTCUSDT"] = 1
+
+            async def _brk_pos(_s):
+                ex_brk._last_positions_fetch_ok = True
+                return [{
+                    "positionId": "pos_btc", "symbol": "BTCUSDT", "positionType": "LONG",
+                    "quantity": "0.1", "entryPrice": "90000.0", "markPrice": "88000.0", "liquidationPrice": "81000.0",
+                }]
+
+            async def _brk_ord(_s):
+                ex_brk._last_orders_fetch_ok = True
+                return [{
+                    "symbol": "BTCUSDT", "orderId": "tp_btc_1", "type": "LIMIT", "placeType": "POSITION",
+                    "subType": "PRIMARY", "reduceOnly": True, "side": "SELL", "price": "92000.0", "quantity": "0.1",
+                }]
+
+            ex_brk.get_open_positions = AsyncMock(side_effect=_brk_pos)
+            ex_brk.get_open_orders = AsyncMock(side_effect=_brk_ord)
+            st_btc = {
+                "direction": "BUY", "outcome": "PENDING", "entry": 90000.0,
+                "initial_sl": 89000.0, "cur_sl": 89000.0, "tp1": 92000.0, "target_r": 2.0,
+                "unique_key": "15M_Test", "shark_order_placed": True,
+            }
+            btc_state_dict = {"BTC/USDT|15M_Test|BUY|2026-12-18T04:00:00Z": dict(st_btc)}
+            with patch("state._load", return_value=btc_state_dict), patch("state._save"):
+                await ex_brk.sync_and_manage_live_orders(MagicMock())
+
+            ex_brk.modify_stop_loss.assert_awaited_once()
+            ex_brk.close_position_market.assert_awaited_once()
+            self.assertEqual(ex_brk.close_position_market.call_args.kwargs.get("reason"), "UNPROTECTED_SL_BREACHED_EMERGENCY_EXIT")
+            ex_brk._alert_critical_worker_error.assert_awaited()
+
+            # 2b. Naked SL heal fails while price has NOT breached safe_sl -> fast 5s retry + critical alert
+            ex_retry = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1")
+            ex_retry.enabled = True
+            ex_retry.leverage = 10
+            ex_retry.send_alert = AsyncMock()
+            ex_retry._alert_critical_worker_error = AsyncMock()
+            ex_retry.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            ex_retry.modify_stop_loss = AsyncMock(return_value=False)
+            ex_retry._has_live_sl_on_exchange = AsyncMock(return_value=None)
+            ex_retry.place_tp_limits = AsyncMock(return_value=True)
+            ex_retry.close_position_market = AsyncMock(return_value=True)
+            ex_retry._known_live_positions["BTCUSDT"] = {"symbol": "BTCUSDT", "positionId": "pos_btc"}
+            ex_retry._tp_order_count_cache["BTCUSDT"] = 1
+
+            async def _retry_pos(_s):
+                ex_retry._last_positions_fetch_ok = True
+                return [{
+                    "positionId": "pos_btc", "symbol": "BTCUSDT", "positionType": "LONG",
+                    "quantity": "0.1", "entryPrice": "90000.0", "markPrice": "90100.0", "liquidationPrice": "81000.0",
+                }]
+
+            async def _retry_ord(_s):
+                ex_retry._last_orders_fetch_ok = True
+                return [{
+                    "symbol": "BTCUSDT", "orderId": "tp_btc_1", "type": "LIMIT", "placeType": "POSITION",
+                    "subType": "PRIMARY", "reduceOnly": True, "side": "SELL", "price": "92000.0", "quantity": "0.1",
+                }]
+
+            ex_retry.get_open_positions = AsyncMock(side_effect=_retry_pos)
+            ex_retry.get_open_orders = AsyncMock(side_effect=_retry_ord)
+            btc_retry_dict = {"BTC/USDT|15M_Test|BUY|2026-12-18T04:00:00Z": dict(st_btc)}
+            with patch("state._load", return_value=btc_retry_dict), patch("state._save"):
+                await ex_retry.sync_and_manage_live_orders(MagicMock())
+
+            ex_retry.close_position_market.assert_not_awaited()
+            ex_retry._alert_critical_worker_error.assert_awaited()
+            self.assertLess(ex_retry._tp_sl_heal_lock.get("BTCUSDT_sl", 0.0), time.time() - 5.0)
+
+            # 3. Orphan entry sweeper cancels finished-trade limit AND >=85%-target-reached limit
+            ex_sw = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1")
+            ex_sw.send_alert = AsyncMock()
+            ex_sw.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+            now_ts = time.time()
+            ord_iso = datetime.fromtimestamp(now_ts - 120, tz=timezone.utc).isoformat()
+            closed_iso = datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).isoformat()
+            pre_orders = [
+                {
+                    "orderId": "ord_orphan_btc", "symbol": "BTCUSDT", "type": "LIMIT",
+                    "placeType": "ORDER_FORM", "side": "BUY", "price": "90000", "curMarketPrice": "90050",
+                    "quantity": "0.1", "createTime": ord_iso,
+                },
+                {
+                    "orderId": "ord_stale_eth", "symbol": "ETHUSDT", "type": "LIMIT",
+                    "placeType": "ORDER_FORM", "side": "BUY", "price": "3000", "curMarketPrice": "3090",
+                    "quantity": "1.0", "createTime": ord_iso,
+                },
+            ]
+            sw_state = {
+                "BTC/USDT|15M_Test|BUY|2026-12-18T04:00:00Z": {
+                    "direction": "BUY", "outcome": "SHARK_SL", "entry": 90000.0,
+                    "tp1": 92000.0, "closed_at": closed_iso, "sent_at": ord_iso, "shark_order_placed": True,
+                },
+                "ETH/USDT|15M_Test|BUY|2026-12-18T04:00:00Z": {
+                    "direction": "BUY", "outcome": "PENDING", "entry": 3000.0,
+                    "tp1": 3100.0, "sent_at": ord_iso, "shark_order_placed": True,
+                },
+            }
+            with patch("state._load", return_value=sw_state), patch("state._save"):
+                cancelled_syms = await ex_sw.sweep_expired_entry_orders(MagicMock(), max_minutes=30.0, pre_fetched_orders=pre_orders)
+            del_ids = {c.args[2].get("orderId") for c in ex_sw.shark_delete.call_args_list}
+            self.assertEqual(del_ids, {"ord_orphan_btc", "ord_stale_eth"})
+            self.assertIsInstance(cancelled_syms, set)
+
+            # 4. Hourly Lookout Cards show real SL_MISSING / DUP_TP(2) vs Healthy SL+TP+API status
+            ex_admin = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1", telegram_chat_id="100", is_primary_risk_source=True)
+            ex_client = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1", telegram_chat_id="200", is_primary_risk_source=False)
+            ex_admin.enabled = True
+            ex_client.enabled = True
+
+            async def _adm_pos(_s):
+                ex_admin._last_positions_fetch_ok = True
+                return [{
+                    "positionId": "pos_a", "symbol": "DOGEUSDT", "positionType": "SHORT",
+                    "quantity": "2871", "entryPrice": "0.0458", "markPrice": "0.0457", "marginAmount": "1405.12",
+                }]
+
+            async def _adm_ord(_s):
+                ex_admin._last_orders_fetch_ok = True
+                # Missing SL intentionally + 2 duplicate TPs -> must report SL_MISSING and DUP_TP(2)
+                return [
+                    {"symbol": "DOGEUSDT", "orderId": "tp_a1", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "1435"},
+                    {"symbol": "DOGEUSDT", "orderId": "tp_a2", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "1436"},
+                ]
+
+            async def _cli_pos(_s):
+                ex_client._last_positions_fetch_ok = True
+                return [{
+                    "positionId": "pos_c", "symbol": "DOGEUSDT", "positionType": "SHORT",
+                    "quantity": "2213", "entryPrice": "0.0458", "markPrice": "0.0457", "marginAmount": "1083.09",
+                }]
+
+            async def _cli_ord(_s):
+                ex_client._last_orders_fetch_ok = True
+                return [
+                    {"symbol": "DOGEUSDT", "orderId": "sl_c1", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY", "stopLossPrice": "0.0465", "quantity": "2213"},
+                    {"symbol": "DOGEUSDT", "orderId": "tp_c1", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "2213"},
+                ]
+
+            ex_admin.get_open_positions = AsyncMock(side_effect=_adm_pos)
+            ex_admin.get_open_orders = AsyncMock(side_effect=_adm_ord)
+            ex_admin.get_wallet_balance_details = AsyncMock(return_value={"total": 70000.0, "free": 68000.0, "locked": 2000.0})
+            ex_client.get_open_positions = AsyncMock(side_effect=_cli_pos)
+            ex_client.get_open_orders = AsyncMock(side_effect=_cli_ord)
+            ex_client.get_wallet_balance_details = AsyncMock(return_value={"total": 54000.0, "free": 52400.0, "locked": 1600.0})
+
+            card_state = {
+                "DOGE/USDT|15M_Test|SELL|2026-12-18T04:00:00Z": {
+                    "direction": "SELL", "outcome": "PENDING", "entry": 0.0458,
+                    "initial_sl": 0.0465, "cur_sl": 0.0465, "tp1": 0.0445, "target_r": 1.85,
+                    "shark_order_placed": True,
+                }
+            }
+            ex_admin.is_configured = lambda: True
+            ex_client.is_configured = lambda: True
+            with patch.object(ex_mod.executor, "accounts", [ex_admin, ex_client]), \
+                 patch("web_dashboard.fetch_live_market_price", AsyncMock(return_value=0.0457)), \
+                 patch("state._load", return_value=card_state):
+                admin_msg, client_msgs = await tg_mod.build_hourly_live_lookout_cards(MagicMock(), "11:00 AM IST")
+
+            self.assertIn("SL_MISSING", admin_msg)
+            self.assertIn("DUP_TP(2)", admin_msg)
+            client_map = dict(client_msgs)
+            self.assertIn("200", client_map)
+            self.assertIn("System Health:</b> ✅ API, Orders, SL &amp; TP All Healthy", client_map["200"])
+            self.assertIn("1 SL + 1 TP Live (Qty Match)", client_map["200"])
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
 
 if __name__ == "__main__":
     unittest.main()

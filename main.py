@@ -2201,7 +2201,9 @@ async def main_loop():
         except Exception:
             connector = aiohttp.TCPConnector(limit=100, limit_per_host=30, ttl_dns_cache=300, ssl=False)
         async with aiohttp.ClientSession(connector=connector) as session:
-            async def tp_monitor_worker():
+            _algo_wd = {"last_scan_ok_ts": time.time(), "consec_scan_errors": 0, "last_stall_alert_ts": 0.0}
+
+            async def _tp_monitor_step():
                 logger.info("⚡ Fast TP/SL Monitor Worker STARTED (Polling every 5s for real-time exchange TP/SL hit alerts & order sweeps)")
                 from executor import executor
                 from paper_trader import evaluate_paper_trades_async, load_wallet, generate_strategy_lookout_card, notify_telegram
@@ -2212,6 +2214,29 @@ async def main_loop():
                         await executor.sync_and_manage_live_orders(session)
                     except Exception as tp_err:
                         logger.error(f"TP Monitor Worker error: {tp_err}")
+
+                    try:
+                        now_wd = time.time()
+                        from config import is_night_maintenance_window as _wd_night, is_weekend_trading_blocked as _wd_wknd
+                        _in_pause = _wd_night() or _wd_wknd()
+                        _scan_stale_sec = now_wd - _algo_wd["last_scan_ok_ts"]
+                        if (not _in_pause) and (now_wd - BOT_START_TIME >= 600) and (
+                            (_scan_stale_sec >= 600) or (_algo_wd["consec_scan_errors"] >= 3)
+                        ):
+                            if (now_wd - _algo_wd["last_stall_alert_ts"]) >= 900:
+                                _algo_wd["last_stall_alert_ts"] = now_wd
+                                from telegram_bot import send_text_to_chat
+                                from config import TELEGRAM_CHAT_ID
+                                _adm_wd = str(TELEGRAM_CHAT_ID or "771305593").strip()
+                                await send_text_to_chat(
+                                    _adm_wd,
+                                    f"🚨 <b>ALGO SCANNER HEALTH ALERT</b>\n"
+                                    f"<b>Last Completed Scan:</b> {int(_scan_stale_sec)}s ago\n"
+                                    f"<b>Consecutive Scan Errors:</b> {_algo_wd['consec_scan_errors']}\n"
+                                    f"<i>24/7 Watchdog detected stalled/failing market scan loop.</i>"
+                                )
+                    except Exception:
+                        pass
 
                     from config import PAPER_TRADING_ENABLED
                     if PAPER_TRADING_ENABLED:
@@ -2262,6 +2287,16 @@ async def main_loop():
                                 logger.error(f"Error sending regular live lookout update: {e_live_look}", exc_info=True)
 
                     await asyncio.sleep(5)
+
+            async def tp_monitor_worker():
+                while True:
+                    try:
+                        await _tp_monitor_step()
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as wd_fatal:
+                        logger.critical(f"TP Monitor Supervisor caught fatal crash — restarting in 5s: {wd_fatal}", exc_info=True)
+                        await asyncio.sleep(5)
 
             asyncio.create_task(tp_monitor_worker())
             from config import PAPER_TRADING_ENABLED as _ledger_paper_flag
@@ -3079,13 +3114,16 @@ async def main_loop():
                         _QUIET_SCAN_STATS["pairs_scanned"] = len(active_pairs)
                         await maybe_dispatch_inactivity_notice(session)
 
+                        _algo_wd["last_scan_ok_ts"] = time.time()
+                        _algo_wd["consec_scan_errors"] = 0
                         total_sent = len(raw_candidates)
                         elapsed = (datetime.now() - start_t).total_seconds()
                         logger.info(f"Scan complete in {elapsed:.1f}s. {total_sent} signals sent.")
                 
                     await asyncio.sleep(10)
                 except Exception as e:
-                    logger.error(f"Loop error: {e}")
+                    _algo_wd["consec_scan_errors"] = int(_algo_wd.get("consec_scan_errors", 0)) + 1
+                    logger.error(f"Loop error (streak={_algo_wd['consec_scan_errors']}): {e}")
                     await asyncio.sleep(60)
     finally:
         await stop_telegram_bot_service()
