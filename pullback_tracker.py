@@ -640,7 +640,6 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     "tp2": tp2,
                     "tp": tp1,
                     "rr": _ft_pb["rr"],
-                    "rr2": _ft_pb["rr2"],
                     "target_r": _ft_pb["target_r"],
                     "full_trail_mode": True,
                     "trail_trigger_r": _ft_pb["trail_trigger_r"],

@@ -35,7 +35,8 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     gain = delta.where(delta > 0, 0).rolling(14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
     rs = gain / loss.replace(0, 1e-9)
-    df['rsi'] = 100 - (100 / (1 + rs))
+    rsi_raw = 100 - (100 / (1 + rs))
+    df['rsi'] = rsi_raw.where(~((gain == 0) & (loss == 0)), 50.0)
 
     # ADX 14 & ATR 14 (keep intermediate scratch series local to cut DataFrame column bloat)
     prev_close = close.shift(1)
@@ -703,7 +704,7 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
 
     # 3.5% EMA 26 Proximity Filter (reject extreme vertical spikes while allowing fast trend crosses)
     ema_26 = row.get('ema_26')
-    proximity_valid = True if pd.isna(ema_26) else (abs(row['close'] - ema_26) / row['close'] <= 0.035)
+    proximity_valid = True if (pd.isna(ema_26) or row['close'] <= 0) else (abs(row['close'] - ema_26) / row['close'] <= 0.035)
 
     # Anti-Chop Filter: Adaptive EMA 9 & EMA 26 spread check by timeframe
     ema_9 = row.get('ema_9')
@@ -712,7 +713,9 @@ def analyze_crossovers(df: pd.DataFrame, symbol: str = "ALT/USDT", tf_data: dict
         bar_mins = 60
         if len(df) >= 2:
             try:
-                bar_mins = int(round((df.index[-1] - df.index[-2]).total_seconds() / 60.0))
+                sample_diffs = pd.Series(df.index[-min(6, len(df)):]).diff().dropna().dt.total_seconds() / 60.0
+                if not sample_diffs.empty:
+                    bar_mins = int(round(float(sample_diffs.median())))
             except Exception:
                 bar_mins = 60
         if bar_mins <= 15:

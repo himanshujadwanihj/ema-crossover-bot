@@ -290,7 +290,7 @@ def to_shark_symbol(symbol: str) -> str:
     if clean.endswith("BUSDT") and len(clean) > 5:
         base = clean[:-5]
         # Only strip the synthetic 'B' suffix for known US stock tokens, never for crypto (e.g. BNB→BN, ARB→AR, SHIB→SHI)
-        us_tokens_set = {s.upper().replace("B", "", 1) if s.endswith("B") else s.upper() for s in US_STOCK_TOKENS}
+        us_tokens_set = {s.upper()[:-1] if s.upper().endswith("B") else s.upper() for s in US_STOCK_TOKENS}
         us_tokens_set |= {s.upper() for s in US_STOCK_TOKENS}
         if base in us_tokens_set or (base + "B") in {s.upper() for s in US_STOCK_TOKENS}:
             return f"{base}USDT"
@@ -451,8 +451,12 @@ def _is_sat_or_sun_utc_or_ist() -> bool:
 
 
 def _is_weekend_non_crypto_asset(clean: str, base: str) -> bool:
-    # Commodities (Gold, Silver, Crude Oil, Natgas)
-    if any(clean.startswith(c) for c in ["XAU", "XAUT", "XAG", "NATGAS", "CL", "CRUDEOIL"]) or base in ("GOLD", "SILVER", "OIL"):
+    # Commodities (Gold, Silver, Crude Oil, Natgas; match CL exactly to avoid CLV collision)
+    if (
+        any(clean.startswith(c) for c in ["XAU", "XAUT", "XAG", "NATGAS", "CRUDEOIL"])
+        or base in ("GOLD", "SILVER", "OIL", "CL")
+        or clean.startswith(("CLUSDT", "CLUSD"))
+    ):
         return True
     # US Equities / Stocks (Exact symbol matching - avoids substring collisions like HBAR/BAT matching BA)
     us_stocks_exact = {
@@ -512,22 +516,23 @@ def is_allowed_trading_asset(symbol: str) -> bool:
         return False
 
     clean = symbol.upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
-
-    # 1. Commodities (Gold, Silver, Crude Oil, Natural Gas, Copper, Bronze)
-    if any(c in clean for c in ["XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CL", "OIL", "WTI", "BRENT", "COPPER", "BRONZE", "HG"]):
-        return True
-
-    # 2. US Equities / Stocks: AUTO-TRADING STOPPED per User Directive
-    # Signals are still broadcast to Telegram, but automated trade execution is disabled.
-    # NOTE: Use exact base-asset matching (not substring) to avoid false positives like
-    #       SHIB→SHI, ARB→AR, BNB→BN, TRB→TR, METAM→META collision etc.
     us_stock_set = {s.upper() for s in US_STOCK_TOKENS}
     base = clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
+
+    # 1. US Equities / Stocks FIRST (so CRCL/CRCLB never match Crude Oil "CL")
     if base in us_stock_set:
         return False
-    # Also block B-suffix synthetics (e.g. NVDABUSDT → base=NVDAB → base[:-1]=NVDA in set)
+    # Also block B-suffix synthetics (e.g. NVDABUSDT -> base=NVDAB -> base[:-1]=NVDA in set)
     if len(base) > 3 and base.endswith("B") and base[:-1] in us_stock_set:
         return False
+
+    # 2. Commodities (Gold, Silver, Crude Oil, Natural Gas, Copper, Bronze)
+    if (
+        base in ("XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CL", "CRUDEOIL", "OIL", "WTI", "BRENT", "COPPER", "BRONZE", "HG")
+        or any(c in clean for c in ("XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CRUDEOIL", "WTI", "BRENT", "COPPER", "BRONZE"))
+        or clean.startswith(("CLUSDT", "CLUSD", "OIL", "HGUSD"))
+    ):
+        return True
 
     # 3. Top 25 Crypto Coins by 24h Volume (strictly excluding non-crypto/TradFi/stable tokens first)
     try:

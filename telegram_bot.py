@@ -699,32 +699,39 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
     _record_telegram_alert_sent(symbol, tf_label, signal, cross_type)
     return True
 
+def _parse_ist_candle_dt(candle_time_str: str, tz) -> datetime | None:
+    if not candle_time_str:
+        return None
+    c_str = str(candle_time_str).strip()
+    if "IST" in c_str and len(c_str.split(" ")) == 3 and "-" in c_str:
+        for fmt in ("%Y-%m-%d %H:%M IST", "%d-%b %H:%M IST"):
+            try:
+                dt = datetime.strptime(c_str, fmt)
+                if fmt.startswith("%d-%b"):
+                    dt = dt.replace(year=datetime.now(timezone.utc).astimezone(tz).year)
+                return dt.replace(tzinfo=tz)
+            except Exception:
+                continue
+        return None
+    try:
+        clean = c_str.replace("Z", "+00:00").replace(" IST", "").strip()
+        if "-" not in clean and len(clean.split(":")) >= 2:
+            today = datetime.now(timezone.utc).date()
+            clean = f"{today}T{clean}" if "+" in clean else f"{today}T{clean}+00:00"
+        elif " " in clean:
+            clean = clean.replace(" ", "T")
+        dt = datetime.fromisoformat(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz)
+    except Exception:
+        return None
+
+
 def calculate_candle_close_time(candle_time_str: str, tf_label: str) -> str:
     """Calculates the exact close time of the candle in IST."""
     tz = zoneinfo.ZoneInfo(TIMEZONE)
-    base_dt = None
-    if candle_time_str:
-        c_str = str(candle_time_str).strip()
-        if "IST" in c_str and len(c_str.split(" ")) == 3 and "-" in c_str:
-            try:
-                base_dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M IST").replace(tzinfo=tz)
-            except Exception:
-                pass
-        else:
-            try:
-                clean = c_str.replace("Z", "+00:00").replace(" IST", "").strip()
-                if "-" not in clean and len(clean.split(":")) >= 2:
-                    today = datetime.now(timezone.utc).date()
-                    clean = f"{today}T{clean}" if "+" in clean else f"{today}T{clean}+00:00"
-                elif " " in clean:
-                    clean = clean.replace(" ", "T")
-                base_dt = datetime.fromisoformat(clean)
-                if base_dt.tzinfo is None:
-                    base_dt = base_dt.replace(tzinfo=timezone.utc)
-                base_dt = base_dt.astimezone(tz)
-            except Exception:
-                pass
-
+    base_dt = _parse_ist_candle_dt(candle_time_str, tz)
     if not base_dt:
         base_dt = datetime.now(timezone.utc).astimezone(tz)
 
@@ -1035,28 +1042,12 @@ def _build_single_coin_block(data, index=None):
 
 def _format_time(candle_time):
     tz = zoneinfo.ZoneInfo(TIMEZONE)
+    dt = _parse_ist_candle_dt(candle_time, tz)
+    if dt is not None:
+        return dt.strftime("%d-%b %H:%M IST")
     if candle_time:
         c_str = str(candle_time).strip()
-        if "IST" in c_str and len(c_str.split(" ")) == 3 and "-" in c_str:
-            try:
-                dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M IST").replace(tzinfo=tz)
-                return dt.strftime("%d-%b %H:%M IST")
-            except Exception:
-                return c_str
-        else:
-            try:
-                clean = c_str.replace("Z", "+00:00").replace(" IST", "").strip()
-                if "-" not in clean and len(clean.split(":")) >= 2:
-                    today = datetime.now(timezone.utc).date()
-                    clean = f"{today}T{clean}" if "+" in clean else f"{today}T{clean}+00:00"
-                elif " " in clean:
-                    clean = clean.replace(" ", "T")
-                dt = datetime.fromisoformat(clean)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                return dt.astimezone(tz).strftime("%d-%b %H:%M IST")
-            except Exception:
-                return f"{c_str[:16]} IST"
+        return c_str if c_str.endswith("IST") else f"{c_str[:16]} IST"
     return datetime.now(timezone.utc).astimezone(tz).strftime("%d-%b %H:%M IST")
 
 def _get_sort_key(data):

@@ -287,7 +287,8 @@ def _get_ohlcv_lock(cache_key: str) -> asyncio.Lock:
     lock = _inflight_ohlcv_locks.get(full_key)
     if lock is None:
         if len(_inflight_ohlcv_locks) > 2000:
-            _inflight_ohlcv_locks.clear()
+            for k_idle in [k for k, lk in list(_inflight_ohlcv_locks.items()) if not lk.locked()]:
+                _inflight_ohlcv_locks.pop(k_idle, None)
         lock = asyncio.Lock()
         _inflight_ohlcv_locks[full_key] = lock
     return lock
@@ -384,7 +385,7 @@ async def _fetch_usdt_commodity_futures_ohlcv_async(
                         rows = [
                             [
                                 int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
-                                float(x[5]), float(x[5]) * 0.5,
+                                float(x[5]), float("nan"),
                             ]
                             for x in items
                         ]
@@ -432,7 +433,7 @@ async def _fetch_usdt_commodity_futures_ohlcv_async(
                         rows = [
                             [
                                 int(float(x["t"]) * 1000), float(x["o"]), float(x["h"]), float(x["l"]), float(x["c"]),
-                                float(x.get("v", 0.0)), float(x.get("v", 0.0)) * 0.5,
+                                float(x.get("v", 0.0)), float("nan"),
                             ]
                             for x in items
                         ]
@@ -752,7 +753,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                                     data = [
                                         [
                                             x[0], x[1], x[2], x[3], x[4], x[5],
-                                            float(x[9]) if len(x) > 9 else (float(x[5]) * 0.5)
+                                            float(x[9]) if len(x) > 9 else float("nan")
                                         ]
                                         for x in raw
                                     ]
@@ -779,7 +780,7 @@ async def fetch_ohlcv_async(session: aiohttp.ClientSession, symbol: str, interva
                                         rows_bb = [
                                             [
                                                 int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]),
-                                                float(x[5]), float(x[5]) * 0.5,
+                                                float(x[5]), float("nan"),
                                             ]
                                             for x in items_bb
                                         ]
@@ -903,8 +904,20 @@ def calculate_cvd_metrics(df: pd.DataFrame, signal: str = "BUY", closed_only: bo
             }
         vol = df_eval["volume"].astype(float)
         buy_vol = df_eval["taker_buy_vol"].astype(float)
-        sell_vol = vol - buy_vol
-        delta = buy_vol - sell_vol
+        if buy_vol.isna().all() or pd.isna(buy_vol.iloc[-1]):
+            return {
+                "cvd_display": "Neutral Delta Flow (Fallback/No Taker Feed)",
+                "cvd_chg": 0.0,
+                "delta_pct": 0.0,
+                "latest_delta": 0.0,
+                "has_taker_data": False,
+                "is_aligned": True,
+                "absorption_flag": False,
+                "absorption_tag": "",
+            }
+        buy_vol_clean = buy_vol.ffill().bfill()
+        sell_vol = vol - buy_vol_clean
+        delta = buy_vol_clean - sell_vol
         cvd = delta.cumsum()
 
         n = min(5, len(df_eval))
@@ -974,7 +987,19 @@ async def fetch_futures_microstructure_async(session: aiohttp.ClientSession, sym
     """
     global _microstructure_cache
     now = time.time()
-    cache_key = f"{symbol}_{signal}_{'closed' if closed_only else 'live'}"
+    df_tag = "none"
+    if df is not None and len(df) > 0:
+        bar_sec = 0
+        if len(df) >= 2:
+            try:
+                bar_sec = int(round((pd.Timestamp(df.index[-1]) - pd.Timestamp(df.index[-2])).total_seconds()))
+            except Exception:
+                bar_sec = 0
+        ref_idx = df.index[-2] if (closed_only and len(df) >= 2) else df.index[-1]
+        df_tag = f"{len(df)}_{bar_sec}_{ref_idx}"
+    cache_key = f"{symbol}_{signal}_{'closed' if closed_only else 'live'}_{df_tag}"
+    if len(_microstructure_cache) > 1000:
+        _microstructure_cache.clear()
     if cache_key in _microstructure_cache:
         cached_data, ts = _microstructure_cache[cache_key]
         if now - ts < 60.0:

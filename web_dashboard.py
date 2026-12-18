@@ -1120,7 +1120,8 @@ def _session_archive_start_ms(ledger_acc_id: str, rec: dict = None) -> int:
 
 async def _fetch_transaction_history_with_catchup_async(target_acc, session, seen_tx_ids: set = None) -> tuple:
     """Fetches /v1/user-data/transaction-history and safely steps back via endTimestamp (+1ms overlap) if >100 unseen rows occurred."""
-    st_tx, raw_tx = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
+    st_tx, raw_resp = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
+    raw_tx = raw_resp.get("data") if isinstance(raw_resp, dict) else raw_resp
     if st_tx != 200 or not isinstance(raw_tx, list):
         return st_tx, []
 
@@ -1128,10 +1129,12 @@ async def _fetch_transaction_history_with_catchup_async(target_acc, session, see
     seen_local = {_tx_dedup_id(tx) for tx in combined if isinstance(tx, dict)}
     prior_seen = seen_tx_ids or set()
     acc_cache_k = str(getattr(target_acc, "account_id", None) or getattr(target_acc, "name", "primary"))
+    retry_until = _tx_pagination_cache.get(acc_cache_k, 0.0)
+    catchup_ready = (time.monotonic() >= float(retry_until)) if isinstance(retry_until, (int, float)) else bool(retry_until)
     if (
         prior_seen
         and len(raw_tx) >= 95
-        and _tx_pagination_cache.get(acc_cache_k, True)
+        and catchup_ready
         and not any(_tx_dedup_id(tx) in prior_seen for tx in raw_tx if isinstance(tx, dict))
     ):
         cursor_rows = raw_tx
@@ -1167,7 +1170,7 @@ async def _fetch_transaction_history_with_catchup_async(target_acc, session, see
                 break
             cursor_rows = p_rows
         if not got_older:
-            _tx_pagination_cache[acc_cache_k] = False
+            _tx_pagination_cache[acc_cache_k] = time.monotonic() + 300.0
     return st_tx, combined
 
 
@@ -2216,6 +2219,9 @@ async def api_paper_history_handler(request: web.Request) -> web.Response:
 
 async def api_test_account_handler(request: web.Request) -> web.Response:
     """Tests Shark Exchange API authentication and permissions for specified account."""
+    auth_err = _check_admin_bearer_secret(request)
+    if auth_err is not None:
+        return auth_err
     acc_id = request.query.get("account") or "2"
     from executor import executor
     acc = executor.get_account(acc_id)
@@ -2240,6 +2246,9 @@ async def api_test_account_handler(request: web.Request) -> web.Response:
 
 async def api_demo_order_handler(request: web.Request) -> web.Response:
     """Places a 100% safe, deep limit order on Shark Exchange to verify real order placement, then cancels it."""
+    auth_err = _check_admin_bearer_secret(request)
+    if auth_err is not None:
+        return auth_err
     acc_id = request.query.get("account") or "2"
     from executor import executor
     acc = executor.get_account(acc_id)
@@ -2316,6 +2325,9 @@ async def api_demo_order_handler(request: web.Request) -> web.Response:
 
 async def api_sync_positions_handler(request: web.Request) -> web.Response:
     """Synchronizes missing active trades from Primary (Himanshu) to Target Account (e.g. Anuj)."""
+    auth_err = _check_admin_bearer_secret(request)
+    if auth_err is not None:
+        return auth_err
     import traceback
     try:
         from executor import executor
