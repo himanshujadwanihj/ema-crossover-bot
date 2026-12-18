@@ -266,18 +266,27 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
             # avoids requiring strict body color while filtering mid-pump/mid-dump candles.
             ohlc_rej_min = 0.35 if tf in ("5m", "15m") else 0.55
 
+            is_crypto_htf_retest = bool(
+                tf_upper in ("1H", "4H")
+                and (not is_stock_symbol(symbol))
+                and (not is_commodity_symbol(symbol))
+            )
             if trend == "BULLISH":
                 # Price came from ABOVE the EMA and must sustain ABOVE/AT the EMA (no dumping below EMA!)
                 if prev_close >= target_ema * 0.998 and cur_close >= target_ema * 0.999:
                     lower_wick_ratio = (cur_close - row['low']) / candle_range
                     if lower_wick_ratio >= ohlc_rej_min:
-                        is_support = True
+                        deep_pierce = is_crypto_htf_retest and float(row['low']) < (target_ema * 0.9955)
+                        if (not deep_pierce) or (cur_close > float(row['open']) and cur_close >= target_ema):
+                            is_support = True
             elif trend == "BEARISH":
                 # Price came from BELOW the EMA and must sustain BELOW/AT the EMA (no pumping above EMA!)
                 if prev_close <= target_ema * 1.002 and cur_close <= target_ema * 1.001:
                     upper_wick_ratio = (row['high'] - cur_close) / candle_range
                     if upper_wick_ratio >= ohlc_rej_min:
-                        is_resistance = True
+                        deep_pierce = is_crypto_htf_retest and float(row['high']) > (target_ema * 1.0045)
+                        if (not deep_pierce) or (cur_close < float(row['open']) and cur_close <= target_ema):
+                            is_resistance = True
 
             if is_support:
                 sig_type = "BUY"
@@ -384,6 +393,34 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     elif sig_type == "SELL" and last_30m['close'] > target_ema * 1.002:
                         logger.info(f"FILTERED 1H RETEST: {symbol} SELL rejected - 30M closed above 1H EMA ({last_30m['close']:.4f} > {target_ema:.4f}).")
                         continue
+
+                # B2. 15M CLOSED SUB-CANDLE EMA-CUT CHECK (prevents entering 1H retests while 15M is actively cutting opposite)
+                df_15m_chk = tf_data.get("15M")
+                if (
+                    tf_label == "1H"
+                    and (not is_stock_symbol(symbol))
+                    and (not is_commodity_symbol(symbol))
+                    and df_15m_chk is not None
+                    and len(df_15m_chk) >= 30
+                ):
+                    try:
+                        e9_15_c = float(df_15m_chk["close"].ewm(span=9, adjust=False).mean().iloc[-2])
+                        e26_15_c = float(df_15m_chk["close"].ewm(span=26, adjust=False).mean().iloc[-2])
+                        c15_closed = float(df_15m_chk["close"].iloc[-2])
+                        if sig_type == "BUY" and e9_15_c < e26_15_c and c15_closed < e9_15_c and c15_closed < (target_ema * 0.998):
+                            logger.info(
+                                f"FILTERED 1H RETEST: {symbol} BUY rejected - closed 15M cutting bearish below EMA "
+                                f"({c15_closed:.4f} < {target_ema:.4f}, 15M EMA9 {e9_15_c:.4f} < EMA26 {e26_15_c:.4f})."
+                            )
+                            continue
+                        if sig_type == "SELL" and e9_15_c > e26_15_c and c15_closed > e9_15_c and c15_closed > (target_ema * 1.002):
+                            logger.info(
+                                f"FILTERED 1H RETEST: {symbol} SELL rejected - closed 15M cutting bullish above EMA "
+                                f"({c15_closed:.4f} > {target_ema:.4f}, 15M EMA9 {e9_15_c:.4f} > EMA26 {e26_15_c:.4f})."
+                            )
+                            continue
+                    except Exception:
+                        pass
 
                 # C & D. CANDLE REACTION & MICRO-STRUCTURE:
                 # Level adherence and bounce/rejection turn are verified directly via 30M close (Section B),

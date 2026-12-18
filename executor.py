@@ -718,6 +718,7 @@ class SharkExchangeExecutor:
         self.usd_inr_rate = USD_INR_RATE
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
+        self._tp_place_locks = {}
         self._full_trail_peak_cache = {}  # symbol -> peak R reached under 1.5R Full-Trail mode
         self._last_placed_sl = {}
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
@@ -3335,6 +3336,36 @@ class SharkExchangeExecutor:
             return False
 
         clean_sym = clean_contract_symbol(symbol)
+        tp_locks = getattr(self, "_tp_place_locks", None)
+        if tp_locks is None:
+            tp_locks = {}
+            self._tp_place_locks = tp_locks
+        sym_lock = tp_locks.get(clean_sym)
+        if sym_lock is None:
+            sym_lock = asyncio.Lock()
+            tp_locks[clean_sym] = sym_lock
+
+        async with sym_lock:
+            return await self._place_tp_limits_locked(
+                session, symbol, direction, entry, tp1, tp2,
+                tp3=tp3, initial_sl=initial_sl, adx=adx, target_r=target_r, tf_label=tf_label,
+            )
+
+    async def _place_tp_limits_locked(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        direction: str,
+        entry: float,
+        tp1: float,
+        tp2: float,
+        tp3: float = None,
+        initial_sl: float = None,
+        adx: float = None,
+        target_r: float = None,
+        tf_label: str = "",
+    ) -> bool:
+        clean_sym = clean_contract_symbol(symbol)
         try:
             from indicators import (
                 MIN_LP_FRONTRUN_R,
@@ -3579,21 +3610,36 @@ class SharkExchangeExecutor:
                 clean_sl = sl_payload["stopLossPrice"]
                 logger.info(f"Fill Protection SL for {clean_sym}: Status {status_sl} - {res_sl}")
 
-        # 0. Clean up any existing TP bracket/limit orders on position to enforce single 100% TP1
+        tp1_order_placed = False
+        tp1_valid = (exit_side == "SELL" and clean_tp1 > clean_sl) or (exit_side == "BUY" and clean_tp1 < clean_sl)
+
+        # 0. Clean up any existing TP bracket/limit orders unless an exact 100% TP1 already rests live
         try:
             cur_orders = await self.get_open_orders(session, symbol=clean_sym)
-            for o in _extract_tp_orders(cur_orders, include_link=True):
-                del_p = self._build_delete_params(o)
-                if del_p:
-                    logger.info(f"Purging old TP order {del_p} for {clean_sym} to enforce clean 100% TP1")
-                    await self.shark_delete(session, "/v1/order/delete-order", del_p)
+            existing_tps_now = _extract_tp_orders(cur_orders, include_link=True)
+            if (
+                tp1_valid
+                and tp1_qty > 0
+                and len(existing_tps_now) == 1
+                and abs(float(existing_tps_now[0].get("price") or existing_tps_now[0].get("limitPrice") or 0) - clean_tp1) / max(clean_tp1, 1e-8) <= 0.0015
+                and abs(self.extract_order_qty(existing_tps_now[0]) - tp1_qty) <= max(tp1_qty, 1e-8) * 0.02
+            ):
+                tp1_order_placed = True
+                logger.info(
+                    f"Fill Protection: Valid 100% TP1 already on exchange for {clean_sym} "
+                    f"@ {clean_tp1} qty={tp1_qty} (Skipped duplicate TP POST)."
+                )
+            else:
+                for o in existing_tps_now:
+                    del_p = self._build_delete_params(o)
+                    if del_p:
+                        logger.info(f"Purging old TP order {del_p} for {clean_sym} to enforce clean 100% TP1")
+                        await self.shark_delete(session, "/v1/order/delete-order", del_p)
         except Exception as e_clean:
             logger.debug(f"TP bracket cleanup check error for {clean_sym}: {e_clean}")
 
         # 2. Place single 100% Take-Profit 1 Order as POSITION LIMIT Reduce-Only
-        tp1_order_placed = False
-        tp1_valid = (exit_side == "SELL" and clean_tp1 > clean_sl) or (exit_side == "BUY" and clean_tp1 < clean_sl)
-        if tp1_qty > 0:
+        if not tp1_order_placed and tp1_qty > 0:
             if not tp1_valid:
                 logger.warning(f"TP1 price {clean_tp1} appears invalid for {clean_sym} {exit_side} — skipping")
             else:
@@ -3608,7 +3654,7 @@ class SharkExchangeExecutor:
                     "price": clean_tp1
                 }
                 st, res, _, _ = await self._post_order_with_precision_heal(
-                    session, clean_sym, tp1_payload, raw_entry=tp1, raw_qty=actual_qty
+                    session, clean_sym, tp1_payload, raw_entry=tp1, raw_qty=actual_qty, retry_on_exc=False
                 )
                 if st in (200, 201):
                     tp1_order_placed = True
@@ -3618,20 +3664,37 @@ class SharkExchangeExecutor:
                     logger.warning(f"TP1 failed for {clean_sym}: {res}")
 
         if not tp1_order_placed and tp1_valid and tp1_qty > 0:
-            logger.warning(f"🚨 EMERGENCY: TP1 not placed for {clean_sym}. Placing emergency 1-TP for full {actual_qty} at {clean_tp1}!")
-            emergency_tp = {
-                "placeType": "POSITION",
-                "positionId": pos_id,
-                "reduceOnly": True,
-                "type": "LIMIT",
-                "side": exit_side,
-                "symbol": clean_sym,
-                "quantity": actual_qty,
-                "price": clean_tp1
-            }
-            await self._post_order_with_precision_heal(
-                session, clean_sym, emergency_tp, raw_entry=tp1, raw_qty=actual_qty
-            )
+            already_has_tp = False
+            try:
+                rechk_ords = await self.get_open_orders(session, symbol=clean_sym)
+                live_tps = _extract_tp_orders(rechk_ords or [], exit_side=exit_side, include_link=True)
+                live_tp_qty = sum(self.extract_order_qty(o) for o in live_tps)
+                if live_tps and live_tp_qty >= float(actual_qty or 0) * 0.90:
+                    already_has_tp = True
+                    tp1_order_placed = True
+                    logger.info(
+                        f"Fill Protection: Skipping duplicate emergency TP for {clean_sym} — "
+                        f"live TP already present on exchange (qty={live_tp_qty})."
+                    )
+            except Exception as _rechk_err:
+                logger.debug(f"Emergency TP pre-check skipped for {clean_sym}: {_rechk_err}")
+            if not already_has_tp:
+                logger.warning(f"🚨 EMERGENCY: TP1 not placed for {clean_sym}. Placing emergency 1-TP for full {actual_qty} at {clean_tp1}!")
+                emergency_tp = {
+                    "placeType": "POSITION",
+                    "positionId": pos_id,
+                    "reduceOnly": True,
+                    "type": "LIMIT",
+                    "side": exit_side,
+                    "symbol": clean_sym,
+                    "quantity": actual_qty,
+                    "price": clean_tp1
+                }
+                st_em, _, _, _ = await self._post_order_with_precision_heal(
+                    session, clean_sym, emergency_tp, raw_entry=tp1, raw_qty=actual_qty, retry_on_exc=False
+                )
+                if st_em in (200, 201):
+                    tp1_order_placed = True
 
         # 3. Safe Telegram Fill Alert (Fires only once per unique positionId on broker)
         if pos_id and pos_id not in self._notified_filled_positions:
@@ -4135,6 +4198,78 @@ class SharkExchangeExecutor:
             logger.error(f"Error in close_position_market for {clean_sym}: {e}")
             return False
 
+    async def _check_1h_retest_candle_still_valid(
+        self,
+        session: aiohttp.ClientSession,
+        clean_sym: str,
+        direction: str,
+        closed_hour_bucket: int,
+    ) -> tuple[bool, str]:
+        """
+        Validates that the closed 1H candle kept valid EMA26 rejection for a resting 1H Retest LIMIT order.
+        Returns (True, "") if still valid or data unavailable; returns (False, reason) when the
+        closed 1H candle lost EMA26 or failed deep-pierce directional close confirmation.
+        """
+        try:
+            from fetcher import fetch_ohlcv_async
+            import pandas as pd
+
+            df_1h = await fetch_ohlcv_async(session, clean_sym, "1h", 50, asyncio.Semaphore(2))
+            if df_1h is None or len(df_1h) < 28:
+                return True, ""
+
+            ts_raw = df_1h["timestamp"] if "timestamp" in df_1h.columns else df_1h.index
+            ts_series = pd.Series(ts_raw, index=df_1h.index)
+            if pd.api.types.is_numeric_dtype(ts_series):
+                ts_vals = ts_series.astype(float)
+                if float(ts_vals.iloc[-1]) > 1e12:
+                    ts_vals = ts_vals / 1000.0
+            else:
+                ts_dt = pd.to_datetime(ts_series, utc=True, errors="coerce")
+                ts_vals = (ts_dt - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
+
+            valid_ts_mask = ts_vals.notna() & ((ts_vals // 3600).astype("Int64") <= int(closed_hour_bucket))
+            closed_df = df_1h.loc[valid_ts_mask]
+            if closed_df is None or len(closed_df) < 26:
+                return True, ""
+
+            latest_bucket = int(float(ts_vals.loc[closed_df.index[-1]]) // 3600)
+            if latest_bucket != int(closed_hour_bucket):
+                return True, ""
+
+            closes = closed_df["close"].astype(float)
+            ema26 = float(closes.ewm(span=26, adjust=False).mean().iloc[-1])
+            row = closed_df.iloc[-1]
+            o = float(row["open"])
+            h = float(row["high"])
+            l = float(row["low"])
+            c = float(row["close"])
+            rng = h - l
+            is_buy = str(direction).upper() in ("BUY", "LONG")
+
+            if is_buy:
+                if c < ema26 * 0.9985:
+                    return False, f"1H closed {c:.6g} below EMA26 {ema26:.6g}"
+                if l < ema26 * 0.9955 and (c <= o or c < ema26):
+                    return False, f"deep pierce low={l:.6g} without green close above EMA26 ({c:.6g} vs {o:.6g})"
+                if rng > 0:
+                    lwr = (c - l) / rng
+                    if lwr < 0.45 or (c <= o and lwr < 0.55):
+                        return False, f"weak 1H rejection LWR={lwr:.2f} (close={c:.6g} vs open={o:.6g})"
+            else:
+                if c > ema26 * 1.0015:
+                    return False, f"1H closed {c:.6g} above EMA26 {ema26:.6g}"
+                if h > ema26 * 1.0045 and (c >= o or c > ema26):
+                    return False, f"deep pierce high={h:.6g} without red close below EMA26 ({c:.6g} vs {o:.6g})"
+                if rng > 0:
+                    uwr = (h - c) / rng
+                    if uwr < 0.45 or (c >= o and uwr < 0.55):
+                        return False, f"weak 1H rejection UWR={uwr:.2f} (close={c:.6g} vs open={o:.6g})"
+            return True, ""
+        except Exception as e:
+            logger.debug(f"1H retest closed-candle check skipped for {clean_sym}: {e}")
+            return True, ""
+
     async def sweep_expired_entry_orders(
         self,
         session: aiohttp.ClientSession,
@@ -4262,6 +4397,52 @@ class SharkExchangeExecutor:
                         if elapsed_mins >= order_expire_mins:
                             should_cancel = True
                             cancel_reason = f"Entry limit not filled within {int(order_expire_mins)} minutes."
+                        else:
+                            pending_st = st_exp if (st_exp and st_exp.get("outcome", "PENDING") == "PENDING") else {}
+                            meta_exp = {} if (st_exp and st_exp.get("outcome", "PENDING") != "PENDING") else (getattr(self, "_expected_trade_meta", {}).get(sym) or {})
+                            uk_exp = str(
+                                pending_st.get("unique_key")
+                                or meta_exp.get("unique_key")
+                                or pending_st.get("signal")
+                                or ""
+                            ).upper()
+                            tf_exp = str(
+                                pending_st.get("tf_label")
+                                or pending_st.get("tf")
+                                or meta_exp.get("tf")
+                                or ""
+                            ).upper()
+                            is_1h_retest = (
+                                ("RETEST" in uk_exp or "RETEST" in tf_exp)
+                                and "4H" not in uk_exp
+                                and tf_exp != "4H"
+                                and ("1H" in uk_exp or tf_exp in ("1H", "1H_RETEST") or "EMA26_SUPPORTRETEST" in uk_exp or "EMA26_RESISTANCERETEST" in uk_exp)
+                            )
+                            if is_1h_retest and elapsed_mins >= 0.5:
+                                order_hour_bucket = int(order_time.timestamp() // 3600)
+                                now_hour_bucket = int(now_utc.timestamp() // 3600)
+                                if now_hour_bucket > order_hour_bucket:
+                                    hour_chk_key = f"{sym}_1h_retest_ok_{order_hour_bucket}_{now_hour_bucket}"
+                                    heal_lock_map = getattr(self, "_tp_sl_heal_lock", {})
+                                    if not heal_lock_map.get(hour_chk_key):
+                                        ord_dir = str(
+                                            o.get("side")
+                                            or pending_st.get("direction")
+                                            or pending_st.get("signal")
+                                            or meta_exp.get("direction")
+                                            or "BUY"
+                                        ).upper()
+                                        still_ok, bad_reason = await self._check_1h_retest_candle_still_valid(
+                                            session, sym, ord_dir, now_hour_bucket - 1
+                                        )
+                                        if still_ok:
+                                            heal_lock_map[hour_chk_key] = True
+                                        else:
+                                            should_cancel = True
+                                            cancel_reason = (
+                                                f"Closed 1H candle failed EMA26 rejection ({bad_reason}) — "
+                                                f"cancelled before late fill."
+                                            )
 
                     if should_cancel:
                         del_param = {"clientOrderId": str(cid)} if cid else ({"orderId": str(oid)} if oid else None)
@@ -5640,9 +5821,42 @@ class SharkExchangeExecutor:
                                                 pass
                                     break
 
-                # TP HEAL & SCALE-IN: Re-place 100% 1-TP if missing or undersized
+                # TP HEAL & SCALE-IN: Purge duplicate/oversized TPs, or re-place 100% 1-TP if missing/undersized
                 total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
                 tp1_already_hit = bool(state_entry and state_entry.get("tp1_hit"))
+                if pos_qty_abs > 0 and len(tp_orders) > 1 and total_tp_qty > (pos_qty_abs * 1.15):
+                    def _tp_keep_sort_key(ord_obj):
+                        q_val = self.extract_order_qty(ord_obj)
+                        exact_match = 0 if abs(q_val - pos_qty_abs) <= (pos_qty_abs * 0.05) else 1
+                        ts_s = str(ord_obj.get("createTime") or ord_obj.get("createdAt") or ord_obj.get("time") or "9999")
+                        oid_s = str(ord_obj.get("orderId") or ord_obj.get("id") or ord_obj.get("clientOrderId") or "")
+                        return (exact_match, ts_s, oid_s)
+
+                    sorted_tps = sorted(tp_orders, key=_tp_keep_sort_key)
+                    kept_tps = list(sorted_tps)
+                    rem_tp_qty = total_tp_qty
+                    for dup_tp in reversed(sorted_tps[1:]):
+                        if rem_tp_qty <= (pos_qty_abs * 1.05):
+                            break
+                        del_p = self._build_delete_params(dup_tp)
+                        if not del_p:
+                            continue
+                        try:
+                            st_dup, _ = await self.shark_delete(session, "/v1/order/delete-order", del_p)
+                            if st_dup in (200, 201):
+                                q_dup = self.extract_order_qty(dup_tp)
+                                rem_tp_qty = max(0.0, rem_tp_qty - q_dup)
+                                kept_tps.remove(dup_tp)
+                                logger.warning(
+                                    f"🧹 {sym}: Cancelled duplicate TP order {del_p} (qty={q_dup}, "
+                                    f"remaining_tp_qty={rem_tp_qty} vs pos={pos_qty_abs})"
+                                )
+                        except Exception as dup_err:
+                            logger.debug(f"Duplicate TP cancel failed for {sym} {del_p}: {dup_err}")
+                    tp_orders = kept_tps
+                    current_tp_count = len(tp_orders)
+                    total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
+
                 is_tp_undersized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count > 0 and total_tp_qty > 0 and total_tp_qty < (pos_qty_abs * 0.95))
 
                 # Realign distant TP strictly ONCE per position to avoid infinite cancellation/replacement loops
