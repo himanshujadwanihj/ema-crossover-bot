@@ -2875,6 +2875,8 @@ class SharkExchangeExecutor:
                         return {"status": "skipped", "reason": f"Opposite signal on active {clean_sym} position"}
 
             if await self.has_active_trade_on_exchange(session, clean_sym, signal=signal):
+                if not self._last_positions_fetch_ok or not self._last_orders_fetch_ok:
+                    return {"status": "skipped", "reason": f"Shark Exchange API verification failed for {clean_sym} (fail-closed shield to prevent duplicate order)"}
                 return {"status": "skipped", "reason": f"Active trade or orders already exist on Shark for {clean_sym}"}
         except Exception as e:
             logger.error(f"Error checking exchange state for {clean_sym}: {e}")
@@ -5420,12 +5422,18 @@ class SharkExchangeExecutor:
                         from indicators import compute_mid_profit_lock_sl, MID_PROFIT_LOCK_R, MID_PROFIT_LOCK_TRIGGER_R
                         from market_cache import get_btc_sweep_reversal_context, is_commodity_symbol, is_stock_symbol
                         prog_mid_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
+                        st_sig_sw = str((state_entry or {}).get("direction") or (state_entry or {}).get("signal") or "").upper()
+                        st_dir_sw = (not st_sig_sw) or ((st_sig_sw in ("BUY", "LONG")) == (direction == "BUY"))
+                        peak_sw_r = max(
+                            float(self._full_trail_peak_cache.get(sym, 0.0)),
+                            float((state_entry or {}).get("full_trail_peak_r") or 0.0) if st_dir_sw else 0.0,
+                        )
                         sw_ctx = {}
                         sw_opp = False
                         if not is_commodity_symbol(sym) and not is_stock_symbol(sym):
                             sw_ctx = get_btc_sweep_reversal_context()
                             sw_opp = bool((direction == "BUY" and sw_ctx.get("sweep_down")) or (direction == "SELL" and sw_ctx.get("sweep_up")))
-                        if (prog_mid_r >= 0.70) and not is_commodity_symbol(sym):
+                        if (prog_mid_r >= 0.70 or (sw_opp and (prog_mid_r >= 0.30 or peak_sw_r >= 0.40))) and not is_commodity_symbol(sym):
                             try:
                                 from web_dashboard import fetch_live_market_price
                                 live_px_mid = float(await fetch_live_market_price(session, sym) or 0.0)
@@ -5434,6 +5442,9 @@ class SharkExchangeExecutor:
                                     prog_mid_r = ((mark_p - entry_price) if direction == "BUY" else (entry_price - mark_p)) / be_risk_step
                             except Exception:
                                 pass
+                        prog_pct = ((mark_p - entry_price) / entry_price) if direction == "BUY" else ((entry_price - mark_p) / entry_price)
+                        if prog_mid_r > peak_sw_r:
+                            peak_sw_r = prog_mid_r
 
                         cand_step_sl = None
                         step_lock_tag = ""
@@ -5462,6 +5473,18 @@ class SharkExchangeExecutor:
                             )
                             step_lock_tag = "_btc_sweep_lock"
                             step_lock_desc = f"BTC 15M LIQUIDITY-SWEEP SHIELD ({sw_lock_r:+.2f}R LOCKED)"
+                        elif sw_opp and (prog_mid_r >= 0.40 or peak_sw_r >= 0.45) and prog_pct >= 0.0030:
+                            sl_pct_sw = max(be_risk_step / max(entry_price, 1e-9), 1e-6)
+                            sw_be_r = min(0.25, 0.0012 / sl_pct_sw)
+                            step_is_be = True
+                            cand_step_sl = compute_mid_profit_lock_sl(
+                                direction=direction, entry_price=entry_price, risk_step=be_risk_step,
+                                mark_price=mark_p, current_sl=live_sl_order_p,
+                                trigger_r=0.20, lock_r=sw_be_r,
+                                min_mark_gap_pct=0.0015, allow_below_entry=False,
+                            )
+                            step_lock_tag = "_btc_sweep_pre"
+                            step_lock_desc = "BTC 15M SWEEP CTC BREAKEVEN LOCK (+0.12% PROTECTED)"
                         elif is_mid_lock_eligible and prog_mid_r >= MID_PROFIT_LOCK_TRIGGER_R:
                             cand_step_sl = compute_mid_profit_lock_sl(
                                 direction=direction, entry_price=entry_price, risk_step=be_risk_step,
@@ -6059,7 +6082,7 @@ class SharkExchangeExecutor:
                                 bool(self._tp_sl_heal_lock.get(sym + suf))
                                 for suf in (
                                     "_failed_reclaim_done", "_stagnation_done", "_mid_lock",
-                                    "_btc_sweep_lock", "_full_trail", "_auto_be",
+                                    "_btc_sweep_pre", "_btc_sweep_lock", "_full_trail", "_auto_be",
                                     "_night_be", "_shock_be", "_cont_entry_sl",
                                 )
                             )

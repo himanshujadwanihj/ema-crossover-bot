@@ -2965,7 +2965,10 @@ async def main_loop():
 
                                     # Verify duplicate check before submitting order (bypassed if same-direction continuation trailing)
                                     if not is_same_dir_continuation and await executor.has_active_trade_on_exchange(session, sym, signal=sig):
-                                        dup_reason = f"Active trade or resting order already exists on Shark Exchange for {sym}. Single Order Margin Shield prevents duplicate overlapping positions."
+                                        if any((not a._last_positions_fetch_ok or not a._last_orders_fetch_ok) for a in executor.get_all_configured_accounts()):
+                                            dup_reason = f"Shark Exchange API verification failed for {sym} (fail-closed shield) — check API connectivity / IP whitelist."
+                                        else:
+                                            dup_reason = f"Active trade or resting order already exists on Shark Exchange for {sym}. Single Order Margin Shield prevents duplicate overlapping positions."
                                         logger.info(f"Skipping {sym} — {dup_reason}")
                                         await notify_signal_rejection(sym, sig, dup_reason, cand=cand)
                                         continue
