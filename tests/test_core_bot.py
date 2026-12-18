@@ -6569,8 +6569,29 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(float(ex.modify_stop_loss.call_args.args[3]), 99.10, places=2)
             self.assertIn("SOLUSDT_failed_reclaim_done", ex._tp_sl_heal_lock)
 
-            # 3. BTC 15M Sweep Shield starts at >= +0.75R (+0.40R / +0.60R stay open with breathing room)
-            for mark_px in (100.80, 101.20):
+            # 3. Normal trades keep breathing room without BTC sweep; during BTC 15M sweep/breakout,
+            #    < +0.40R stays open, >= +0.40R (+0.30%+ green) locks +0.12% CTC BE, +0.75R locks +0.35R, +0.90R locks +0.55R
+            df_brk_15m = pd.DataFrame({
+                "open": [44700.0] * 16, "high": [44845.0] * 16, "low": [44480.0] * 16,
+                "close": [44650.0] * 16, "volume": [1000.0] * 16, "ema_9": [44700.0] * 16, "ema_26": [44750.0] * 16,
+            }, index=pd.date_range("2026-12-18 02:30", periods=16, freq="15min", tz="UTC"))
+            df_brk_15m.iloc[-2, df_brk_15m.columns.get_loc("open")] = 44519.96
+            df_brk_15m.iloc[-2, df_brk_15m.columns.get_loc("low")] = 44517.17
+            df_brk_15m.iloc[-2, df_brk_15m.columns.get_loc("high")] = 44896.14
+            df_brk_15m.iloc[-2, df_brk_15m.columns.get_loc("close")] = 44816.09
+            old_pulse_sw = dict(mc._BTC_PULSE)
+            try:
+                mc.update_btc_pulse({"15M": df_brk_15m})
+                self.assertTrue(mc.get_btc_sweep_reversal_context()["sweep_up"])
+            finally:
+                mc._BTC_PULSE.clear()
+                mc._BTC_PULSE.update(old_pulse_sw)
+
+            for mark_px, ctx in (
+                (100.90, {"sweep_down": False, "sweep_up": False}),
+                (101.20, {"sweep_down": False, "sweep_up": False}),
+                (100.50, {"sweep_down": True, "sweep_up": False}),
+            ):
                 ex_hold = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
                 ex_hold.get_open_orders = AsyncMock(return_value=[
                     {"symbol": "ETHUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
@@ -6586,13 +6607,13 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
                 with patch("state.get_latest_symbol_state", return_value=st_hold), \
                      patch("state.update_latest_shark_state"), \
                      patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=mark_px)), \
-                     patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_down": True, "sweep_up": False}), \
+                     patch("market_cache.get_btc_sweep_reversal_context", return_value=ctx), \
                      patch("market_cache.is_commodity_symbol", return_value=False), \
                      patch("market_cache.is_stock_symbol", return_value=False):
                     await ex_hold.sync_and_manage_live_orders(MagicMock())
                 self.assertFalse(ex_hold.modify_stop_loss.called)
 
-            for mark_px, exp_sl in ((101.56, 100.70), (101.90, 101.10)):
+            for mark_px, exp_sl in ((100.90, 100.12), (101.56, 100.70), (101.90, 101.10)):
                 ex_sw = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
                 ex_sw.get_open_orders = AsyncMock(return_value=[
                     {"symbol": "ETHUSDT", "orderId": "sl1", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 98.0, "quantity": 1.0},
@@ -6614,6 +6635,30 @@ class TestOneRTrailingBugFixes(unittest.IsolatedAsyncioTestCase):
                     await ex_sw.sync_and_manage_live_orders(MagicMock())
                 self.assertTrue(ex_sw.modify_stop_loss.called)
                 self.assertAlmostEqual(float(ex_sw.modify_stop_loss.call_args.args[3]), exp_sl, places=2)
+
+            # DOGEUSDT SHORT peak +0.53R during BTC sweep_up locks +0.12% CTC BE even if mark dipped to 0.04560 (+0.44% green)
+            ex_doge = SharkExchangeExecutor("Main_Account", "key12345678", "sec12345678", "http://127.0.0.1")
+            ex_doge.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "DOGEUSDT", "orderId": "sl_d", "placeType": "POSITION", "type": "STOP_MARKET", "subType": "STOP_LOSS", "stopLossPrice": 0.0465, "quantity": 2871},
+                {"symbol": "DOGEUSDT", "orderId": "tp_d", "placeType": "POSITION", "type": "LIMIT", "side": "BUY", "price": 0.0445, "quantity": 2871},
+            ])
+            ex_doge.get_open_positions = AsyncMock(return_value=[
+                {"positionId": "p_doge", "symbol": "DOGEUSDT", "positionType": "SHORT", "entryPrice": "0.0458", "markPrice": "0.0456", "quantity": "2871"}
+            ])
+            ex_doge.sweep_expired_entry_orders = AsyncMock(return_value=None)
+            ex_doge.modify_stop_loss = AsyncMock(return_value=True)
+            ex_doge.send_alert = AsyncMock()
+            st_doge_sw = {"entry": 0.0458, "initial_sl": 0.0465, "cur_sl": 0.0465, "tp1": 0.0445, "direction": "SELL", "target_r": 1.8, "full_trail_mode": True, "full_trail_peak_r": 0.53}
+            mc.MARKET_CACHE["DOGEUSDT"] = {"price_precision": 4, "qty_precision": 0, "min_qty": 1.0, "min_notional": 5.0}
+            with patch("state.get_latest_symbol_state", return_value=st_doge_sw), \
+                 patch("state.update_latest_shark_state"), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.0456)), \
+                 patch("market_cache.get_btc_sweep_reversal_context", return_value={"sweep_down": False, "sweep_up": True}), \
+                 patch("market_cache.is_commodity_symbol", return_value=False), \
+                 patch("market_cache.is_stock_symbol", return_value=False):
+                await ex_doge.sync_and_manage_live_orders(MagicMock())
+            ex_doge.modify_stop_loss.assert_awaited_once()
+            self.assertAlmostEqual(float(ex_doge.modify_stop_loss.call_args.args[3]), 0.0457, places=4)
 
             # 4. Silent exchange auto-cancel detector marks CANCELLED_EXCHANGE and clears slot
             import time
@@ -8814,6 +8859,54 @@ class TestRetestGuardAndTpDedup(unittest.IsolatedAsyncioTestCase):
             self.assertIn("200", client_map)
             self.assertIn("System Health:</b> ✅ API, Orders, SL &amp; TP All Healthy", client_map["200"])
             self.assertIn("1 SL + 1 TP Live (Qty Match)", client_map["200"])
+
+            # 5. execute_signal_trade distinguishes API verification failure from duplicate order shield
+            ex_api_chk = SharkExchangeExecutor("Main_Account", "key_main_123456", "sec_main_123456", "http://127.0.0.1")
+            ex_api_chk.enabled = True
+            ex_api_chk.send_alert = AsyncMock()
+            ex_api_chk.get_open_position = AsyncMock(return_value=None)
+            ex_api_chk.get_open_orders = AsyncMock(side_effect=lambda *_a, **_kw: (setattr(ex_api_chk, "_last_orders_fetch_ok", False) or []))
+            async def _ok_pos_then_fail(_s):
+                ex_api_chk._last_positions_fetch_ok = True
+                return []
+            ex_api_chk.get_open_positions = AsyncMock(side_effect=_ok_pos_then_fail)
+            with patch("executor.refresh_shark_supported_contracts", AsyncMock()), \
+                 patch("executor.is_unsupported_shark_contract", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_weekend_trading_blocked", return_value=False), \
+                 patch("config.is_pre_night_purge_window", return_value=False), \
+                 patch("state.is_trading_paused", return_value=(False, 0, "")):
+                res_api_fail = await ex_api_chk.execute_signal_trade(MagicMock(), "NATGAS/USDT", "SELL", 3.151, 3.19, 3.09, 3.09)
+            self.assertEqual(res_api_fail["status"], "skipped")
+            self.assertIn("API verification failed", res_api_fail["reason"])
+
+            # 6. SAAS_WEB_ONLY suppresses admin Telegram BOT WORKER ERROR alerts and target_accounts scopes sync
+            ex_web = SharkExchangeExecutor("Shark Main", "key_web_12345678", "sec_web_12345678", "http://127.0.0.1")
+            ex_web.send_alert = AsyncMock()
+            ex_web._audit = MagicMock()
+            with patch.dict(os.environ, {"SAAS_WEB_ONLY": "true"}):
+                await ex_web._alert_critical_worker_error("api_blind_test", "Shark API Blindness Watchdog", RuntimeError("403"))
+            ex_web.send_alert.assert_not_awaited()
+            ex_web._audit.assert_called_once()
+
+            ex_m = MultiAccountExecutor()
+            acc_a = MagicMock()
+            acc_a.is_configured.return_value = True
+            acc_a._was_idle = False
+            acc_a.user_id = None
+            acc_a.account_id = None
+            acc_a.sync_and_manage_live_orders = AsyncMock()
+            acc_b = MagicMock()
+            acc_b.is_configured.return_value = True
+            acc_b._was_idle = False
+            acc_b.user_id = 9
+            acc_b.account_id = 3
+            acc_b.sync_and_manage_live_orders = AsyncMock()
+            ex_m.accounts = [acc_a, acc_b]
+            with patch.object(ex_m, "_configure_manual_close_monitors"):
+                await ex_m.sync_and_manage_live_orders(MagicMock(), target_accounts=[acc_b])
+            acc_a.sync_and_manage_live_orders.assert_not_awaited()
+            acc_b.sync_and_manage_live_orders.assert_awaited_once()
         finally:
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)

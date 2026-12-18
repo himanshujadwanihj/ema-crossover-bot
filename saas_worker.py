@@ -106,7 +106,7 @@ class SignalFanoutWorker:
                     )
                 ]
                 if shield_accs:
-                    await executor.sync_and_manage_live_orders(session)
+                    await executor.sync_and_manage_live_orders(session, target_accounts=shield_accs)
                     self._shield_cycles += 1
             except asyncio.CancelledError:
                 break

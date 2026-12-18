@@ -235,6 +235,9 @@ def update_btc_pulse(tf_data: dict) -> None:
             sw_hist = df_15m.iloc[-14:-2]
             sw_low_12 = float(sw_hist["low"].astype(float).min())
             sw_high_12 = float(sw_hist["high"].astype(float).max())
+            sw_hist_6 = df_15m.iloc[-8:-2]
+            sw_low_6 = float(sw_hist_6["low"].astype(float).min())
+            sw_high_6 = float(sw_hist_6["high"].astype(float).max())
             for bar_idx in (-2, -1):
                 b = df_15m.iloc[bar_idx]
                 b_o = float(b["open"])
@@ -244,9 +247,20 @@ def update_btc_pulse(tf_data: dict) -> None:
                 b_rng = max(b_h - b_l, 1e-9)
                 low_wick_r = (b_c - b_l) / b_rng
                 high_wick_r = (b_h - b_c) / b_rng
-                if b_l < sw_low_12 and b_c >= sw_low_12 * 0.9995 and low_wick_r >= 0.40 and (b_c >= b_o or low_wick_r >= 0.55):
+                wick_sw_up = (
+                    (b_l < sw_low_12 and b_c >= sw_low_12 * 0.9995 and low_wick_r >= 0.40 and (b_c >= b_o or low_wick_r >= 0.55))
+                    or (b_l < sw_low_6 and b_c >= sw_low_6 * 0.9995 and low_wick_r >= 0.45 and b_c > b_o)
+                )
+                imp_brk_up = bool(b_o > 0 and ((b_c - b_o) / b_o) >= 0.0055 and b_h > sw_high_6 and low_wick_r >= 0.65)
+                if wick_sw_up or imp_brk_up:
                     sweep_rev_up = True
-                if b_h > sw_high_12 and b_c <= sw_high_12 * 1.0005 and high_wick_r >= 0.40 and (b_c <= b_o or high_wick_r >= 0.55):
+
+                wick_sw_dn = (
+                    (b_h > sw_high_12 and b_c <= sw_high_12 * 1.0005 and high_wick_r >= 0.40 and (b_c <= b_o or high_wick_r >= 0.55))
+                    or (b_h > sw_high_6 and b_c <= sw_high_6 * 1.0005 and high_wick_r >= 0.45 and b_c < b_o)
+                )
+                imp_brk_dn = bool(b_o > 0 and ((b_o - b_c) / b_o) >= 0.0055 and b_l < sw_low_6 and high_wick_r >= 0.65)
+                if wick_sw_dn or imp_brk_dn:
                     sweep_rev_down = True
 
         _BTC_PULSE = {
