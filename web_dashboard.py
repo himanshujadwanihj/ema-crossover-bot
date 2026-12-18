@@ -314,120 +314,122 @@ def calibrate_account_ledger(
     cashflow_coverage_evidence_ref: str = "",
 ) -> dict:
     """Record only dated capital/cash-flow facts backed by a stored supporting file."""
-    ledger = _load_accounting_ledger()
-    accounts_map = ledger.setdefault("accounts", {})
-    rec = accounts_map.get(ledger_acc_id)
-    if not isinstance(rec, dict):
-        rec = {
-            "initial_capital_inr": None,
-            "cashflow_events": [],
-            "closed_trades": {},
+    with _ledger_file_lock:
+        ledger = _load_accounting_ledger()
+        accounts_map = ledger.setdefault("accounts", {})
+        rec = accounts_map.get(ledger_acc_id)
+        if not isinstance(rec, dict):
+            rec = {
+                "initial_capital_inr": None,
+                "cashflow_events": [],
+                "closed_trades": {},
+            }
+            accounts_map[ledger_acc_id] = rec
+
+        if initial_capital_inr is not None and str(initial_capital_inr).strip() != "":
+            init_val = float(initial_capital_inr)
+            if init_val <= 0:
+                raise ValueError("Initial base capital must be greater than 0.")
+            ref, digest = _validated_evidence_reference(evidence_ref)
+            capital_date = str(initial_capital_date or "").strip()
+            try:
+                datetime.fromisoformat(capital_date)
+            except ValueError as e:
+                raise ValueError("Documented initial capital date is required (YYYY-MM-DD).") from e
+            rec["initial_capital_inr"] = round(init_val, 2)
+            if str(ledger_acc_id) == "1" and capital_date[:10] != BOT_LIVE_START_IST.date().isoformat():
+                raise ValueError("Main account initial capital date must match the user-confirmed live/funding baseline of 2026-11-14.")
+            rec["initial_capital_date"] = capital_date[:10]
+            rec["initial_capital_evidence_ref"] = ref
+            rec["initial_capital_evidence_sha256"] = digest
+            _register_private_evidence(ref, digest, "initial capital evidence", f"Starting capital of INR {init_val:.2f} as of {capital_date[:10]}")
+
+        today_str = (withdrawal_date or "").strip()
+        if bank_withdrawn_inr is not None and str(bank_withdrawn_inr).strip() != "":
+            raise ValueError("Do not set an unsupported withdrawal total. Add each evidence-backed cash-flow event separately.")
+        event_amount = add_withdrawal_inr
+        if event_amount is not None and str(event_amount).strip() != "":
+            amount = round(float(event_amount), 2)
+            kind = str(event_kind or "").strip().upper()
+            if amount <= 0:
+                raise ValueError("Cash-flow amount must be greater than 0.")
+            if kind not in ("BANK_WITHDRAWAL", "EXTERNAL_DEPOSIT"):
+                raise ValueError("Event type must be BANK_WITHDRAWAL or EXTERNAL_DEPOSIT.")
+            try:
+                event_dt = datetime.fromisoformat(today_str)
+            except ValueError as e:
+                raise ValueError("Actual cash-flow transaction date/time is required.") from e
+            timestamp_precision_verified = "T" in today_str
+            if event_dt.tzinfo is None:
+                event_dt = event_dt.replace(tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+            event_time_utc = event_dt.astimezone(timezone.utc).isoformat()
+            ref, digest = _validated_evidence_reference(evidence_ref)
+            event_id = str(event_id or "").strip()
+            if not event_id:
+                raise ValueError("A bank/exchange transaction ID is required for each dated cash-flow event.")
+            events = rec.setdefault("cashflow_events", [])
+            if any(str(e.get("event_id")) == event_id for e in events if isinstance(e, dict)):
+                raise ValueError("This transaction ID is already in the ledger.")
+            events.append({
+                "event_id": event_id,
+                "kind": kind,
+                "date": event_time_utc,
+                "timestamp_precision_verified": timestamp_precision_verified,
+                "amount_inr": amount,
+                "note": (withdrawal_note or "").strip(),
+                "evidence_ref": ref,
+                "evidence_sha256": digest,
+                "evidence_verified": True,
+            })
+            _register_private_evidence(ref, digest, f"{kind.lower()} evidence", f"{kind} event {event_id} dated {today_str[:10]} for INR {amount:.2f}")
+
+        if cashflow_coverage_verified:
+            ref, digest = _validated_evidence_reference(cashflow_coverage_evidence_ref)
+            rec["cashflow_coverage_verified"] = True
+            rec["cashflow_coverage_evidence_ref"] = ref
+            rec["cashflow_coverage_evidence_sha256"] = digest
+            _register_private_evidence(ref, digest, "cash-flow coverage evidence", f"Complete cash-flow coverage assertion for account {ledger_acc_id}")
+
+        rec.pop("pending_cashflow_candidate", None)
+        rec.pop("unrecorded_cashflow_notice", None)
+        if not _save_accounting_ledger(ledger):
+            raise OSError("Could not save the evidence-backed ledger; no update was confirmed.")
+        _last_real_stats_cache.clear()
+        _worker_proxy_cache.clear()
+        return {
+            "ledger_acc_id": ledger_acc_id,
+            "initial_capital_inr": rec.get("initial_capital_inr"),
+            "cashflow_events": list(rec.get("cashflow_events", []))[-30:][::-1],
+            "cashflow_coverage_verified": bool(rec.get("cashflow_coverage_verified")),
         }
-        accounts_map[ledger_acc_id] = rec
-
-    if initial_capital_inr is not None and str(initial_capital_inr).strip() != "":
-        init_val = float(initial_capital_inr)
-        if init_val <= 0:
-            raise ValueError("Initial base capital must be greater than 0.")
-        ref, digest = _validated_evidence_reference(evidence_ref)
-        capital_date = str(initial_capital_date or "").strip()
-        try:
-            datetime.fromisoformat(capital_date)
-        except ValueError as e:
-            raise ValueError("Documented initial capital date is required (YYYY-MM-DD).") from e
-        rec["initial_capital_inr"] = round(init_val, 2)
-        if str(ledger_acc_id) == "1" and capital_date[:10] != BOT_LIVE_START_IST.date().isoformat():
-            raise ValueError("Main account initial capital date must match the user-confirmed live/funding baseline of 2026-11-14.")
-        rec["initial_capital_date"] = capital_date[:10]
-        rec["initial_capital_evidence_ref"] = ref
-        rec["initial_capital_evidence_sha256"] = digest
-        _register_private_evidence(ref, digest, "initial capital evidence", f"Starting capital of INR {init_val:.2f} as of {capital_date[:10]}")
-
-    today_str = (withdrawal_date or "").strip()
-    if bank_withdrawn_inr is not None and str(bank_withdrawn_inr).strip() != "":
-        raise ValueError("Do not set an unsupported withdrawal total. Add each evidence-backed cash-flow event separately.")
-    event_amount = add_withdrawal_inr
-    if event_amount is not None and str(event_amount).strip() != "":
-        amount = round(float(event_amount), 2)
-        kind = str(event_kind or "").strip().upper()
-        if amount <= 0:
-            raise ValueError("Cash-flow amount must be greater than 0.")
-        if kind not in ("BANK_WITHDRAWAL", "EXTERNAL_DEPOSIT"):
-            raise ValueError("Event type must be BANK_WITHDRAWAL or EXTERNAL_DEPOSIT.")
-        try:
-            event_dt = datetime.fromisoformat(today_str)
-        except ValueError as e:
-            raise ValueError("Actual cash-flow transaction date/time is required.") from e
-        timestamp_precision_verified = "T" in today_str
-        if event_dt.tzinfo is None:
-            event_dt = event_dt.replace(tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
-        event_time_utc = event_dt.astimezone(timezone.utc).isoformat()
-        ref, digest = _validated_evidence_reference(evidence_ref)
-        event_id = str(event_id or "").strip()
-        if not event_id:
-            raise ValueError("A bank/exchange transaction ID is required for each dated cash-flow event.")
-        events = rec.setdefault("cashflow_events", [])
-        if any(str(e.get("event_id")) == event_id for e in events if isinstance(e, dict)):
-            raise ValueError("This transaction ID is already in the ledger.")
-        events.append({
-            "event_id": event_id,
-            "kind": kind,
-            "date": event_time_utc,
-            "timestamp_precision_verified": timestamp_precision_verified,
-            "amount_inr": amount,
-            "note": (withdrawal_note or "").strip(),
-            "evidence_ref": ref,
-            "evidence_sha256": digest,
-            "evidence_verified": True,
-        })
-        _register_private_evidence(ref, digest, f"{kind.lower()} evidence", f"{kind} event {event_id} dated {today_str[:10]} for INR {amount:.2f}")
-
-    if cashflow_coverage_verified:
-        ref, digest = _validated_evidence_reference(cashflow_coverage_evidence_ref)
-        rec["cashflow_coverage_verified"] = True
-        rec["cashflow_coverage_evidence_ref"] = ref
-        rec["cashflow_coverage_evidence_sha256"] = digest
-        _register_private_evidence(ref, digest, "cash-flow coverage evidence", f"Complete cash-flow coverage assertion for account {ledger_acc_id}")
-
-    rec.pop("pending_cashflow_candidate", None)
-    rec.pop("unrecorded_cashflow_notice", None)
-    if not _save_accounting_ledger(ledger):
-        raise OSError("Could not save the evidence-backed ledger; no update was confirmed.")
-    _last_real_stats_cache.clear()
-    _worker_proxy_cache.clear()
-    return {
-        "ledger_acc_id": ledger_acc_id,
-        "initial_capital_inr": rec.get("initial_capital_inr"),
-        "cashflow_events": list(rec.get("cashflow_events", []))[-30:][::-1],
-        "cashflow_coverage_verified": bool(rec.get("cashflow_coverage_verified")),
-    }
 
 
 def get_all_ledger_summaries() -> dict:
     """Returns compact per-account ledger and bank withdrawal summaries from LEDGER_FILE."""
-    ledger = _load_accounting_ledger()
-    out = {}
-    for acc_k, rec in (ledger.get("accounts") or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        raw_events = [e for e in (rec.get("cashflow_events") or []) if isinstance(e, dict)]
-        events = [e for e in raw_events if e.get("evidence_verified") is True and _event_evidence_matches(e)]
-        coverage = bool(
-            rec.get("cashflow_coverage_verified")
-            and _evidence_still_matches(rec, "initial_capital_evidence_ref", "initial_capital_evidence_sha256")
-            and _evidence_still_matches(rec, "cashflow_coverage_evidence_ref", "cashflow_coverage_evidence_sha256")
-            and len(events) == len(raw_events)
-        )
-        out[str(acc_k)] = {
-            "initial_capital_inr": rec.get("initial_capital_inr") if _evidence_still_matches(rec, "initial_capital_evidence_ref", "initial_capital_evidence_sha256") else None,
-            "bank_withdrawn_inr": round(sum(float(e.get("amount_inr") or 0.0) for e in events if e.get("kind") == "BANK_WITHDRAWAL"), 2) if coverage else None,
-            "external_deposits_inr": round(sum(float(e.get("amount_inr") or 0.0) for e in events if e.get("kind") == "EXTERNAL_DEPOSIT"), 2) if coverage else None,
-            "cashflow_coverage_verified": coverage,
-            "cashflow_events": events[-30:][::-1] if coverage else [],
-            "archived_tx_summary": dict(rec.get("archived_tx_summary") or {}),
-            "unrecorded_cashflow_notice": rec.get("unrecorded_cashflow_notice"),
-        }
-    return out
+    with _ledger_file_lock:
+        ledger = _load_accounting_ledger()
+        out = {}
+        for acc_k, rec in (ledger.get("accounts") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            raw_events = [e for e in (rec.get("cashflow_events") or []) if isinstance(e, dict)]
+            events = [e for e in raw_events if e.get("evidence_verified") is True and _event_evidence_matches(e)]
+            coverage = bool(
+                rec.get("cashflow_coverage_verified")
+                and _evidence_still_matches(rec, "initial_capital_evidence_ref", "initial_capital_evidence_sha256")
+                and _evidence_still_matches(rec, "cashflow_coverage_evidence_ref", "cashflow_coverage_evidence_sha256")
+                and len(events) == len(raw_events)
+            )
+            out[str(acc_k)] = {
+                "initial_capital_inr": rec.get("initial_capital_inr") if _evidence_still_matches(rec, "initial_capital_evidence_ref", "initial_capital_evidence_sha256") else None,
+                "bank_withdrawn_inr": round(sum(float(e.get("amount_inr") or 0.0) for e in events if e.get("kind") == "BANK_WITHDRAWAL"), 2) if coverage else None,
+                "external_deposits_inr": round(sum(float(e.get("amount_inr") or 0.0) for e in events if e.get("kind") == "EXTERNAL_DEPOSIT"), 2) if coverage else None,
+                "cashflow_coverage_verified": coverage,
+                "cashflow_events": events[-30:][::-1] if coverage else [],
+                "archived_tx_summary": dict(rec.get("archived_tx_summary") or {}),
+                "unrecorded_cashflow_notice": rec.get("unrecorded_cashflow_notice"),
+            }
+        return out
 
 
 def _parse_exchange_timestamp(value: object):
@@ -703,7 +705,7 @@ def _reconcile_shark_account_state(
     be_fric = sum(float(t.get("pnl_inr") or 0.0) for t in all_trades if "WIN" not in str(t.get("status", "")) and "LOSS" not in str(t.get("status", "")))
     decisive = wins + losses
     win_rate = (wins / decisive * 100.0) if decisive else 0.0
-    profit_factor = round(g_wins / g_losses, 2) if g_losses else (None if not g_wins else None)
+    profit_factor = round(g_wins / g_losses, 2) if g_losses else None
     realized_trade_pnl = round(g_wins - g_losses + be_fric, 2)
 
     live_equity = (
@@ -997,17 +999,20 @@ async def _fetch_paginated_shark_history_async(
 
 async def _fetch_transaction_history_with_catchup_async(target_acc, session, seen_tx_ids: set = None) -> tuple:
     """Fetches /v1/user-data/transaction-history and steps backward via endTimestamp (+1ms overlap) if >100 unseen rows occurred."""
-    st_tx, raw_tx = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
+    st_tx, raw_resp = await target_acc.shark_get(session, "/v1/user-data/transaction-history")
+    raw_tx = raw_resp.get("data") if isinstance(raw_resp, dict) else raw_resp
     if st_tx != 200 or not isinstance(raw_tx, list):
         return st_tx, []
     combined = list(raw_tx)
     seen_local = {_tx_dedup_id(tx) for tx in combined if isinstance(tx, dict)}
     prior_seen = seen_tx_ids or set()
     acc_cache_k = str(getattr(target_acc, "account_id", None) or getattr(target_acc, "name", "primary"))
+    retry_until = _tx_pagination_cache.get(acc_cache_k, 0.0)
+    catchup_ready = (time.monotonic() >= float(retry_until)) if isinstance(retry_until, (int, float)) else bool(retry_until)
     if (
         prior_seen
         and len(raw_tx) >= 95
-        and _tx_pagination_cache.get(acc_cache_k, True)
+        and catchup_ready
         and not any(_tx_dedup_id(tx) in prior_seen for tx in raw_tx if isinstance(tx, dict))
     ):
         cursor_rows = raw_tx
@@ -1043,7 +1048,7 @@ async def _fetch_transaction_history_with_catchup_async(target_acc, session, see
                 break
             cursor_rows = p_rows
         if not got_older:
-            _tx_pagination_cache[acc_cache_k] = False
+            _tx_pagination_cache[acc_cache_k] = time.monotonic() + 300.0
     return st_tx, combined
 
 
@@ -1182,8 +1187,15 @@ async def sync_account_ledger_once_async(target_acc, session, executor_ref, poll
         formatted_closed = []
         if poll_closed or has_unseen_realized or not rec_pre.get("closed_trades"):
             st_cl, closed_raw = await _fetch_closed_positions_with_pagination_async(target_acc, session)
-            formatted_closed, _, _ = _format_closed_trades_from_raw(
+            formatted_closed, _, skipped_missing = _format_closed_trades_from_raw(
                 target_acc, st_cl, closed_raw, executor_ref.usd_inr_rate
+            )
+            cache_acc_key = f"{getattr(target_acc, 'user_id', 'env')}_{getattr(target_acc, 'account_id', '0')}_{getattr(target_acc, 'name', 'primary')}"
+            _closed_history_coverage[ledger_acc_id] = bool(
+                _closed_history_coverage.get(cache_acc_key, False)
+                and skipped_missing == 0
+                and len(formatted_closed) == len(closed_raw)
+                and all(_parse_exchange_timestamp(t.get("closed_at")) is not None for t in formatted_closed)
             )
 
         return _reconcile_shark_account_state(
@@ -1206,9 +1218,12 @@ async def sync_all_ledgers_background_once(session, poll_closed: bool = True) ->
     if not executor.is_configured():
         return []
     is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+    now_m_ls = time.monotonic()
     accs = [
         a for a in executor.accounts
-        if a.is_configured() and (not is_saas_web or getattr(a, "user_id", None) is not None or getattr(a, "account_id", None) is not None)
+        if a.is_configured()
+        and float(getattr(a, "_ip_whitelist_blocked_until", 0.0) or 0.0) <= now_m_ls
+        and (not is_saas_web or getattr(a, "user_id", None) is not None or getattr(a, "account_id", None) is not None)
     ]
     if not accs:
         return []
@@ -1269,8 +1284,31 @@ async def _fetch_closed_positions_with_pagination_async(target_acc, session) -> 
         # and the returned rows cover that total; a short page is not proof.
         complete = total_count is not None and len(combined) >= int(total_count)
     elif isinstance(closed_raw, list):
-        combined = list(closed_raw)
-        complete = False
+        combined = []
+        seen_ids = set()
+        for row in closed_raw:
+            if not isinstance(row, dict):
+                continue
+            ks = _closed_raw_identity_keys(row)
+            if not any(k in seen_ids for k in ks):
+                seen_ids.update(ks)
+                combined.append(row)
+        if len(closed_raw) >= 95:
+            now_ms = int(time.time() * 1000)
+            st_pg, hist_rows, hist_total = await _fetch_paginated_shark_history_async(
+                target_acc, session, "/v1/positions/CLOSED", start_ms, now_ms, extra_params={"pageSize": "100"}, max_pages=40
+            )
+            if st_pg == 200 and hist_rows:
+                for row in hist_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ks = _closed_raw_identity_keys(row)
+                    if not any(k in seen_ids for k in ks):
+                        seen_ids.update(ks)
+                        combined.append(row)
+            complete = hist_total is not None and len(combined) >= int(hist_total)
+        else:
+            complete = False
     else:
         combined = []
         complete = False
@@ -1885,9 +1923,9 @@ async def api_live_stats_handler(request: web.Request) -> web.Response:
     referer = str(request.headers.get("Referer") or "").lower()
     isolated = isolated_q or any(k in referer for k in ("/anuj", "/client", "/portfolio", "client_dashboard"))
 
-    # Require admin (or matching isolated account owner) authentication whenever requesting any specific ?account=
+    # Require admin (or matching isolated account owner) authentication whenever requesting any specific ?account= or ?isolated= view
     is_admin_or_bearer = False
-    if account_param:
+    if account_param or isolated:
         admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
         auth_hdr = (request.headers.get("Authorization") or "").strip()
         if admin_secret and auth_hdr.startswith("Bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret):

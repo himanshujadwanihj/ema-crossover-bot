@@ -1563,7 +1563,8 @@ async def evaluate_auto_trade_eligibility(session, c: dict) -> tuple[bool, str]:
         ai_score=quality_score, allow_ai_override=True,
     )
     is_retest = c.get("is_retest", False) or "retest" in str(c.get("cross_type", "")).lower()
-    is_commodity_sym = any(x in sym_clean for x in ["XAU", "GOLD", "XAUT", "XAG", "CL", "OIL", "NATGAS"])
+    from market_cache import is_commodity_symbol
+    is_commodity_sym = is_commodity_symbol(sym)
     is_strict_2star = (stars < 3 and is_2star_bull_long)
 
     if not rsi_ok:

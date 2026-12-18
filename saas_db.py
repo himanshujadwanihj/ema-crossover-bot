@@ -377,16 +377,23 @@ class SaaSStore:
                     self._entitlement_cache[uid] = (now_m + 10.0, ent)
 
             if a_ids:
-                ph_a = ",".join("?" for _ in a_ids)
-                t_rows = conn.execute(
-                    f"SELECT * FROM user_trade_states WHERE account_id IN ({ph_a}) AND status IN ('resting', 'open') ORDER BY id ASC",
-                    a_ids,
-                ).fetchall()
-                for aid in a_ids:
-                    self._preloaded_active_accounts[aid] = now_m + 5.0
-                for tr in t_rows:
-                    td = dict(tr)
-                    self._active_trade_cache[(int(td["account_id"]), str(td["symbol"]).upper())] = (now_m + 5.0, td)
+                queued_aids = {
+                    int(uq_kw["account_id"])
+                    for _, uq_kw in self._queued_trade_upserts
+                    if isinstance(uq_kw, dict) and uq_kw.get("account_id") is not None
+                }
+                load_aids = [aid for aid in a_ids if aid not in queued_aids]
+                if load_aids:
+                    ph_a = ",".join("?" for _ in load_aids)
+                    t_rows = conn.execute(
+                        f"SELECT * FROM user_trade_states WHERE account_id IN ({ph_a}) AND status IN ('resting', 'open') ORDER BY id ASC",
+                        load_aids,
+                    ).fetchall()
+                    for aid in load_aids:
+                        self._preloaded_active_accounts[aid] = now_m + 5.0
+                    for tr in t_rows:
+                        td = dict(tr)
+                        self._active_trade_cache[(int(td["account_id"]), str(td["symbol"]).upper())] = (now_m + 5.0, td)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -1263,6 +1270,13 @@ class SaaSStore:
                     resolved_auto_close = True if prev_ac is None else bool(prev_ac)
                 else:
                     resolved_auto_close = bool(auto_close_opposite_flips)
+                unique_upd_label = label.strip() or "Shark Main"
+                dup_upd = conn.execute(
+                    "SELECT id FROM exchange_accounts WHERE LOWER(label) = LOWER(?) AND user_id != ? AND id != ? LIMIT 1",
+                    (unique_upd_label, int(user_id), int(account_id)),
+                ).fetchone()
+                if dup_upd:
+                    unique_upd_label = f"{unique_upd_label} (#{int(user_id)})"
                 conn.execute(
                     """
                     UPDATE exchange_accounts
@@ -1272,7 +1286,7 @@ class SaaSStore:
                     WHERE id = ? AND user_id = ?
                     """,
                     (
-                        label.strip() or "Shark Main",
+                        unique_upd_label,
                         norm_exchange,
                         enc_key,
                         enc_sec,
@@ -1672,7 +1686,8 @@ class SaaSStore:
         _now_ts: Optional[str] = None,
     ) -> None:
         now = _now_ts or _utc_now_iso()
-        sym = str(symbol).upper()
+        from config import to_shark_symbol
+        sym = to_shark_symbol(symbol) or str(symbol).upper()
         ft_mode_i = -1 if full_trail_mode is None else (1 if full_trail_mode else 0)
         ft_arm_i = -1 if full_trail_armed is None else (1 if full_trail_armed else 0)
         cont_tr_i = 1 if continuation_trailed else 0
@@ -1887,8 +1902,9 @@ class SaaSStore:
 
     def get_active_trade_state(self, account_id: int, symbol: str) -> Optional[Dict[str, Any]]:
         import time as _t
+        from config import to_shark_symbol
         aid = int(account_id)
-        sym = str(symbol).upper()
+        sym = to_shark_symbol(symbol) or str(symbol).upper()
         cache_key = (aid, sym)
         now_m = _t.monotonic()
         with self._lock:

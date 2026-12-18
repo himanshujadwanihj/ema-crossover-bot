@@ -10,6 +10,7 @@ Falls back to local file if /data not available.
 import json
 import os
 import logging
+import threading
 from datetime import datetime, timezone, timedelta
 from config import clean_contract_symbol, to_shark_symbol
 
@@ -25,49 +26,68 @@ logger.info(f"State file: {STATE_FILE}")
 
 
 _state_cache = None
+_STATE_LOCK = threading.RLock()
+
+
+def _normalize_utc_dt(ts_str: str) -> datetime:
+    dt = datetime.fromisoformat(str(ts_str).strip().replace("Z", "+00:00"))
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
 def _load() -> dict:
     global _state_cache
-    if _state_cache is not None:
-        return _state_cache
+    with _STATE_LOCK:
+        if _state_cache is not None:
+            return _state_cache
 
-    data = {}
-    try:
-        if os.path.exists(STATE_FILE):
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-    except Exception as e:
-        logger.warning(f"Could not load state file {STATE_FILE}: {e}")
-
-    # Seed fallback: Merge local seed into persistent /data if persistent has fewer entries
-    if STATE_FILE != "signal_state_v3.json" and os.path.exists("signal_state_v3.json"):
+        data = {}
+        file_exists = os.path.exists(STATE_FILE)
         try:
-            with open("signal_state_v3.json", "r", encoding="utf-8") as f:
-                seed = json.load(f)
-            if len(seed) > len(data):
-                seed.update(data)
-                data = seed
-                _save(data)
-        except Exception:
-            pass
+            if file_exists:
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    loaded_obj = json.load(f)
+                    if isinstance(loaded_obj, dict):
+                        data = loaded_obj
+        except Exception as e:
+            logger.warning(f"Could not load state file {STATE_FILE}: {e}")
 
-    _state_cache = data
-    return _state_cache
+        # Seed fallback only on initial bootstrap (missing/empty persistent state)
+        if STATE_FILE != "signal_state_v3.json" and (not file_exists or not data) and os.path.exists("signal_state_v3.json"):
+            try:
+                with open("signal_state_v3.json", "r", encoding="utf-8") as f:
+                    seed = json.load(f)
+                if isinstance(seed, dict) and seed:
+                    seed.update(data)
+                    data = seed
+                    _save(data)
+            except Exception:
+                pass
+
+        _state_cache = data
+        return _state_cache
 
 
 def _save(state: dict = None) -> None:
     global _state_cache
-    if state is not None:
-        _state_cache = state
-    if _state_cache is None:
-        return
-    try:
-        os.makedirs(os.path.dirname(STATE_FILE) if os.path.dirname(STATE_FILE) else ".", exist_ok=True)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(_state_cache, f, indent=2)
-    except Exception as e:
-        logger.warning(f"Could not save state file: {e}")
+    with _STATE_LOCK:
+        if state is not None:
+            _state_cache = state
+        if _state_cache is None:
+            return
+        parent_dir = os.path.dirname(STATE_FILE) if os.path.dirname(STATE_FILE) else "."
+        tmp_path = f"{STATE_FILE}.tmp.{os.getpid()}"
+        try:
+            os.makedirs(parent_dir, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(_state_cache, f, indent=2)
+            os.replace(tmp_path, STATE_FILE)
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            logger.warning(f"Could not save state file: {e}")
 
 
 def _make_key(symbol: str, tf: str, signal: str, candle_ts: str) -> str:
@@ -81,7 +101,7 @@ def is_coin_on_cooldown(symbol: str, tf: str = None, max_hours: float = 0.25) ->
     if not last_sent_str:
         return False
     try:
-        last_sent = datetime.fromisoformat(last_sent_str)
+        last_sent = _normalize_utc_dt(last_sent_str)
         if (datetime.now(timezone.utc) - last_sent) < timedelta(hours=max_hours):
             return True
     except Exception:
@@ -300,8 +320,12 @@ def is_already_sent(symbol: str, tf: str, signal: str, candle_ts: str) -> bool:
                 k_signal = parts[2]
                 k_ts = parts[3].strip()
                 if k_signal == signal:
-                    # Check exact timestamp match or sub-string match (handling ISO formatting variations)
-                    if k_ts == target_ts_clean or target_ts_clean.startswith(k_ts[:16]) or k_ts.startswith(target_ts_clean[:16]):
+                    # Check exact timestamp match or non-empty ISO prefix match
+                    if k_ts == target_ts_clean or (
+                        target_ts_clean
+                        and k_ts
+                        and (target_ts_clean.startswith(k_ts[:16]) or k_ts.startswith(target_ts_clean[:16]))
+                    ):
                         return True
     return False
 
@@ -493,7 +517,7 @@ def update_trade_progress(key: str, tp1_hit: bool = None, tp2_hit: bool = None, 
         # Fallback: key might be using normalized symbol or variation
         parts = key.split("|")
         sym_raw = parts[0]
-        for k in state.keys():
+        for k in reversed(list(state.keys())):
             k_parts = k.split("|")
             if len(k_parts) >= 3 and (to_shark_symbol(k_parts[0]) == to_shark_symbol(sym_raw) or clean_contract_symbol(k_parts[0]) == clean_contract_symbol(sym_raw)):
                 target_key = k
@@ -620,7 +644,7 @@ def is_global_radar_on_cooldown(cooldown_minutes: float = 10.0) -> bool:
     if not last_sent_str:
         return False
     try:
-        last_sent = datetime.fromisoformat(last_sent_str)
+        last_sent = _normalize_utc_dt(last_sent_str)
         if (datetime.now(timezone.utc) - last_sent) < timedelta(minutes=cooldown_minutes):
             return True
     except Exception:
@@ -641,7 +665,7 @@ def is_radar_on_cooldown(symbol: str, cooldown_hours: float = 4.0) -> bool:
     if not last_sent_str:
         return False
     try:
-        last_sent = datetime.fromisoformat(last_sent_str)
+        last_sent = _normalize_utc_dt(last_sent_str)
         if (datetime.now(timezone.utc) - last_sent) < timedelta(hours=cooldown_hours):
             return True
     except Exception:

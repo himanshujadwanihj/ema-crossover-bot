@@ -9171,5 +9171,123 @@ class TestPhase2ModularRefactor(unittest.IsolatedAsyncioTestCase):
             mc._BTC_PULSE.update(old_pulse)
 
 
+class TestFreshAuditFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_audit_security_fetcher_config_state_and_saas_fixes(self):
+        import os
+        import tempfile
+        import time as _t
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiohttp.test_utils import make_mocked_request
+        import numpy as np
+        import pandas as pd
+
+        import config as cfg
+        import fetcher as ft
+        import indicators as ind
+        import state as st
+        import telegram_bot as tb
+        import web_dashboard as wd
+        import saas_routes as sr
+        from saas_db import SaaSStore
+        from executor import SharkExchangeExecutor
+
+        # 1. Config "CL" / CRCL / trailing-B collision fixes
+        self.assertFalse(cfg.is_allowed_trading_asset("CRCL/USDT"))
+        self.assertFalse(cfg.is_allowed_trading_asset("CRCLB/USDT"))
+        self.assertTrue(cfg.is_allowed_trading_asset("CL/USDT"))
+        self.assertEqual(cfg.to_shark_symbol("BABBUSDT"), "BABUSDT")
+        with patch("config._is_sat_or_sun_utc_or_ist", return_value=True):
+            self.assertFalse(cfg.is_weekend_analysis_blocked("CLV/USDT"))
+            self.assertTrue(cfg.is_weekend_analysis_blocked("CL/USDT"))
+
+        # 2. Fetcher NaN taker_buy_vol fallback & 1H vs 15M microstructure cache isolation
+        idx_15 = pd.date_range("2026-12-18 07:00", periods=10, freq="15min", tz="UTC")
+        idx_1h = pd.date_range("2026-12-18 00:00", periods=10, freq="1h", tz="UTC")
+        df_nan = pd.DataFrame({
+            "open": np.full(10, 100.0), "high": np.full(10, 101.0),
+            "low": np.full(10, 99.0), "close": np.full(10, 100.5),
+            "volume": np.full(10, 500.0), "taker_buy_vol": np.full(10, float("nan")),
+        }, index=idx_15)
+        cvd_fb = ft.calculate_cvd_metrics(df_nan, signal="BUY", closed_only=True)
+        self.assertFalse(cvd_fb["has_taker_data"])
+        self.assertTrue(cvd_fb["is_aligned"])
+
+        df_1h_cvd = pd.DataFrame({
+            "open": np.full(10, 100.0), "high": np.full(10, 101.0),
+            "low": np.full(10, 99.0), "close": np.full(10, 100.5),
+            "volume": np.full(10, 1000.0), "taker_buy_vol": np.full(10, 900.0),
+        }, index=idx_1h)
+        df_15_cvd = pd.DataFrame({
+            "open": np.full(10, 100.0), "high": np.full(10, 101.0),
+            "low": np.full(10, 99.0), "close": np.full(10, 100.5),
+            "volume": np.full(10, 1000.0), "taker_buy_vol": np.full(10, 100.0),
+        }, index=idx_15)
+        ft._microstructure_cache.clear()
+        fake_sess = MagicMock()
+        fake_sess.get.side_effect = RuntimeError("offline")
+        m_1h = await ft.fetch_futures_microstructure_async(fake_sess, "SOL/USDT", "BUY", df=df_1h_cvd, closed_only=True)
+        m_15 = await ft.fetch_futures_microstructure_async(fake_sess, "SOL/USDT", "BUY", df=df_15_cvd, closed_only=True)
+        self.assertGreater(m_1h["cvd_metrics"]["delta_pct"], 0.0)
+        self.assertLess(m_15["cvd_metrics"]["delta_pct"], 0.0)
+
+        # 3. Indicators flat candle RSI=50.0 & Telegram double-IST fix
+        df_flat = pd.DataFrame({
+            "open": np.full(30, 100.0), "high": np.full(30, 100.0),
+            "low": np.full(30, 100.0), "close": np.full(30, 100.0),
+            "volume": np.full(30, 100.0),
+        }, index=pd.date_range("2026-12-18 00:00", periods=30, freq="1h", tz="UTC"))
+        ind_flat = ind._compute_indicators(df_flat.copy())
+        self.assertAlmostEqual(float(ind_flat["rsi"].iloc[-1]), 50.0, places=4)
+        self.assertEqual(tb._format_time("18-Dec 14:30 IST"), "18-Dec 14:30 IST")
+
+        # 4. State naive ISO cooldown & empty-ts dedup safety
+        old_state = st._state_cache
+        old_state_file = st.STATE_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                st.STATE_FILE = os.path.join(tmpd, "sig_state.json")
+                naive_recent = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                st._state_cache = {
+                    "COOLDOWN|SOL/USDT|1H": naive_recent,
+                    "SOL/USDT|1H_EMACross|BUY|2026-12-18T08:00:00+00:00": {"outcome": "PENDING"},
+                }
+                st._save()
+                self.assertTrue(st.is_coin_on_cooldown("SOL/USDT", "1H", max_hours=1.0))
+                self.assertFalse(st.is_already_sent("SOL/USDT", "1H_EMACross", "BUY", ""))
+        finally:
+            st._state_cache = old_state
+            st.STATE_FILE = old_state_file
+
+        # 5. Auth hardening: /api/live-stats?isolated=1 requires auth; api_client_error works; SaaS DB normalize & unique label
+        r_iso_unauth = await wd.api_live_stats_handler(make_mocked_request("GET", "/api/live-stats?isolated=1"))
+        self.assertEqual(r_iso_unauth.status, 401)
+        req_err = make_mocked_request("POST", "/api/client-error")
+        req_err.json = AsyncMock(return_value={"message": "UI render test warning"})
+        with patch("crash_reporter.record_crash"):
+            r_ce = await sr.api_client_error(req_err)
+        self.assertEqual(r_ce.status, 200)
+
+        with tempfile.TemporaryDirectory() as db_dir:
+            store = SaaSStore(db_path=os.path.join(db_dir, "audit.db"))
+            u1 = store.create_user(email="u1@test.local", password="Password123!", full_name="User One", role="customer", default_plan="autotrade_monthly", trial_days=10)
+            u2 = store.create_user(email="u2@test.local", password="Password123!", full_name="User Two", role="customer", default_plan="autotrade_monthly", trial_days=10)
+            a1 = store.upsert_exchange_account(u1["id"], "k1_1234567890", "s1_1234567890", label="Shark Main")
+            a2 = store.upsert_exchange_account(u2["id"], "k2_1234567890", "s2_1234567890", label="Other Name")
+            a2_upd = store.upsert_exchange_account(u2["id"], account_id=a2["id"], label="Shark Main")
+            self.assertNotEqual(a2_upd["label"].lower(), a1["label"].lower())
+
+            store.upsert_trade_state(u1["id"], a1["id"], "PEPE/USDT", "BUY", "open", entry_price=0.004)
+            st_pepe = store.get_active_trade_state(a1["id"], "PEPEUSDT")
+            self.assertIsNotNone(st_pepe)
+            self.assertEqual(st_pepe["symbol"], "1000PEPEUSDT")
+
+        # 6. 4009 IP whitelist backoff for tenant/web accounts
+        ex_t = SharkExchangeExecutor("WebTenant", "k1234567890", "s1234567890", "http://127.0.0.1", user_id=9, account_id=55)
+        ex_t.shark_get = AsyncMock(return_value=(403, {"error": "4009", "details": "IP address not whitelisted"}))
+        await ex_t.get_open_positions(MagicMock())
+        self.assertGreater(float(getattr(ex_t, "_ip_whitelist_blocked_until", 0.0)), _t.monotonic())
+
+
 if __name__ == "__main__":
     unittest.main()

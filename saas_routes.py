@@ -178,7 +178,7 @@ def require_admin(request: web.Request) -> Tuple[Optional[Dict[str, Any]], Optio
     # Allow explicit ADMIN_API_SECRET bearer header for automated admin CLI ops if configured
     admin_secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
     auth_hdr = (request.headers.get("Authorization") or "").strip()
-    if admin_secret and auth_hdr == f"Bearer {admin_secret}":
+    if admin_secret and auth_hdr.lower().startswith("bearer ") and hmac.compare_digest(auth_hdr[7:].strip(), admin_secret):
         return {"id": 0, "role": "admin", "email": "admin-secret"}, None
 
     user, err_resp = require_auth(request)
@@ -453,7 +453,7 @@ def _summarize_worker_payload(w_id: str, name: str, payload: Optional[Dict[str, 
         "bank_withdrawn_inr": w.get("bank_withdrawn_inr") if cashflows_verified else None,
         "external_deposits_inr": w.get("external_deposits_inr") if cashflows_verified else None,
         "net_profit_above_base_inr": sc.get("net_trade_pnl_inr") if cashflows_verified else None,
-        "total_account_value_inr": w.get("equity_inr") if exchange_live else None,
+        "total_account_value_inr": (w.get("total_account_value_inr") if w.get("total_account_value_inr") is not None else w.get("equity_inr")) if exchange_live else None,
         "roi_pct": sc.get("total_roi_trade_pct") if cashflows_verified else None,
         "total_executed": sc.get("total_executed") if history_complete else None,
         "history_complete": history_complete,
@@ -2172,7 +2172,9 @@ async def api_client_error(request: web.Request) -> web.Response:
     rl = _check_rate_limit(request)
     if rl is not None:
         return rl
-    body = await read_json_body(request)
+    body, body_err = await _read_json_body(request)
+    if body_err is not None:
+        return body_err
     msg = str(body.get("message") or "").strip()
     if not msg:
         return json_err("Missing error message.", status=400)

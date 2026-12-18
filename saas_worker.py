@@ -97,9 +97,13 @@ class SignalFanoutWorker:
                 executor.reload_accounts()
                 is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
                 has_live_worker = bool((os.getenv("LIVE_WORKER_URL") or "").strip())
+                import time as _sh_t
+                now_sh = _sh_t.monotonic()
                 shield_accs = [
                     acc for acc in executor.accounts
-                    if acc.is_configured() and (
+                    if acc.is_configured()
+                    and float(getattr(acc, "_ip_whitelist_blocked_until", 0.0) or 0.0) <= now_sh
+                    and (
                         not (is_saas_web and has_live_worker)
                         or getattr(acc, "user_id", None) is not None
                         or getattr(acc, "account_id", None) is not None
@@ -809,7 +813,8 @@ async def dispatch_candidate_batch(
         is_same_dir_cont = pr["is_same_dir_cont"]
         slot_info = pr["slot_info"]
 
-        if is_shock_active and not pr["is_exempt_shock"] and not is_same_dir_cont:
+        all_accs_cont = len(configured_accs) <= 1 or len(pr["cont_acc_names"]) >= len(configured_accs)
+        if is_shock_active and not pr["is_exempt_shock"] and not all_accs_cont:
             if shock_crypto_reserved >= shock_cycle_cap:
                 cap_reason = f"BTC Volatility Shock Cap: max {shock_cycle_cap} crypto chase(s) per cycle to prevent simultaneous SLs."
                 logger.info(f"Skipping {sym} — {cap_reason}")
@@ -859,7 +864,7 @@ async def dispatch_candidate_batch(
             results_by_idx[idx] = {"symbol": sym, "status": "skipped", "reason": dup_reason}
             continue
 
-        if is_shock_active and not pr["is_exempt_shock"] and not is_same_dir_cont:
+        if is_shock_active and not pr["is_exempt_shock"] and not all_accs_cont:
             shock_crypto_reserved += 1
         if (not is_btc_symbol(sym)) and configured_accs:
             blocked_set_now = set(blocked_acc_names)

@@ -2184,6 +2184,27 @@ class SharkExchangeExecutor:
         accepted, resp_obj = _is_shark_order_accepted(status, data)
         return status, data, accepted, resp_obj
 
+    def _note_ip_whitelist_4009(self, endpoint: str, status: int, response) -> bool:
+        """Applies a 5-minute backoff on web/tenant HTTP 403 error 4009 (unwhitelisted IP) to prevent log storms."""
+        if int(status or 0) != 403:
+            return False
+        err_txt = str(response or "")
+        is_4009 = ("4009" in err_txt) or ("not whitelisted" in err_txt.lower())
+        if not is_4009:
+            return False
+        is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
+        if not (is_saas_web or self.user_id is not None or self.account_id is not None):
+            return False
+        now_m = time.monotonic()
+        self._ip_whitelist_blocked_until = now_m + 300.0
+        last_4009 = float(self.__dict__.get("_last_4009_log_ts") or 0.0)
+        if (now_m - last_4009) >= 300.0:
+            self._last_4009_log_ts = now_m
+            logger.warning(
+                f"Shark {endpoint} [{self.name}] blocked by IP whitelist (403/4009); pausing direct web/tenant polling for 5m: {response}"
+            )
+        return True
+
     async def get_open_orders(self, session: aiohttp.ClientSession, symbol: str = None) -> list:
         """Queries active open orders from Shark Exchange (with 2s read cache invalidated on writes)."""
         now_ts = time.time()
@@ -2195,7 +2216,8 @@ class SharkExchangeExecutor:
             status, response = await self.shark_get(session, "/v1/order/open-orders")
             self._last_orders_fetch_ok = (status == 200)
             if status != 200:
-                logger.warning(f"Shark get_open_orders returned non-200 status {status}: {response}")
+                if not self._note_ip_whitelist_4009("get_open_orders", status, response):
+                    logger.warning(f"Shark get_open_orders returned non-200 status {status}: {response}")
                 return []
             if isinstance(response, list):
                 data = response
@@ -2247,7 +2269,8 @@ class SharkExchangeExecutor:
                         result.append(p)
                 self._positions_cache = (now_ts, result)
                 return result
-        logger.warning(f"Shark get_open_positions returned non-200 status {status}: {response}")
+        if not self._note_ip_whitelist_4009("get_open_positions", status, response):
+            logger.warning(f"Shark get_open_positions returned non-200 status {status}: {response}")
         return []
 
     async def get_open_position(self, session: aiohttp.ClientSession, symbol: str) -> dict:
@@ -6889,6 +6912,9 @@ class MultiAccountExecutor:
             if 0 <= idx < len(self.accounts):
                 return self.accounts[idx]
         for acc in self.accounts:
+            if acc.name.lower() == ident:
+                return acc
+        for acc in self.accounts:
             if ident in acc.name.lower():
                 return acc
         return self.primary
@@ -7098,9 +7124,13 @@ class MultiAccountExecutor:
 
             is_same_dir_cont = bool(cont_acc_names)
             is_saas_web = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
-            has_partner_opp_conflict = (not is_saas_web) and len(target_accs) >= 2 and any(
+            non_saas_idxs = [
+                idx for idx, a_chk in enumerate(target_accs)
+                if getattr(a_chk, "user_id", None) is None and getattr(a_chk, "account_id", None) is None
+            ]
+            has_partner_opp_conflict = (not is_saas_web) and len(non_saas_idxs) >= 2 and any(
                 acc_pos_map[idx].get(sh_sym) and acc_pos_map[idx][sh_sym][0] != cand_dir
-                for idx in range(len(target_accs))
+                for idx in non_saas_idxs
             )
             allowed_any = (not has_partner_opp_conflict) and (is_btc_symbol(sym) or (len(blocked_accounts) < len(target_accs)))
             reason_str = (
@@ -7364,7 +7394,10 @@ class MultiAccountExecutor:
 
         skip_set = {str(x) for x in (skip_accounts or [])}
         all_configured = [acc for acc in self.accounts if acc.is_configured()]
-        configured_accs = [acc for acc in all_configured if acc.name not in skip_set]
+        configured_accs = [
+            acc for acc in all_configured
+            if acc.name not in skip_set and (acc.account_id is None or f"id:{acc.account_id}" not in skip_set)
+        ]
         if not configured_accs:
             reason_msg = f"All accounts blocked or skipped ({', '.join(sorted(skip_set)) or 'None configured'})"
             logger.info(f"Skipping multi-account dispatch for {symbol} [{signal}]: {reason_msg}")
@@ -7388,16 +7421,20 @@ class MultiAccountExecutor:
 
         is_saas_web_disp = os.getenv("SAAS_WEB_ONLY", "false").lower() in ("1", "true", "yes")
         sig_dir_guard = "BUY" if str(signal).upper() in ("BUY", "LONG") else "SELL"
-        if (not is_saas_web_disp) and len(all_configured) >= 2:
+        legacy_pair_accs = [
+            a_chk for a_chk in all_configured
+            if getattr(a_chk, "user_id", None) is None and getattr(a_chk, "account_id", None) is None
+        ]
+        if (not is_saas_web_disp) and len(legacy_pair_accs) >= 2:
             opp_holders = []
-            for a_chk in all_configured:
+            for a_chk in legacy_pair_accs:
                 p_cached = getattr(a_chk, "_known_live_positions", {}).get(clean_sym_chk)
                 d_c, q_c = SharkExchangeExecutor._resolve_pos_dir_and_qty(p_cached)
                 if d_c and q_c > 0 and d_c != sig_dir_guard:
                     opp_holders.append(f"{a_chk.name} ({d_c})")
-            if not opp_holders and (isinstance(session, aiohttp.ClientSession) or any(hasattr(a.get_open_position, "assert_awaited") for a in all_configured)):
-                pos_chks = await asyncio.gather(*[a.get_open_position(session, clean_sym_chk) for a in all_configured], return_exceptions=True)
-                for a_chk, p_live in zip(all_configured, pos_chks):
+            if not opp_holders and (isinstance(session, aiohttp.ClientSession) or any(hasattr(a.get_open_position, "assert_awaited") for a in legacy_pair_accs)):
+                pos_chks = await asyncio.gather(*[a.get_open_position(session, clean_sym_chk) for a in legacy_pair_accs], return_exceptions=True)
+                for a_chk, p_live in zip(legacy_pair_accs, pos_chks):
                     if isinstance(p_live, dict):
                         d_c, q_c = SharkExchangeExecutor._resolve_pos_dir_and_qty(p_live)
                         if d_c and q_c > 0 and d_c != sig_dir_guard:
@@ -7560,15 +7597,19 @@ class MultiAccountExecutor:
                     *[self._run_bounded(lambda a=acc_obj: a.sync_and_manage_live_orders(session), max_retries=1) for acc_obj in active_sync_accs],
                     return_exceptions=True,
                 )
-        if len(configured_accs) >= 2 and not is_saas_web:
+        legacy_configured = [
+            acc for acc in configured_accs
+            if getattr(acc, "user_id", None) is None and getattr(acc, "account_id", None) is None
+        ]
+        if len(legacy_configured) >= 2 and not is_saas_web:
             try:
-                await self._process_mirrored_manual_closes(configured_accs, session=session)
+                await self._process_mirrored_manual_closes(legacy_configured, session=session)
             except Exception as e_mir:
                 logger.debug(f"Manual-close mirror processing error: {e_mir}")
         # Cross-account fill parity is strictly for 2-account master+partner worker mode, never multi-tenant SaaS
-        if len(configured_accs) >= 2 and not is_saas_web and not all(acc._was_idle for acc in configured_accs):
+        if len(legacy_configured) >= 2 and not is_saas_web and not all(acc._was_idle for acc in legacy_configured):
             try:
-                await self._check_cross_account_direction_split(configured_accs, session=session)
+                await self._check_cross_account_direction_split(legacy_configured, session=session)
             except Exception as e_spl:
                 logger.debug(f"Cross-account direction split check error: {e_spl}")
             try:
