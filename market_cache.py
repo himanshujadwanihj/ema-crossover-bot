@@ -762,7 +762,7 @@ def normalize_timeframe_tokens(tokens: list) -> list:
         clean = raw.upper().strip().replace("/", "").replace("+", "").replace("-", "")
         # handle glued combos like '1H1D' or '1H4H'
         for tf in VALID_TFS:
-            if tf in clean and tf not in normalized:
+            if (tf in clean or tf.upper() in clean) and tf not in normalized:
                 normalized.append(tf)
         if clean in lookup and lookup[clean] not in normalized:
             normalized.append(lookup[clean])
@@ -1162,7 +1162,14 @@ def get_symbol_tf_ema26_reclaim_snapshot(symbol: str, tf_label: str = "1H") -> d
         return {}
     tfs = entry.get("timeframes") or {}
     tf_u = str(tf_label or "1H").upper().replace("MIN", "M").strip() or "1H"
-    tf_obj = tfs.get(tf_u) or tfs.get("1H") or {}
+    tf_obj = tfs.get(tf_u)
+    if not isinstance(tf_obj, dict):
+        tf_obj = next(
+            (v for k, v in tfs.items() if str(k).upper().replace("MIN", "M").strip() == tf_u),
+            None,
+        )
+    if not isinstance(tf_obj, dict):
+        tf_obj = tfs.get("1H") or {}
     if not isinstance(tf_obj, dict):
         return {}
     return {
