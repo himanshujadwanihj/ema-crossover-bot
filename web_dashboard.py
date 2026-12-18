@@ -1990,7 +1990,7 @@ async def get_real_live_dashboard_payload_async(
         net_trade_pnl_inr = acc_summary["net_profit_above_capital_inr"]
         net_trade_pnl_usd = acc_summary["net_profit_above_capital_usd"]
         roi_pct = acc_summary["roi_pct"]
-        persisted_closed_list = acc_summary["all_trades"][:100] if acc_summary["all_trades"] else formatted_closed
+        persisted_closed_list = (acc_summary["all_trades"] or formatted_closed)[:50]
 
         from state import is_trading_paused, get_circuit_breaker_status
         is_cb_paused, cb_rem_secs, cb_reason = is_trading_paused()

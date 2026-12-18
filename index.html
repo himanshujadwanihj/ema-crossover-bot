@@ -1705,14 +1705,14 @@
         }
       }
 
-      // Render Executed Trades Table (Latest 25 from All-Time Ledger)
+      // Render Executed Trades Table (Latest 50 from All-Time Ledger)
       const execBadge = document.getElementById('executed-window-badge');
       if (execBadge) {
-        execBadge.innerText = `Latest 25 of ${sc.total_executed || 0} Total Trades`;
+        execBadge.innerText = `Latest 50 of ${sc.total_executed || 0} Total Trades`;
       }
       const execTbody = document.getElementById('table-executed-trades');
       if (execTbody) {
-        const trades = (data.recent_executed_trades || []).slice(0, 25);
+        const trades = (data.recent_executed_trades || []).slice(0, 50);
         if (trades.length === 0) {
           execTbody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-500 italic">No completed trades logged yet.</td></tr>';
         } else {

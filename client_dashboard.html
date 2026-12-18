@@ -706,7 +706,7 @@
       const scorecard = data.scorecard || {};
       const active = data.active_positions || [];
       const resting = data.resting_orders || [];
-      const closed = data.recent_executed_trades || [];
+      const closed = (data.recent_executed_trades || []).slice(0, 50);
 
       const accNum = acc.id || currentAccount;
       const accName = acc.name || (currentAccount === '1' ? 'Himanshu (Admin Master)' : 'Anuj Sharma');
