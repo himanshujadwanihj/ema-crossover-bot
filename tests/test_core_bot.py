@@ -1646,8 +1646,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok_bot_blocked, "Bottom reversal must still wait when BTC 15M is actively dumping")
 
         # 4. End-to-end 1H Capitulation Bottom Bear-Trap sweep reclaim on Commodity (XAU/USDT) -> BUY candidate
-        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
-        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        now_utc = datetime.now(timezone.utc) - timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) - timedelta(minutes=5)
         idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
         closes_1h = np.full(60, 106.0)
         opens_1h = np.full(60, 106.3)
@@ -1843,8 +1843,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ask Resistance Wall", ob_ask_wall["reason"])
 
         # 5. End-to-end process_symbol_async Runaway Chase respects orderbook block and attaches taker delta
-        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
-        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        now_utc = datetime.now(timezone.utc) - timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) - timedelta(minutes=5)
         idx_1h_dn = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
         dn_1h = np.linspace(120.0, 96.0, 60)
         df_1h_dn = pd.DataFrame({
@@ -1927,8 +1927,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         import telegram_bot as tb
         import main as bot_main
 
-        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
-        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        now_utc = datetime.now(timezone.utc) - timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) - timedelta(minutes=5)
         idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
         idx_1d = pd.date_range(end=idx_1h[-1].normalize(), periods=30, freq="1D", tz="UTC")
 
@@ -2285,8 +2285,8 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
         import telegram_bot as tb
         import main as bot_main
 
-        now_utc = datetime.now(timezone.utc) + timedelta(minutes=30)
-        now_15 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        now_utc = datetime.now(timezone.utc) - timedelta(minutes=30)
+        now_15 = datetime.now(timezone.utc) - timedelta(minutes=5)
         idx_1h = pd.date_range(end=now_utc, periods=60, freq="1h", tz="UTC")
         idx_1d = pd.date_range(end=idx_1h[-1].normalize(), periods=30, freq="1D", tz="UTC")
         d_closes = np.linspace(140.0, 99.6, 30)
@@ -4564,8 +4564,8 @@ class TestBtc3m15mFullTrailAndNoDirCap(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(scan_out["trades"]), 2)
 
         # 3. BTC excludes 15M Runaway Chase so 15M Runaway (2.2R limit) cannot shadow BTC 3M (Full Trail @ 1.5R)
-        now_15 = datetime.now(timezone.utc) + timedelta(minutes=2)
-        now_1h = datetime.now(timezone.utc) + timedelta(minutes=20)
+        now_15 = datetime.now(timezone.utc) - timedelta(minutes=2)
+        now_1h = datetime.now(timezone.utc) - timedelta(minutes=20)
         idx_15 = pd.date_range(end=now_15, periods=40, freq="15min", tz="UTC")
         idx_1h = pd.date_range(end=now_1h, periods=60, freq="1h", tz="UTC")
         dn = np.linspace(105000.0, 98000.0, 60)
@@ -7524,6 +7524,132 @@ class TestPhase2ModularRefactor(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed_early)
         ex.close_position_market.assert_awaited_once()
         self.assertNotIn("BTCUSDT", ex._tp_touch_timer)
+
+    async def test_closed_candle_freshness_uses_close_time_and_mid_hour_engines(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import asyncio
+        import numpy as np
+        import pandas as pd
+        import market_cache as mc
+        import scanner_engines as se
+
+        fixed_now = datetime(2026, 12, 18, 8, 37, 20, tzinfo=timezone.utc)
+        ok_1h, age_1h = se.is_closed_candle_fresh(
+            datetime(2026, 12, 18, 7, 0, 0, tzinfo=timezone.utc),
+            tf_seconds=3600, max_after_close_seconds=3660, now_utc=fixed_now,
+        )
+        self.assertTrue(ok_1h)
+        self.assertAlmostEqual(age_1h, 2240.0, delta=1.0)
+
+        stale_1h, _ = se.is_closed_candle_fresh(
+            datetime(2026, 12, 18, 6, 0, 0, tzinfo=timezone.utc),
+            tf_seconds=3600, max_after_close_seconds=3660, now_utc=fixed_now,
+        )
+        self.assertFalse(stale_1h)
+
+        unclosed_1h, _ = se.is_closed_candle_fresh(
+            datetime(2026, 12, 18, 8, 0, 0, tzinfo=timezone.utc),
+            tf_seconds=3600, max_after_close_seconds=3660, now_utc=fixed_now,
+        )
+        self.assertFalse(unclosed_1h)
+
+        ok_15m, age_15m = se.is_closed_candle_fresh(
+            datetime(2026, 12, 18, 8, 15, 0, tzinfo=timezone.utc),
+            tf_seconds=900, max_after_close_seconds=960, now_utc=fixed_now,
+        )
+        self.assertTrue(ok_15m)
+        self.assertAlmostEqual(age_15m, 440.0, delta=1.0)
+
+        stale_15m, _ = se.is_closed_candle_fresh(
+            datetime(2026, 12, 18, 8, 0, 0, tzinfo=timezone.utc),
+            tf_seconds=900, max_after_close_seconds=960, now_utc=fixed_now,
+        )
+        self.assertFalse(stale_15m)
+
+        # Realistic exchange OHLCV bars: 1H closed 37m ago (open 97m ago), 15M closed 8m ago (open 23m ago)
+        now_real = datetime.now(timezone.utc)
+        idx_1h = pd.date_range(end=now_real - timedelta(minutes=37), periods=60, freq="1h", tz="UTC")
+        idx_15m = pd.date_range(end=now_real - timedelta(minutes=8), periods=40, freq="15min", tz="UTC")
+
+        closes_1h = np.full(60, 106.0)
+        opens_1h = np.full(60, 106.3)
+        highs_1h = np.full(60, 107.0)
+        lows_1h = np.full(60, 99.0)
+        vols_1h = np.full(60, 1000.0)
+        for j in range(44, 58):
+            closes_1h[j] = 106.0 - (j - 43) * 0.48
+            opens_1h[j] = closes_1h[j] + 0.25
+            lows_1h[j] = closes_1h[j] - 0.15
+        lows_1h[46:58] = 99.0
+        opens_1h[-2], lows_1h[-2], highs_1h[-2], closes_1h[-2], vols_1h[-2] = 98.6, 97.5, 99.7, 99.5, 2200.0
+        opens_1h[-1], lows_1h[-1], highs_1h[-1], closes_1h[-1], vols_1h[-1] = 99.5, 99.4, 100.1, 100.0, 900.0
+        df_1h_trap = pd.DataFrame({
+            "open": opens_1h, "high": highs_1h, "low": lows_1h, "close": closes_1h, "volume": vols_1h,
+        }, index=idx_1h)
+        df_15m_choch = pd.DataFrame({
+            "open": np.full(40, 99.0), "high": np.full(40, 99.4),
+            "low": np.full(40, 98.7), "close": np.full(40, 99.1), "volume": np.full(40, 500.0),
+        }, index=idx_15m)
+        df_15m_choch.iloc[-3, df_15m_choch.columns.get_loc("high")] = 99.4
+        df_15m_choch.iloc[-2, df_15m_choch.columns.get_loc("open")] = 99.1
+        df_15m_choch.iloc[-2, df_15m_choch.columns.get_loc("high")] = 99.9
+        df_15m_choch.iloc[-2, df_15m_choch.columns.get_loc("close")] = 99.7
+        df_15m_choch.iloc[-1, df_15m_choch.columns.get_loc("high")] = 100.0
+
+        dn_1h = np.linspace(120.0, 96.0, 60)
+        df_1h_dn = pd.DataFrame({
+            "open": dn_1h + 0.3, "high": dn_1h + 0.6, "low": dn_1h - 0.5, "close": dn_1h, "volume": np.full(60, 1200.0),
+        }, index=idx_1h)
+        closes_rc = np.full(40, 100.0)
+        opens_rc = np.full(40, 100.1)
+        highs_rc = np.full(40, 100.5)
+        lows_rc = np.full(40, 99.6)
+        vols_rc = np.full(40, 500.0)
+        taker_rc = np.full(40, 220.0)
+        opens_rc[-2], highs_rc[-2], lows_rc[-2], closes_rc[-2], vols_rc[-2], taker_rc[-2] = 99.7, 99.8, 97.9, 98.0, 1400.0, 350.0
+        opens_rc[-1], highs_rc[-1], lows_rc[-1], closes_rc[-1], vols_rc[-1], taker_rc[-1] = 98.0, 98.1, 97.7, 97.8, 800.0, 300.0
+        df_15_dn = pd.DataFrame({
+            "open": opens_rc, "high": highs_rc, "low": lows_rc, "close": closes_rc,
+            "volume": vols_rc, "taker_buy_vol": taker_rc,
+        }, index=idx_15m)
+
+        old_pulse = dict(mc._BTC_PULSE)
+        try:
+            import main as bot_main
+            mc._BTC_PULSE.update({"btc_15m_pumping": False, "btc_15m_dumping": True, "btc_1h_bearish": True, "btc_2h_ret": -1.0})
+            with patch("config.is_weekend_analysis_blocked", return_value=False), \
+                 patch("state.is_already_sent", return_value=False), \
+                 patch("state.is_coin_on_cooldown", return_value=False), \
+                 patch("state.set_coin_cooldown"), \
+                 patch("state.mark_sent"), \
+                 patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={
+                     "funding_pct": 0.0,
+                     "cvd_metrics": {"is_aligned": True, "has_taker_data": True, "delta_pct": -50.0, "absorption_flag": False},
+                 })), \
+                 patch("fetcher.fetch_orderbook_depth_async", new=AsyncMock(return_value={"available": True, "wall_blocking": False, "reason": "Clear"})), \
+                 patch("telegram_bot.queue_alert", new=AsyncMock(return_value=True)), \
+                 patch("indicators.analyze_crossovers", return_value=[]):
+                res_trap = await bot_main.process_symbol_async(
+                    MagicMock(), "XAU/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_trap, "15M": df_15m_choch, "4H": df_1h_trap, "1D": df_1h_trap, "1W": df_1h_trap},
+                    shock_ctx={"active": False},
+                    tf_states={"15M": "bullish", "1H": "bearish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
+                )
+                trap_cands = [x for x in (res_trap or []) if x.get("is_trap_reversal")]
+                self.assertTrue(trap_cands, res_trap)
+
+                res_rc = await bot_main.process_symbol_async(
+                    MagicMock(), "ETH/USDT", asyncio.Semaphore(2),
+                    tf_data={"1H": df_1h_dn, "15M": df_15_dn, "4H": df_1h_dn, "1D": df_1h_dn, "1W": df_1h_dn},
+                    shock_ctx={"active": True, "is_clean_cascade": True, "direction": "SELL"},
+                    tf_states={"15M": "bearish", "1H": "bearish", "4H": "bearish", "1D": "bearish", "1W": "bearish"},
+                )
+                rc_cands = [x for x in (res_rc or []) if x.get("is_runaway_chase")]
+                self.assertTrue(rc_cands, res_rc)
+        finally:
+            mc._BTC_PULSE.clear()
+            mc._BTC_PULSE.update(old_pulse)
 
 
 if __name__ == "__main__":
