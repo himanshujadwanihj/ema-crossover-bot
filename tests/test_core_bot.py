@@ -7737,6 +7737,25 @@ class TestFreshAuditFixes(unittest.IsolatedAsyncioTestCase):
                 resp = await fn(make_mocked_request("GET", "/api/admin-check"))
                 self.assertEqual(resp.status, 401)
 
+        # 15m vs 15M MARKET_CACHE lookup in get_symbol_tf_ema26_reclaim_snapshot & normalize_timeframe_tokens
+        import market_cache as mc_reclaim
+        prev_cache = dict(mc_reclaim.MARKET_CACHE)
+        try:
+            mc_reclaim.MARKET_CACHE["SOL/USDT"] = {
+                "timeframes": {
+                    "15m": {"two_bar_above_ema26": True, "two_bar_below_ema26": False},
+                    "1H": {"two_bar_above_ema26": False, "two_bar_below_ema26": True},
+                }
+            }
+            snap_15m = mc_reclaim.get_symbol_tf_ema26_reclaim_snapshot("SOLUSDT", tf_label="15M")
+            self.assertEqual(snap_15m, {"two_bar_below_ema26": False, "two_bar_above_ema26": True})
+            snap_15min = mc_reclaim.get_symbol_tf_ema26_reclaim_snapshot("SOLUSDT", tf_label="15min")
+            self.assertEqual(snap_15min, {"two_bar_below_ema26": False, "two_bar_above_ema26": True})
+            self.assertEqual(mc_reclaim.normalize_timeframe_tokens(["15M1H"]), ["15m", "1H"])
+        finally:
+            mc_reclaim.MARKET_CACHE.clear()
+            mc_reclaim.MARKET_CACHE.update(prev_cache)
+
 
 if __name__ == "__main__":
     unittest.main()
