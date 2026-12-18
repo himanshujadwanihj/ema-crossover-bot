@@ -17,6 +17,7 @@ CORE_MODULES = [
     "pullback_tracker",
     "executor",
     "main",
+    "scanner_engines",
     "telegram_bot",
     "filter_bot",
     "admin_panel",
