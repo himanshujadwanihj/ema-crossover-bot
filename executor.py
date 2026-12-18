@@ -719,6 +719,7 @@ class SharkExchangeExecutor:
         self._tp_order_count_cache = {}
         self._tp_sl_heal_lock = {}
         self._tp_place_locks = {}
+        self._sl_place_locks = {}
         self._full_trail_peak_cache = {}  # symbol -> peak R reached under 1.5R Full-Trail mode
         self._last_placed_sl = {}
         self._already_cancelled = set()  # order IDs cancelled this session — prevents repeat cancel loops
@@ -2545,33 +2546,47 @@ class SharkExchangeExecutor:
                 is_better_tp = True
 
             if is_better_tp:
-                logger.info(f"🔄 CONTINUATION TRAIL TP: {clean_sym} [{sig_dir}] TP {current_tp} → {clean_new_tp}")
-                # Cancel existing TP orders
-                for o in tp_orders:
-                    del_p = self._build_delete_params(o)
-                    if del_p:
-                        await self.shark_delete(session, "/v1/order/delete-order", del_p)
-                
-                # Place new single 100% TP order at clean_new_tp
-                tp_payload = {
-                    "placeType": "POSITION",
-                    "positionId": pos_id,
-                    "reduceOnly": True,
-                    "type": "LIMIT",
-                    "side": exit_side,
-                    "symbol": clean_sym,
-                    "quantity": pos_qty,
-                    "price": clean_new_tp
-                }
-                st_tp, res_tp = await self.shark_post(session, "/v1/order/place-order", tp_payload)
-                self._orders_cache = (0.0, None)
-                if st_tp in (200, 201):
-                    tp_updated = True
-                    logger.info(f"Placed trailed 100% TP for {clean_sym} at {clean_new_tp} qty={pos_qty}")
-                elif current_tp > 0:
-                    logger.warning(f"Failed placing trailed TP {clean_new_tp} for {clean_sym}: {res_tp} — restoring previous TP {current_tp}")
-                    tp_payload["price"] = round_price(clean_sym, current_tp)
-                    await self.shark_post(session, "/v1/order/place-order", tp_payload)
+                async with self._get_symbol_lock("_tp_place_locks", clean_sym):
+                    logger.info(f"🔄 CONTINUATION TRAIL TP: {clean_sym} [{sig_dir}] TP {current_tp} → {clean_new_tp}")
+                    # Cancel existing TP orders
+                    for o in tp_orders:
+                        del_p = self._build_delete_params(o)
+                        if del_p:
+                            await self.shark_delete(session, "/v1/order/delete-order", del_p)
+
+                    # Place new single 100% TP order at clean_new_tp
+                    tp_payload = {
+                        "placeType": "POSITION",
+                        "positionId": pos_id,
+                        "reduceOnly": True,
+                        "type": "LIMIT",
+                        "side": exit_side,
+                        "symbol": clean_sym,
+                        "quantity": pos_qty,
+                        "price": clean_new_tp
+                    }
+                    st_tp, res_tp = await self.shark_post(
+                        session, "/v1/order/place-order", tp_payload, _retry_on_exc=False
+                    )
+                    self._orders_cache = (0.0, None)
+                    if st_tp in (200, 201):
+                        tp_updated = True
+                        logger.info(f"Placed trailed 100% TP for {clean_sym} at {clean_new_tp} qty={pos_qty}")
+                    elif isinstance(st_tp, int) and (st_tp in (408, 429) or st_tp >= 500):
+                        try:
+                            rechk_tps = _extract_tp_orders(
+                                await self.get_open_orders(session, symbol=clean_sym) or [],
+                                exit_side=exit_side, include_link=True,
+                            )
+                            if rechk_tps:
+                                tp_updated = True
+                                logger.info(f"Trailed TP for {clean_sym} confirmed live on exchange after status {st_tp}.")
+                        except Exception:
+                            pass
+                    if not tp_updated and st_tp not in (200, 201) and current_tp > 0:
+                        logger.warning(f"Failed placing trailed TP {clean_new_tp} for {clean_sym}: {res_tp} — restoring previous TP {current_tp}")
+                        tp_payload["price"] = round_price(clean_sym, current_tp)
+                        await self.shark_post(session, "/v1/order/place-order", tp_payload, _retry_on_exc=False)
 
             # Persist deferred new-signal entry SL milestone monotonically for same-direction open trade
             cont_target_saved = False
@@ -3336,20 +3351,91 @@ class SharkExchangeExecutor:
             return False
 
         clean_sym = clean_contract_symbol(symbol)
-        tp_locks = getattr(self, "_tp_place_locks", None)
-        if tp_locks is None:
-            tp_locks = {}
-            self._tp_place_locks = tp_locks
-        sym_lock = tp_locks.get(clean_sym)
-        if sym_lock is None:
-            sym_lock = asyncio.Lock()
-            tp_locks[clean_sym] = sym_lock
-
-        async with sym_lock:
+        async with self._get_symbol_lock("_tp_place_locks", clean_sym):
             return await self._place_tp_limits_locked(
                 session, symbol, direction, entry, tp1, tp2,
                 tp3=tp3, initial_sl=initial_sl, adx=adx, target_r=target_r, tf_label=tf_label,
             )
+
+    def _get_symbol_lock(self, map_attr: str, clean_sym: str) -> asyncio.Lock:
+        lock_map = getattr(self, map_attr, None)
+        if lock_map is None:
+            lock_map = {}
+            setattr(self, map_attr, lock_map)
+        sym_lock = lock_map.get(clean_sym)
+        if sym_lock is None:
+            sym_lock = asyncio.Lock()
+            lock_map[clean_sym] = sym_lock
+        return sym_lock
+
+    async def _has_live_sl_on_exchange(
+        self, session: aiohttp.ClientSession, clean_sym: str, min_qty: float = 0.0
+    ) -> dict | None:
+        """Checks live open orders to prevent duplicate SL retries after transient HTTP timeouts."""
+        try:
+            ords = await self.get_open_orders(session, symbol=clean_sym)
+            sls = _extract_sl_orders(ords or [])
+            if sls and sum(self.extract_order_qty(o) for o in sls) >= max(0.0, float(min_qty or 0.0) * 0.90):
+                return sls[0]
+        except Exception as e:
+            logger.debug(f"Live SL pre-check skipped for {clean_sym}: {e}")
+        return None
+
+    async def _purge_excess_protective_orders(
+        self,
+        session: aiohttp.ClientSession,
+        sym: str,
+        orders_list: list,
+        pos_qty_abs: float,
+        *,
+        kind: str = "TP",
+        direction: str = "",
+        live_liq: float = 0.0,
+    ) -> list:
+        """Cancels duplicate/oversized SL or TP orders while keeping the best single covering order."""
+        if pos_qty_abs <= 0 or len(orders_list) <= 1:
+            return orders_list
+        total_qty = sum(self.extract_order_qty(o) for o in orders_list)
+        cap_mult = 1.10 if kind == "SL" else 1.15
+        if total_qty <= (pos_qty_abs * cap_mult):
+            return orders_list
+
+        dir_u = str(direction or "").upper()
+
+        def _keep_key(ord_obj):
+            q_val = self.extract_order_qty(ord_obj)
+            exact_match = 0 if abs(q_val - pos_qty_abs) <= (pos_qty_abs * 0.05) else 1
+            unsafe_liq = 0
+            if kind == "SL" and live_liq > 0:
+                px_sl = float(ord_obj.get("stopLossPrice") or ord_obj.get("stopPrice") or ord_obj.get("price") or 0)
+                if px_sl > 0 and ((dir_u == "BUY" and px_sl <= live_liq) or (dir_u == "SELL" and px_sl >= live_liq)):
+                    unsafe_liq = 1
+            ts_s = str(ord_obj.get("createTime") or ord_obj.get("createdAt") or ord_obj.get("time") or "9999")
+            oid_s = str(ord_obj.get("orderId") or ord_obj.get("id") or ord_obj.get("clientOrderId") or "")
+            return (exact_match, unsafe_liq, ts_s, oid_s)
+
+        sorted_ords = sorted(orders_list, key=_keep_key)
+        kept = list(sorted_ords)
+        rem_qty = total_qty
+        for dup_ord in reversed(sorted_ords[1:]):
+            if rem_qty <= (pos_qty_abs * 1.05):
+                break
+            del_p = self._build_delete_params(dup_ord)
+            if not del_p:
+                continue
+            try:
+                st_dup, _ = await self.shark_delete(session, "/v1/order/delete-order", del_p)
+                if st_dup in (200, 201):
+                    q_dup = self.extract_order_qty(dup_ord)
+                    rem_qty = max(0.0, rem_qty - q_dup)
+                    kept.remove(dup_ord)
+                    logger.warning(
+                        f"🧹 {sym}: Cancelled duplicate {kind} order {del_p} (qty={q_dup}, "
+                        f"remaining_{kind.lower()}_qty={rem_qty} vs pos={pos_qty_abs})"
+                    )
+            except Exception as dup_err:
+                logger.debug(f"Duplicate {kind} cancel failed for {sym} {del_p}: {dup_err}")
+        return kept
 
     async def _place_tp_limits_locked(
         self,
@@ -3590,22 +3676,30 @@ class SharkExchangeExecutor:
             logger.info(f"Fill Protection: Valid SL already on exchange for {clean_sym} @ {clean_sl} (Skipped duplicate SL POST).")
         else:
             status_sl, res_sl, _, _ = await self._post_order_with_precision_heal(
-                session, clean_sym, sl_payload, raw_sl=sl, raw_qty=actual_qty
+                session, clean_sym, sl_payload, raw_sl=sl, raw_qty=actual_qty, retry_on_exc=False
             )
             if status_sl == 400 and isinstance(res_sl, dict) and res_sl.get("error") in ("3023", "3025"):
                 logger.info(f"Fill Protection: SL already exists for {clean_sym} (Skipped redundant placement).")
             elif status_sl not in (200, 201):
-                logger.warning(f"Fill Protection SL initial attempt failed for {clean_sym} (Status {status_sl}): {res_sl}. Retrying SL away from market...")
-                safe_retry_sl = clean_sl * 0.997 if direction.upper() in ("BUY", "LONG") else clean_sl * 1.003
-                sl_payload["stopLossPrice"] = round_price(clean_sym, safe_retry_sl)
-                st_retry, res_retry, _, _ = await self._post_order_with_precision_heal(
-                    session, clean_sym, sl_payload, raw_sl=safe_retry_sl, raw_qty=actual_qty
+                live_sl_after_err = (
+                    await self._has_live_sl_on_exchange(session, clean_sym, min_qty=actual_qty)
+                    if (isinstance(status_sl, int) and (status_sl in (408, 429) or status_sl >= 500))
+                    else None
                 )
-                if st_retry in (200, 201):
-                    clean_sl = sl_payload["stopLossPrice"]
-                    logger.info(f"Fill Protection SL emergency retry SUCCESS for {clean_sym} at {clean_sl}")
+                if live_sl_after_err is not None:
+                    logger.info(f"Fill Protection: SL already active on exchange for {clean_sym} after status {status_sl} (Skipped retry).")
                 else:
-                    logger.error(f"🚨 CRITICAL: Fill Protection SL FAILED for {clean_sym} after retry: {res_retry}")
+                    logger.warning(f"Fill Protection SL initial attempt failed for {clean_sym} (Status {status_sl}): {res_sl}. Retrying SL away from market...")
+                    safe_retry_sl = clean_sl * 0.997 if direction.upper() in ("BUY", "LONG") else clean_sl * 1.003
+                    sl_payload["stopLossPrice"] = round_price(clean_sym, safe_retry_sl)
+                    st_retry, res_retry, _, _ = await self._post_order_with_precision_heal(
+                        session, clean_sym, sl_payload, raw_sl=safe_retry_sl, raw_qty=actual_qty, retry_on_exc=False
+                    )
+                    if st_retry in (200, 201):
+                        clean_sl = sl_payload["stopLossPrice"]
+                        logger.info(f"Fill Protection SL emergency retry SUCCESS for {clean_sym} at {clean_sl}")
+                    else:
+                        logger.error(f"🚨 CRITICAL: Fill Protection SL FAILED for {clean_sym} after retry: {res_retry}")
             else:
                 clean_sl = sl_payload["stopLossPrice"]
                 logger.info(f"Fill Protection SL for {clean_sym}: Status {status_sl} - {res_sl}")
@@ -3740,17 +3834,31 @@ class SharkExchangeExecutor:
     ) -> bool:
         """
         Trails/replaces the stop-loss order on Shark Exchange:
-        1. Queries open orders to find the old SL order clientOrderId.
-        2. Queries open position to get positionId.
-        3. Places new SL order with placeType: 'POSITION' at new_sl.
-        4. Cancels old SL order via DELETE /v1/order/delete-order.
+        1. Serializes per-symbol SL updates under _sl_place_locks.
+        2. Queries open orders and open position, skipping redundant replacement if matching SL is already live.
+        3. Cancels old SL order(s), places new SL with retry_on_exc=False, and verifies exchange state before restoring.
         """
+        clean_sym = clean_contract_symbol(symbol)
+        if not self.is_configured() or not session:
+            return False
+
+        async with self._get_symbol_lock("_sl_place_locks", clean_sym):
+            return await self._modify_stop_loss_locked(
+                session, symbol, direction, new_sl, qty, is_trailed=is_trailed
+            )
+
+    async def _modify_stop_loss_locked(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        direction: str,
+        new_sl: float,
+        qty: float,
+        is_trailed: bool = False
+    ) -> bool:
         clean_sym = clean_contract_symbol(symbol)
         exit_side = "SELL" if direction.upper() in ("BUY", "LONG") else "BUY"
         clean_new_sl = round_price(clean_sym, new_sl)
-
-        if not self.is_configured() or not session:
-            return False
 
         self._last_placed_sl.pop(clean_sym, None)
         try:
@@ -3777,6 +3885,18 @@ class SharkExchangeExecutor:
             clean_qty = round_coin_qty(clean_sym, actual_qty, price=clean_new_sl)
             if actual_qty > 0 and clean_qty > actual_qty:
                 clean_qty = actual_qty
+
+            if len(sl_orders) == 1 and clean_new_sl > 0 and clean_qty > 0:
+                ex_sl_px = _order_sl_price(sl_orders[0])
+                ex_sl_qty = self.extract_order_qty(sl_orders[0])
+                if (
+                    ex_sl_px > 0
+                    and abs(ex_sl_px - clean_new_sl) / max(clean_new_sl, 1e-8) <= 0.0005
+                    and (ex_sl_qty <= 0 or abs(ex_sl_qty - clean_qty) <= max(clean_qty, 1e-8) * 0.02)
+                ):
+                    self._last_placed_sl[clean_sym] = float(ex_sl_px)
+                    logger.info(f"modify_stop_loss: Valid matching SL already live for {clean_sym} @ {ex_sl_px} qty={ex_sl_qty} (Skipped redundant SL POST).")
+                    return True
 
             prev_sl_price = (
                 float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0)
@@ -3812,7 +3932,7 @@ class SharkExchangeExecutor:
                 "stopLossPrice": clean_new_sl,
             }
             status, res, _, _ = await self._post_order_with_precision_heal(
-                session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty
+                session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty, retry_on_exc=False
             )
 
             # ── Error 3023 Auto-Recovery: force-purge any hidden old SL and retry ──
@@ -3827,7 +3947,7 @@ class SharkExchangeExecutor:
                             await self.shark_delete(session, "/v1/order/delete-order", del_p)
                 # Retry placing new SL
                 status, res, _, _ = await self._post_order_with_precision_heal(
-                    session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty
+                    session, clean_sym, sl_payload, raw_sl=clean_new_sl, raw_qty=actual_qty, retry_on_exc=False
                 )
 
             if status in (200, 201):
@@ -3835,6 +3955,14 @@ class SharkExchangeExecutor:
                 self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                 logger.info(f"Placed trailed SL for {clean_sym} at {sl_payload['stopLossPrice']}.")
                 return True
+
+            if isinstance(status, int) and (status in (408, 429) or status >= 500):
+                live_sl = await self._has_live_sl_on_exchange(session, clean_sym, min_qty=actual_qty)
+                if live_sl is not None:
+                    self._orders_cache = (0.0, None)
+                    self._last_placed_sl[clean_sym] = float(_order_sl_price(live_sl) or sl_payload["stopLossPrice"])
+                    logger.info(f"SL confirmed live on exchange for {clean_sym} after status {status} (Skipped duplicate SL fallback/restore).")
+                    return True
 
             # ── Handle error 3011: SL would activate instantly (price at/near trigger) ──
             err_str = str(res)
@@ -3845,13 +3973,19 @@ class SharkExchangeExecutor:
                 fallback_sl = round_price(clean_sym, raw_fb_sl)
                 sl_payload["stopLossPrice"] = fallback_sl
                 status2, res2, _, _ = await self._post_order_with_precision_heal(
-                    session, clean_sym, sl_payload, raw_sl=raw_fb_sl, raw_qty=actual_qty
+                    session, clean_sym, sl_payload, raw_sl=raw_fb_sl, raw_qty=actual_qty, retry_on_exc=False
                 )
                 if status2 in (200, 201):
                     self._orders_cache = (0.0, None)
                     self._last_placed_sl[clean_sym] = float(sl_payload["stopLossPrice"])
                     logger.info(f"Placed fallback SL for {clean_sym} at {sl_payload['stopLossPrice']} (0.3% buffer).")
                     return True
+                elif isinstance(status2, int) and (status2 in (408, 429) or status2 >= 500):
+                    live_sl2 = await self._has_live_sl_on_exchange(session, clean_sym, min_qty=actual_qty)
+                    if live_sl2 is not None:
+                        self._orders_cache = (0.0, None)
+                        self._last_placed_sl[clean_sym] = float(_order_sl_price(live_sl2) or sl_payload["stopLossPrice"])
+                        return True
                 else:
                     logger.warning(f"Fallback SL also failed for {clean_sym}: {res2}")
             else:
@@ -3862,7 +3996,7 @@ class SharkExchangeExecutor:
             if clean_prev_sl > 0 and clean_prev_sl not in (clean_new_sl, fallback_sl):
                 restore_payload = dict(sl_payload, stopLossPrice=clean_prev_sl)
                 st_rst, res_rst, _, _ = await self._post_order_with_precision_heal(
-                    session, clean_sym, restore_payload, raw_sl=prev_sl_price, raw_qty=actual_qty
+                    session, clean_sym, restore_payload, raw_sl=prev_sl_price, raw_qty=actual_qty, retry_on_exc=False
                 )
                 if st_rst in (200, 201):
                     self._orders_cache = (0.0, None)
@@ -3891,18 +4025,26 @@ class SharkExchangeExecutor:
         qty: float = None
     ) -> bool:
         """
-        Modifies/replaces the take-profit LIMIT order on Shark Exchange:
-        1. Queries open orders to find the old TP limit order(s).
-        2. Queries open position to get positionId and actual quantity.
-        3. Cancels old TP limit order(s) via DELETE /v1/order/delete-order.
-        4. Places new TP order with placeType: 'POSITION' at new_tp.
+        Modifies/replaces the take-profit LIMIT order on Shark Exchange under per-symbol _tp_place_locks.
         """
+        clean_sym = clean_contract_symbol(symbol)
+        if not self.is_configured() or not session:
+            return False
+
+        async with self._get_symbol_lock("_tp_place_locks", clean_sym):
+            return await self._modify_take_profit_locked(session, symbol, direction, new_tp, qty=qty)
+
+    async def _modify_take_profit_locked(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        direction: str,
+        new_tp: float,
+        qty: float = None
+    ) -> bool:
         clean_sym = clean_contract_symbol(symbol)
         exit_side = "SELL" if direction.upper() in ("BUY", "LONG") else "BUY"
         clean_new_tp = round_price(clean_sym, new_tp)
-
-        if not self.is_configured() or not session:
-            return False
 
         self._last_placed_sl.pop(clean_sym, None)
         try:
@@ -3925,6 +4067,17 @@ class SharkExchangeExecutor:
             clean_qty = round_coin_qty(clean_sym, actual_qty, price=clean_new_tp)
             if actual_qty > 0 and clean_qty > actual_qty:
                 clean_qty = actual_qty
+
+            if len(tp_orders) == 1 and clean_new_tp > 0 and clean_qty > 0:
+                ex_tp_px = float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or 0)
+                ex_tp_qty = self.extract_order_qty(tp_orders[0])
+                if (
+                    ex_tp_px > 0
+                    and abs(ex_tp_px - clean_new_tp) / max(clean_new_tp, 1e-8) <= 0.0005
+                    and (ex_tp_qty <= 0 or abs(ex_tp_qty - clean_qty) <= max(clean_qty, 1e-8) * 0.02)
+                ):
+                    logger.info(f"modify_take_profit: Valid matching TP already live for {clean_sym} @ {ex_tp_px} qty={ex_tp_qty} (Skipped redundant TP POST).")
+                    return True
 
             prev_tp_price = (
                 float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or 0)
@@ -3953,17 +4106,30 @@ class SharkExchangeExecutor:
                 "price": clean_new_tp
             }
             st, res, _, _ = await self._post_order_with_precision_heal(
-                session, clean_sym, tp_payload, raw_entry=new_tp, raw_qty=actual_qty
+                session, clean_sym, tp_payload, raw_entry=new_tp, raw_qty=actual_qty, retry_on_exc=False
             )
             if st in (200, 201):
                 logger.info(f"Successfully placed updated TP for {clean_sym} at {tp_payload['price']} qty={tp_payload['quantity']}")
                 return True
             else:
+                if isinstance(st, int) and (st in (408, 429) or st >= 500):
+                    try:
+                        live_tps = _extract_tp_orders(
+                            await self.get_open_orders(session, symbol=clean_sym) or [],
+                            exit_side=exit_side, include_link=True,
+                        )
+                        if live_tps and sum(self.extract_order_qty(x) for x in live_tps) >= max(0.0, actual_qty * 0.90):
+                            logger.info(f"Updated TP confirmed live on exchange for {clean_sym} after status {st} (Skipped duplicate restore).")
+                            return True
+                    except Exception:
+                        pass
                 logger.warning(f"Could not place updated TP for {clean_sym}: {res}")
                 clean_prev_tp = round_price(clean_sym, prev_tp_price) if prev_tp_price > 0 else 0.0
                 if clean_prev_tp > 0 and clean_prev_tp != tp_payload["price"]:
                     restore_tp = dict(tp_payload, price=clean_prev_tp)
-                    st_r, _ = await self.shark_post(session, "/v1/order/place-order", restore_tp)
+                    st_r, _ = await self.shark_post(
+                        session, "/v1/order/place-order", restore_tp, _retry_on_exc=False
+                    )
                     if st_r in (200, 201):
                         logger.warning(f"🛡️ Restored previous TP for {clean_sym} at {clean_prev_tp} after new TP failure.")
                 return False
@@ -4072,7 +4238,7 @@ class SharkExchangeExecutor:
                 "symbol": clean_sym,
                 "quantity": clean_qty
             }
-            st, res = await self.shark_post(session, "/v1/order/place-order", payload)
+            st, res = await self.shark_post(session, "/v1/order/place-order", payload, _retry_on_exc=False)
             if st not in (200, 201) and (
                 "exceeds remaining position size" in str(res).lower()
                 or "3025" in str(res)
@@ -4095,7 +4261,7 @@ class SharkExchangeExecutor:
                         if retry_qty > still_qty:
                             retry_qty = still_qty
                         payload["quantity"] = retry_qty
-                        st, res = await self.shark_post(session, "/v1/order/place-order", payload)
+                        st, res = await self.shark_post(session, "/v1/order/place-order", payload, _retry_on_exc=False)
             if st in (200, 201):
                 logger.info(f"Position for {clean_sym} closed at MARKET on Shark Exchange ({reason}).")
                 self.__dict__.setdefault("_bot_closed_symbols_ts", {})[clean_sym] = time.time()
@@ -5746,14 +5912,19 @@ class SharkExchangeExecutor:
                         await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
                         self._tp_sl_heal_lock[sym + "_sl"] = time.time()
 
-                # 2. Check if existing SL order is beyond liquidation or too tight:
+                # 2. Check if existing SL order is duplicated, oversized/undersized, beyond liquidation, or too tight:
                 elif sl_orders and pos_qty_abs > 0:
-                    # Check if existing SL order quantity is misaligned with live position (scale-in or partial TP fills)
+                    if len(sl_orders) > 1:
+                        sl_orders = await self._purge_excess_protective_orders(
+                            session, sym, sl_orders, pos_qty_abs,
+                            kind="SL", direction=direction, live_liq=live_liq,
+                        )
+                    # Check if existing SL order quantity is misaligned with live position (scale-in or partial fills)
                     total_sl_qty = sum(self.extract_order_qty(o) for o in sl_orders)
-                    if total_sl_qty > 0 and (total_sl_qty < (pos_qty_abs * 0.90) or total_sl_qty > (pos_qty_abs * 1.10)):
+                    if total_sl_qty > 0 and (len(sl_orders) > 1 or total_sl_qty < (pos_qty_abs * 0.90) or total_sl_qty > (pos_qty_abs * 1.10)):
                         last_heal = self._tp_sl_heal_lock.get(sym + "_sl_scalein", 0)
-                        if time.time() - last_heal > 60:
-                            logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order covers {total_sl_qty}. Resizing SL to match exact remaining position size!")
+                        if len(sl_orders) > 1 or (time.time() - last_heal > 60):
+                            logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order(s) cover {total_sl_qty} (count={len(sl_orders)}). Resizing SL to match exact remaining position size!")
                             st_heal = state_entry or self._load_direction_matched_state(sym, direction)
                             sl_p_cur = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("price") or (st_heal.get("cur_sl") if st_heal else 0) or safe_sl_threshold)
                             safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq)
@@ -5821,43 +5992,16 @@ class SharkExchangeExecutor:
                                                 pass
                                     break
 
-                # TP HEAL & SCALE-IN: Purge duplicate/oversized TPs, or re-place 100% 1-TP if missing/undersized
-                total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
+                # TP HEAL & SCALE-IN: Purge duplicate/oversized TPs, or re-place/resize 100% 1-TP if missing/mismatched
                 tp1_already_hit = bool(state_entry and state_entry.get("tp1_hit"))
-                if pos_qty_abs > 0 and len(tp_orders) > 1 and total_tp_qty > (pos_qty_abs * 1.15):
-                    def _tp_keep_sort_key(ord_obj):
-                        q_val = self.extract_order_qty(ord_obj)
-                        exact_match = 0 if abs(q_val - pos_qty_abs) <= (pos_qty_abs * 0.05) else 1
-                        ts_s = str(ord_obj.get("createTime") or ord_obj.get("createdAt") or ord_obj.get("time") or "9999")
-                        oid_s = str(ord_obj.get("orderId") or ord_obj.get("id") or ord_obj.get("clientOrderId") or "")
-                        return (exact_match, ts_s, oid_s)
-
-                    sorted_tps = sorted(tp_orders, key=_tp_keep_sort_key)
-                    kept_tps = list(sorted_tps)
-                    rem_tp_qty = total_tp_qty
-                    for dup_tp in reversed(sorted_tps[1:]):
-                        if rem_tp_qty <= (pos_qty_abs * 1.05):
-                            break
-                        del_p = self._build_delete_params(dup_tp)
-                        if not del_p:
-                            continue
-                        try:
-                            st_dup, _ = await self.shark_delete(session, "/v1/order/delete-order", del_p)
-                            if st_dup in (200, 201):
-                                q_dup = self.extract_order_qty(dup_tp)
-                                rem_tp_qty = max(0.0, rem_tp_qty - q_dup)
-                                kept_tps.remove(dup_tp)
-                                logger.warning(
-                                    f"🧹 {sym}: Cancelled duplicate TP order {del_p} (qty={q_dup}, "
-                                    f"remaining_tp_qty={rem_tp_qty} vs pos={pos_qty_abs})"
-                                )
-                        except Exception as dup_err:
-                            logger.debug(f"Duplicate TP cancel failed for {sym} {del_p}: {dup_err}")
-                    tp_orders = kept_tps
-                    current_tp_count = len(tp_orders)
-                    total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
+                tp_orders = await self._purge_excess_protective_orders(
+                    session, sym, tp_orders, pos_qty_abs, kind="TP"
+                )
+                current_tp_count = len(tp_orders)
+                total_tp_qty = sum(self.extract_order_qty(o) for o in tp_orders)
 
                 is_tp_undersized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count > 0 and total_tp_qty > 0 and total_tp_qty < (pos_qty_abs * 0.95))
+                is_tp_oversized = (not tp1_already_hit and pos_qty_abs > 0 and current_tp_count == 1 and total_tp_qty > (pos_qty_abs * 1.15))
 
                 # Realign distant TP strictly ONCE per position to avoid infinite cancellation/replacement loops
                 # Target floor: 2.2R for Breakdown continuation, 1.5R for standard
@@ -5895,18 +6039,21 @@ class SharkExchangeExecutor:
                             ):
                                 has_distant_tp1 = True
 
-                should_heal_tp = (current_tp_count == 0 or is_tp_undersized or has_distant_tp1) and pos_qty_abs > 0 and tps_hit == 0 and not tp1_already_hit
+                should_heal_tp = (current_tp_count == 0 or is_tp_undersized or is_tp_oversized or has_distant_tp1) and pos_qty_abs > 0 and tps_hit == 0 and not tp1_already_hit
                 if should_heal_tp:
                     last_heal = self._tp_sl_heal_lock.get(sym + "_tp", 0)
                     never_healed = last_heal == 0  # Fresh fill — first time we see 0 TPs
                     if never_healed or (time.time() - last_heal > 60):
                         trailed_tp_val = float((st_heal.get("tp1") if st_heal else 0) or 0)
-                        if (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
+                        if is_tp_oversized and tp_orders:
+                            live_tp_px = float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or trailed_tp_val or 0)
+                            calc_tp1 = round_price(sym, live_tp_px) if live_tp_px > 0 else round_price(sym, entry_price)
+                        elif (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
                             calc_tp1 = round_price(sym, trailed_tp_val)
                         else:
                             tp_risk_step = orig_risk_step if (is_sl_protected_or_be and orig_risk_step > 0) else risk_step
                             calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
-                        reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal"))
+                        reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("oversized TP resize" if is_tp_oversized else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal")))
                         logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
                         st_heal = state_entry or self._load_direction_matched_state(sym, direction)
                         orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
