@@ -8462,6 +8462,123 @@ class TestRetestGuardAndTpDedup(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.clear()
             mc.MARKET_CACHE.update(orig_mc)
 
+    async def test_sl_lock_timeout_precheck_duplicate_sl_purge_and_oversized_tp_resize(self):
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["DOGEUSDT"] = {"price_precision": 4, "qty_precision": 0, "min_qty": 1.0, "min_notional": 5.0}
+
+            ex_sl = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_sl.send_alert = AsyncMock()
+            sl_store = [{
+                "orderId": "sl_orig", "symbol": "DOGEUSDT", "type": "STOP_MARKET",
+                "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY",
+                "stopLossPrice": "0.0468", "quantity": "2213",
+            }]
+            sl_posts = []
+
+            async def _sl_ords(_s, symbol=None):
+                return list(sl_store)
+
+            async def _sl_pos(_s, sym):
+                return {"positionId": "pos_doge", "symbol": "DOGEUSDT", "positionType": "SHORT", "quantity": "2213", "entryPrice": "0.0458"}
+
+            async def _sl_del(_s, endpoint, payload):
+                await asyncio.sleep(0.01)
+                oid = payload.get("orderId")
+                sl_store[:] = [o for o in sl_store if str(o.get("orderId")) != str(oid)]
+                return 200, {"status": "CANCELLED"}
+
+            async def _sl_post(_s, endpoint, payload, _retry_on_exc=True, **_kw):
+                await asyncio.sleep(0.02)
+                if endpoint == "/v1/order/place-order" and payload.get("type") == "STOP_MARKET":
+                    sl_posts.append((dict(payload), _retry_on_exc))
+                    sl_store.append({
+                        "orderId": f"sl_new_{len(sl_posts)}", "symbol": "DOGEUSDT", "type": "STOP_MARKET",
+                        "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY",
+                        "stopLossPrice": str(payload.get("stopLossPrice")), "quantity": str(payload.get("quantity")),
+                    })
+                return 200, {"data": {"orderId": "sl_new_1"}}
+
+            ex_sl.get_open_orders = AsyncMock(side_effect=_sl_ords)
+            ex_sl.get_open_position = AsyncMock(side_effect=_sl_pos)
+            ex_sl.shark_delete = AsyncMock(side_effect=_sl_del)
+            ex_sl.shark_post = AsyncMock(side_effect=_sl_post)
+
+            res_a, res_b = await asyncio.gather(
+                ex_sl.modify_stop_loss(MagicMock(), "DOGEUSDT", "SELL", 0.0465, 2213),
+                ex_sl.modify_stop_loss(MagicMock(), "DOGEUSDT", "SELL", 0.0465, 2213),
+            )
+            self.assertTrue(res_a and res_b)
+            self.assertEqual(len(sl_posts), 1)
+            self.assertFalse(sl_posts[0][1])
+
+            ex_fp_sl = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_fp_sl.send_alert = AsyncMock()
+            ex_fp_sl.get_wallet_balance_summary = AsyncMock(return_value="")
+            fp_sl_posts = []
+
+            async def _fp_sl_post(_s, endpoint, payload, _retry_on_exc=True, **_kw):
+                fp_sl_posts.append((payload.get("type"), _retry_on_exc))
+                if payload.get("type") == "STOP_MARKET":
+                    return 500, "simulated socket timeout after accept"
+                return 200, {"data": {"orderId": "tp_ok_sltest"}}
+
+            ex_fp_sl.shark_post = AsyncMock(side_effect=_fp_sl_post)
+            ex_fp_sl.get_open_orders = AsyncMock(side_effect=[
+                [{"orderId": "sl_landed", "symbol": "DOGEUSDT", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "stopLossPrice": "0.0465", "quantity": "2213"}],
+                [],
+            ])
+            with patch("state.get_latest_symbol_state", return_value={}):
+                await ex_fp_sl.execute_fill_protection(
+                    MagicMock(), "DOGEUSDT", "SELL", "pos_doge", 2213,
+                    sl=0.0465, tp1=0.0445, tp2=0.0445, fill_price=0.0458,
+                )
+            sl_fp_attempts = [p for p in fp_sl_posts if p[0] == "STOP_MARKET"]
+            self.assertEqual(len(sl_fp_attempts), 1)
+            self.assertFalse(sl_fp_attempts[0][1])
+
+            ex_dup_sl = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_dup_sl.enabled = True
+            ex_dup_sl.leverage = 10
+            ex_dup_sl.send_alert = AsyncMock()
+            ex_dup_sl.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            ex_dup_sl.modify_stop_loss = AsyncMock(return_value=True)
+            ex_dup_sl.place_tp_limits = AsyncMock(return_value=True)
+            ex_dup_sl.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+            ex_dup_sl._tp_order_count_cache["DOGEUSDT"] = 1
+            ex_dup_sl._known_live_positions["DOGEUSDT"] = {"symbol": "DOGEUSDT", "positionId": "pos_doge"}
+            ex_dup_sl.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "pos_doge", "symbol": "DOGEUSDT", "positionType": "SHORT",
+                "quantity": "2213", "entryPrice": "0.0458", "markPrice": "0.04575", "liquidationPrice": "0.0550",
+            }])
+            ex_dup_sl.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "DOGEUSDT", "orderId": "68035447", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY", "stopLossPrice": "0.0465", "quantity": "2213", "createTime": "2026-12-18T04:49:00.000Z"},
+                {"symbol": "DOGEUSDT", "orderId": "68035499", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY", "stopLossPrice": "0.0465", "quantity": "2213", "createTime": "2026-12-18T04:49:00.150Z"},
+                {"symbol": "DOGEUSDT", "orderId": "68035432", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "4425"},
+            ])
+            st_doge = {
+                "direction": "SELL", "outcome": "PENDING", "entry": 0.0458,
+                "initial_sl": 0.0465, "cur_sl": 0.0465, "tp1": 0.0445, "target_r": 1.85,
+            }
+            with patch("state.get_latest_symbol_state", return_value=st_doge), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.04575)):
+                await ex_dup_sl.sync_and_manage_live_orders(MagicMock())
+
+            ex_dup_sl.shark_delete.assert_awaited_once_with(
+                ex_dup_sl.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "68035499"}
+            )
+            ex_dup_sl.modify_stop_loss.assert_not_awaited()
+            ex_dup_sl.place_tp_limits.assert_awaited_once()
+            self.assertAlmostEqual(float(ex_dup_sl.place_tp_limits.call_args.args[4]), 0.0445, places=4)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
 
 if __name__ == "__main__":
     unittest.main()
