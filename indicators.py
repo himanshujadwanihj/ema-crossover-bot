@@ -1604,3 +1604,399 @@ def compute_failed_breakout_early_cut_sl(
     if current_sl > 0 and cand_sl >= current_sl * 0.9990:
         return None
     return cand_sl
+
+
+def evaluate_sl_protection_plan(
+    *,
+    direction: str,
+    entry_price: float,
+    risk_step: float,
+    mark_price: float,
+    live_sl_price: float,
+    shock_risk_step: float = 0.0,
+    tp1: float = 0.0,
+    state_entry: dict | None = None,
+    peak_r_cached: float = 0.0,
+    age_minutes: float | None = None,
+    is_commodity: bool = False,
+    is_stock: bool = False,
+    is_btc_or_eth: bool = False,
+    adx1: float | None = None,
+    adx1_prev: float | None = None,
+    shock_ctx: dict | None = None,
+    sweep_ctx: dict | None = None,
+    reclaim_snap: dict | None = None,
+    tf_label: str = "1H",
+    night_active: bool = False,
+    cont_entry_sl: float = 0.0,
+    lock_ages: dict[str, float] | None = None,
+    done_locks: set[str] | None = None,
+) -> dict:
+    """
+    Unified SL & Profit-Lock Decision Engine:
+    Evaluates all trailing, sweep, auto-BE, night, continuation, and early-cut rules in one pure pass
+    and returns candidate actions ordered so the highest protective SL wins monotonically.
+    """
+    empty_res = {"new_peak_r": float(peak_r_cached or 0.0), "persist_peak": False, "was_armed": False, "candidates": []}
+    if entry_price <= 0 or risk_step <= 0 or mark_price <= 0:
+        return empty_res
+
+    st = state_entry or {}
+    ages = lock_ages or {}
+    done = done_locks or set()
+    is_buy = str(direction or "").upper() in ("BUY", "LONG")
+    dir_norm = "BUY" if is_buy else "SELL"
+
+    is_at_be = (live_sl_price > 0 and entry_price > 0) and (
+        (live_sl_price >= entry_price * 0.9995) if is_buy else (live_sl_price <= entry_price * 1.0005)
+    )
+    tp1_hit = bool(st.get("tp1_hit"))
+    trail_stage = int(st.get("trail_stage") or 0)
+    st_sig = str(st.get("direction") or st.get("signal") or "").upper()
+    st_dir_ok = (not st_sig) or ((st_sig in ("BUY", "LONG")) == is_buy)
+    uk = str(st.get("unique_key") or "")
+    is_btc_3m = ("3M_BTC_SCALP" in uk)
+
+    prog_r = ((mark_price - entry_price) if is_buy else (entry_price - mark_price)) / risk_step
+    prog_pct = ((mark_price - entry_price) / entry_price) if is_buy else ((entry_price - mark_price) / entry_price)
+    prev_peak_r = max(
+        float(peak_r_cached or 0.0),
+        float(st.get("full_trail_peak_r") or 0.0) if st_dir_ok else 0.0,
+    )
+    was_armed = bool(st_dir_ok and st.get("full_trail_armed"))
+    choppy_regime = (
+        bool(st["is_choppy_entry"])
+        if (adx1 is None and st and st.get("is_choppy_entry") is not None)
+        else is_choppy_adx_regime(adx1=adx1, adx1_prev=adx1_prev, entry_adx=st.get("entry_adx"))
+    )
+    implied_tp_r = (abs(float(tp1) - entry_price) / risk_step) if (tp1 and entry_price > 0 and risk_step > 0) else 0.0
+    st_target_raw = float(st.get("target_r") or 0.0)
+    is_full_trail = bool(
+        st.get("full_trail_mode")
+        or is_btc_3m
+        or st_target_raw >= 1.35
+        or implied_tp_r >= 1.35
+    )
+    sw_opp = (not is_commodity and not is_stock) and bool(
+        (is_buy and (sweep_ctx or {}).get("sweep_down"))
+        or ((not is_buy) and (sweep_ctx or {}).get("sweep_up"))
+    )
+
+    candidates = []
+    has_be_or_profit_trigger = False
+    new_peak_r = max(prev_peak_r, prog_r)
+
+    # 1. Full 1:1+ Runner Trail
+    if is_full_trail:
+        trig_r_ft = float(st.get("trail_trigger_r") or FULL_TRAIL_DEFAULT_TRIGGER_R)
+        lock_r_ft = float(st.get("trail_lock_r") or FULL_TRAIL_DEFAULT_LOCK_R)
+        gap_r_ft = resolve_full_trail_gap_r(
+            is_choppy=choppy_regime,
+            is_btc_3m=is_btc_3m,
+            explicit_gap_r=float(st.get("trail_gap_r") or 0.0),
+        )
+        if sw_opp:
+            gap_r_ft = min(gap_r_ft, 0.25)
+        cand_ft_sl, computed_peak, _ = compute_full_trail_step_sl(
+            direction=dir_norm,
+            entry_price=entry_price,
+            risk_step=risk_step,
+            mark_price=mark_price,
+            current_sl=live_sl_price,
+            peak_r=prev_peak_r,
+            trigger_r=trig_r_ft,
+            lock_r=lock_r_ft,
+            gap_r=gap_r_ft,
+            already_armed=was_armed,
+        )
+        new_peak_r = max(new_peak_r, computed_peak)
+        if cand_ft_sl is not None and ages.get("_full_trail", float("inf")) >= 12.0:
+            has_be_or_profit_trigger = True
+            candidates.append({
+                "rule": "full_trail",
+                "priority": 100,
+                "target_sl": float(cand_ft_sl),
+                "lock_suffix": "_full_trail",
+                "extra_lock_suffixes": ["_continuation_trail"],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {
+                    "be_hit": True,
+                    "be_hit_time_shield": True,
+                    "full_trail_armed": True,
+                    "full_trail_peak_r": round(new_peak_r, 3),
+                },
+                "meta": {
+                    "new_peak_r": new_peak_r,
+                    "prev_peak_r": prev_peak_r,
+                    "was_armed": was_armed,
+                    "gap_r": gap_r_ft,
+                },
+            })
+
+    if was_armed and is_at_be:
+        has_be_or_profit_trigger = True
+
+    # 2. BTC 15M Sweep Shield & Mid-Profit Lock
+    if sw_opp and ages.get("_btc_sweep_lock", float("inf")) >= 20.0 and prog_r >= 0.75:
+        sw_lock_r = MID_PROFIT_LOCK_R if prog_r >= 0.90 else 0.35
+        cand_sw = compute_mid_profit_lock_sl(
+            direction=dir_norm, entry_price=entry_price, risk_step=risk_step,
+            mark_price=mark_price, current_sl=live_sl_price,
+            trigger_r=0.75, lock_r=sw_lock_r, allow_below_entry=False,
+        )
+        if cand_sw is not None:
+            has_be_or_profit_trigger = True
+            candidates.append({
+                "rule": "btc_sweep",
+                "priority": 90,
+                "target_sl": float(cand_sw),
+                "lock_suffix": "_btc_sweep_lock",
+                "extra_lock_suffixes": ["_auto_be"],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {
+                    "continuation_trailed": True,
+                    "chop_be_locked": False,
+                    "be_hit": True,
+                    "be_hit_time_shield": True,
+                },
+                "meta": {"prog_r": prog_r, "desc": f"BTC 15M LIQUIDITY-SWEEP SHIELD ({sw_lock_r:+.2f}R LOCKED)"},
+            })
+    elif sw_opp and ages.get("_btc_sweep_pre", float("inf")) >= 20.0 and (prog_r >= 0.40 or new_peak_r >= 0.45) and prog_pct >= 0.0030:
+        sl_pct_sw = max(risk_step / max(entry_price, 1e-9), 1e-6)
+        sw_be_r = min(0.25, 0.0012 / sl_pct_sw)
+        cand_sw_pre = compute_mid_profit_lock_sl(
+            direction=dir_norm, entry_price=entry_price, risk_step=risk_step,
+            mark_price=mark_price, current_sl=live_sl_price,
+            trigger_r=0.20, lock_r=sw_be_r, min_mark_gap_pct=0.0015, allow_below_entry=False,
+        )
+        if cand_sw_pre is not None:
+            has_be_or_profit_trigger = True
+            candidates.append({
+                "rule": "btc_sweep_pre",
+                "priority": 85,
+                "target_sl": float(cand_sw_pre),
+                "lock_suffix": "_btc_sweep_pre",
+                "extra_lock_suffixes": ["_auto_be"],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {
+                    "continuation_trailed": True,
+                    "chop_be_locked": False,
+                    "be_hit": True,
+                    "be_hit_time_shield": True,
+                },
+                "meta": {"prog_r": prog_r, "desc": "BTC 15M SWEEP CTC BREAKEVEN LOCK (+0.12% PROTECTED)"},
+            })
+
+    is_mid_eligible = bool(
+        is_full_trail and (
+            st.get("full_trail_mode") or is_btc_3m or st_target_raw <= 0.0
+        )
+    )
+    if is_mid_eligible and prog_r >= MID_PROFIT_LOCK_TRIGGER_R and ages.get("_mid_lock", float("inf")) >= 20.0:
+        cand_mid = compute_mid_profit_lock_sl(
+            direction=dir_norm, entry_price=entry_price, risk_step=risk_step,
+            mark_price=mark_price, current_sl=live_sl_price,
+            trigger_r=MID_PROFIT_LOCK_TRIGGER_R, lock_r=MID_PROFIT_LOCK_R,
+        )
+        if cand_mid is not None:
+            has_be_or_profit_trigger = True
+            candidates.append({
+                "rule": "mid_lock",
+                "priority": 92,
+                "target_sl": float(cand_mid),
+                "lock_suffix": "_mid_lock",
+                "extra_lock_suffixes": ["_auto_be"],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {
+                    "continuation_trailed": True,
+                    "chop_be_locked": False,
+                    "be_hit": True,
+                    "be_hit_time_shield": True,
+                },
+                "meta": {"prog_r": prog_r, "desc": f"MID-PROFIT LOCK ARMED (+{MID_PROFIT_LOCK_R:.2f}R @ +{MID_PROFIT_LOCK_TRIGGER_R:g}R)"},
+            })
+
+    # 3. BE Shields (Auto-BE / Chop Cash-Lock, Night BE, Anti-Shock BE)
+    if (not is_at_be) and (not tp1_hit) and trail_stage <= 0:
+        eff_target_r = st_target_raw if st_target_raw > 0 else (
+            FULL_TRAIL_BREAKOUT_TARGET_R
+            if ("3M_BTC_SCALP" in uk or "1H_RangeBreak" in uk or "Squeeze" in uk or "RunawayChase" in uk)
+            else (FULL_TRAIL_DEFAULT_TARGET_R if st.get("full_trail_mode") else 1.5)
+        )
+        is_full_trail_be = bool(
+            st.get("full_trail_mode")
+            or is_btc_3m
+            or ((not st) and implied_tp_r >= MIN_LP_FRONTRUN_R)
+            or st_target_raw in (
+                FULL_TRAIL_CHOP_TARGET_R, FULL_TRAIL_DEFAULT_TARGET_R,
+                FULL_TRAIL_BREAKOUT_CHOP_R, FULL_TRAIL_BREAKOUT_TARGET_R,
+            )
+        )
+        auto_be_r, be_buf_pct = resolve_regime_auto_be_params(
+            target_r=eff_target_r,
+            is_choppy=choppy_regime,
+            is_btc_or_eth_squeeze=bool(is_btc_or_eth and ("1H_SqueezeBreakout" in uk or "1H_RangeBreak" in uk)),
+            explicit_auto_be_r=float(st.get("auto_be_r") or 0.0),
+            is_eth_tight_squeeze=bool(("15M_TightSqueeze" in uk) or st.get("is_eth_tight_squeeze")),
+            is_full_trail=is_full_trail_be,
+        )
+        if auto_be_r > 0 and prog_r >= auto_be_r and ages.get("_auto_be", float("inf")) > 120.0:
+            has_be_or_profit_trigger = True
+            is_chop_lock = bool(choppy_regime and be_buf_pct >= 0.0020)
+            be_sl_t = entry_price * ((1.0 + be_buf_pct) if is_buy else (1.0 - be_buf_pct))
+            candidates.append({
+                "rule": "auto_be",
+                "priority": 80,
+                "target_sl": float(be_sl_t),
+                "lock_suffix": "_auto_be",
+                "extra_lock_suffixes": [],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {"be_hit": True, "be_hit_time_shield": True, "chop_be_locked": is_chop_lock},
+                "meta": {
+                    "auto_be_r": auto_be_r,
+                    "is_chop_lock": is_chop_lock,
+                    "lock_hdr": "CHOP CASH-LOCK" if is_chop_lock else "AUTO-BREAKEVEN",
+                    "lock_note": "+0.22% Cash-in-Hand" if is_chop_lock else "+0.12% Fee-Buffered BE",
+                },
+            })
+
+        if night_active and prog_r >= 0.50 and ages.get("_night_be", float("inf")) > 120.0:
+            has_be_or_profit_trigger = True
+            night_sl_t = entry_price * (1.0012 if is_buy else 0.9988)
+            candidates.append({
+                "rule": "night_be",
+                "priority": 75,
+                "target_sl": float(night_sl_t),
+                "lock_suffix": "_night_be",
+                "extra_lock_suffixes": [],
+                "is_trailed": True,
+                "persist_be_hit": True,
+                "state_updates": {"be_hit": True, "be_hit_time_shield": True, "night_be_locked": True},
+                "meta": {},
+            })
+
+        s_ctx = shock_ctx or {}
+        if (
+            (not is_commodity and not is_stock)
+            and s_ctx.get("active")
+            and s_ctx.get("direction")
+            and s_ctx.get("direction") != dir_norm
+            and ages.get("_shock_be", float("inf")) > 120.0
+        ):
+            s_step = shock_risk_step if shock_risk_step > 0 else risk_step
+            shock_reached = (
+                (is_buy and mark_price >= entry_price + 0.70 * s_step)
+                or ((not is_buy) and mark_price <= entry_price - 0.70 * s_step)
+            )
+            if shock_reached:
+                has_be_or_profit_trigger = True
+                shock_sl_t = entry_price * (1.0005 if is_buy else 0.9995)
+                candidates.append({
+                    "rule": "shock_be",
+                    "priority": 70,
+                    "target_sl": float(shock_sl_t),
+                    "lock_suffix": "_shock_be",
+                    "extra_lock_suffixes": [],
+                    "is_trailed": True,
+                    "persist_be_hit": True,
+                    "state_updates": {"be_hit_time_shield": True},
+                    "meta": {"shock_dir": s_ctx.get("direction")},
+                })
+
+    # 4. Continuation Entry-SL Ratchet (0.50% safe cushion)
+    st_pending = (not st) or str(st.get("outcome") or "PENDING").upper() == "PENDING"
+    if cont_entry_sl > 0 and st_dir_ok and st_pending and ages.get("_cont_entry_sl", float("inf")) > 120.0:
+        cushion_ok = (mark_price >= cont_entry_sl * 1.005) if is_buy else (mark_price <= cont_entry_sl * 0.995)
+        tighter_ok = (
+            live_sl_price <= 0
+            or (is_buy and cont_entry_sl > live_sl_price * 1.002)
+            or ((not is_buy) and cont_entry_sl < live_sl_price * 0.998)
+        )
+        if cushion_ok and tighter_ok:
+            cont_is_be = (is_buy and cont_entry_sl >= entry_price * 0.9995) or ((not is_buy) and cont_entry_sl <= entry_price * 1.0005)
+            candidates.append({
+                "rule": "cont_entry_sl",
+                "priority": 65,
+                "target_sl": float(cont_entry_sl),
+                "lock_suffix": "_cont_entry_sl",
+                "extra_lock_suffixes": ["_continuation_trail"],
+                "is_trailed": cont_is_be,
+                "persist_be_hit": False,
+                "state_updates": {"cur_sl": float(cont_entry_sl), "continuation_trailed": True},
+                "meta": {},
+            })
+
+    # 5. Early Loss-Cutting Capital Shields (only when NOT at BE, NOT tp1_hit, NOT triggered for BE/trail this tick)
+    if (not is_btc_3m) and (not tp1_hit) and (not is_at_be) and (not has_be_or_profit_trigger) and age_minutes is not None:
+        if "_failed_reclaim_done" not in done and reclaim_snap:
+            cand_fb = compute_failed_breakout_early_cut_sl(
+                direction=dir_norm,
+                entry_price=entry_price,
+                risk_step=risk_step,
+                mark_price=mark_price,
+                current_sl=live_sl_price,
+                age_minutes=age_minutes,
+                tf_label=tf_label,
+                two_bar_below_ema26=bool(reclaim_snap.get("two_bar_below_ema26")),
+                two_bar_above_ema26=bool(reclaim_snap.get("two_bar_above_ema26")),
+            )
+            if cand_fb is not None:
+                candidates.append({
+                    "rule": "failed_breakout",
+                    "priority": 40,
+                    "target_sl": float(cand_fb),
+                    "lock_suffix": "_failed_reclaim_done",
+                    "extra_lock_suffixes": [],
+                    "is_trailed": False,
+                    "persist_be_hit": False,
+                    "state_updates": {"early_cut_locked": True},
+                    "meta": {"tf_label": tf_label},
+                })
+
+        if "_stagnation_done" not in done:
+            cand_stag = compute_pre_tp_stagnation_sl(
+                direction=dir_norm,
+                entry_price=entry_price,
+                risk_step=risk_step,
+                mark_price=mark_price,
+                current_sl=live_sl_price,
+                age_minutes=age_minutes,
+                peak_r=new_peak_r,
+                tf_label=tf_label,
+                adx1=adx1,
+                adx1_prev=adx1_prev,
+                entry_adx=st.get("entry_adx"),
+                is_choppy_entry=st.get("is_choppy_entry"),
+            )
+            if cand_stag is not None:
+                cand_stag_be = (is_buy and cand_stag >= entry_price) or ((not is_buy) and cand_stag <= entry_price)
+                candidates.append({
+                    "rule": "stagnation",
+                    "priority": 30,
+                    "target_sl": float(cand_stag),
+                    "lock_suffix": "_stagnation_done",
+                    "extra_lock_suffixes": [],
+                    "is_trailed": cand_stag_be,
+                    "persist_be_hit": False,
+                    "state_updates": {"early_cut_locked": True},
+                    "meta": {"age_minutes": age_minutes, "peak_r": new_peak_r},
+                })
+
+    # Rank: most favorable protective SL first; tie-break by explicit rule priority
+    candidates.sort(
+        key=lambda c: (c["target_sl"] if is_buy else -c["target_sl"], c["priority"]),
+        reverse=True,
+    )
+    persist_peak = bool((was_armed or new_peak_r >= 0.35) and new_peak_r >= prev_peak_r + 0.15)
+    return {
+        "new_peak_r": new_peak_r,
+        "persist_peak": persist_peak,
+        "was_armed": was_armed,
+        "sw_opp": sw_opp,
+        "candidates": candidates,
+    }

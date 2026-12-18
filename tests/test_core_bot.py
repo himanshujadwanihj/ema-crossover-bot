@@ -8912,5 +8912,92 @@ class TestRetestGuardAndTpDedup(unittest.IsolatedAsyncioTestCase):
             mc.MARKET_CACHE.update(orig_mc)
 
 
+class TestUnifiedSLProtectionPlan(unittest.TestCase):
+    def test_priority_ranking_early_cut_suppression_and_peak_persistence(self):
+        import indicators
+
+        # 1. BUY: Auto-BE (+0.12% = 100.12) outranks Anti-Shock BE (+0.05% = 100.05),
+        #    and early-cut rules stay suppressed while a BE/profit trigger is active.
+        plan_buy = indicators.evaluate_sl_protection_plan(
+            direction="BUY",
+            entry_price=100.0,
+            risk_step=1.0,
+            mark_price=100.90,
+            live_sl_price=99.0,
+            age_minutes=120.0,
+            shock_ctx={"active": True, "direction": "SELL"},
+            reclaim_snap={"two_bar_below_ema26": True, "two_bar_above_ema26": False},
+            state_entry={"target_r": 1.5},
+        )
+        rules_buy = [c["rule"] for c in plan_buy["candidates"]]
+        self.assertGreaterEqual(len(rules_buy), 2)
+        self.assertEqual(rules_buy[0], "auto_be")
+        self.assertAlmostEqual(plan_buy["candidates"][0]["target_sl"], 100.12, places=4)
+        self.assertIn("shock_be", rules_buy)
+        self.assertAlmostEqual(
+            next(c["target_sl"] for c in plan_buy["candidates"] if c["rule"] == "shock_be"),
+            100.05,
+            places=4,
+        )
+        self.assertNotIn("failed_breakout", rules_buy)
+        self.assertNotIn("stagnation", rules_buy)
+
+        # 2. SELL symmetry: lowest target_sl (99.88) outranks shock_be (99.95).
+        plan_sell = indicators.evaluate_sl_protection_plan(
+            direction="SELL",
+            entry_price=100.0,
+            risk_step=1.0,
+            mark_price=99.10,
+            live_sl_price=101.0,
+            shock_ctx={"active": True, "direction": "BUY"},
+            state_entry={"target_r": 1.5},
+        )
+        self.assertEqual(plan_sell["candidates"][0]["rule"], "auto_be")
+        self.assertAlmostEqual(plan_sell["candidates"][0]["target_sl"], 99.88, places=4)
+
+        # 3. Full Trail outranks Mid-Lock and BTC Sweep when runner exceeds 1.8R.
+        plan_runner = indicators.evaluate_sl_protection_plan(
+            direction="BUY",
+            entry_price=100.0,
+            risk_step=1.0,
+            mark_price=102.0,
+            live_sl_price=99.0,
+            is_btc_or_eth=True,
+            sweep_ctx={"sweep_up": False, "sweep_down": True},
+            state_entry={"full_trail_mode": True, "target_r": 1.8},
+        )
+        rules_runner = [c["rule"] for c in plan_runner["candidates"]]
+        self.assertEqual(rules_runner[0], "full_trail")
+        self.assertIn("mid_lock", rules_runner)
+        self.assertIn("btc_sweep", rules_runner)
+        self.assertGreater(
+            plan_runner["candidates"][0]["target_sl"],
+            next(c["target_sl"] for c in plan_runner["candidates"] if c["rule"] == "btc_sweep"),
+        )
+
+        # 4. Monotonic peak persistence threshold (+0.15R step once >= 0.35R or armed).
+        peak_jump = indicators.evaluate_sl_protection_plan(
+            direction="BUY",
+            entry_price=100.0,
+            risk_step=1.0,
+            mark_price=100.40,
+            live_sl_price=99.0,
+            peak_r_cached=0.20,
+        )
+        self.assertTrue(peak_jump["persist_peak"])
+        self.assertAlmostEqual(peak_jump["new_peak_r"], 0.40, places=4)
+
+        peak_small = indicators.evaluate_sl_protection_plan(
+            direction="BUY",
+            entry_price=100.0,
+            risk_step=1.0,
+            mark_price=100.45,
+            live_sl_price=99.0,
+            peak_r_cached=0.40,
+        )
+        self.assertFalse(peak_small["persist_peak"])
+        self.assertAlmostEqual(peak_small["new_peak_r"], 0.45, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()
