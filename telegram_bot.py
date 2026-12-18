@@ -1712,15 +1712,20 @@ async def _fetch_account_positions_snapshot(acc, session) -> dict:
         sl_p = float(p.get("stopLossPrice") or p.get("stopLoss") or st_sym.get("cur_sl") or st_sym.get("initial_sl") or 0)
         tp_p = float(p.get("takeProfitPrice") or p.get("takeProfit") or st_sym.get("tp1") or 0)
 
+        found_sls = []
+        live_sl_qty = 0.0
         found_tps = []
+        live_tp_qty = 0.0
         for o_ord in orders_by_sym.get(sym, []):
             typ_u = str(o_ord.get("type") or "").upper()
             sub_u = str(o_ord.get("subType") or "").upper()
             lnk_u = str(o_ord.get("linkType") or "").upper()
+            oq = acc.extract_order_qty(o_ord) if hasattr(acc, "extract_order_qty") else float(o_ord.get("orderAmount") or o_ord.get("quantity") or o_ord.get("origQty") or 0)
             if typ_u in ("STOP_MARKET", "STOP_LIMIT", "STOP") or lnk_u == "ORDER_SL" or sub_u == "STOP_LOSS":
                 sl_ord = float(o_ord.get("stopLossPrice") or o_ord.get("stopPrice") or o_ord.get("triggerPrice") or o_ord.get("price") or 0)
                 if sl_ord > 0:
-                    sl_p = sl_ord
+                    found_sls.append(sl_ord)
+                    live_sl_qty += oq
             elif typ_u == "LIMIT" and (
                 str(o_ord.get("placeType") or "").upper() == "POSITION"
                 or lnk_u == "ORDER_TP"
@@ -1730,12 +1735,33 @@ async def _fetch_account_positions_snapshot(acc, session) -> dict:
                 tp_ord = float(o_ord.get("price") or 0)
                 if tp_ord > 0:
                     found_tps.append(tp_ord)
+                    live_tp_qty += oq
 
+        if found_sls:
+            sl_p = found_sls[0]
         if found_tps:
             found_tps.sort()
             tp_p = found_tps[-1] if side == "SHORT" else found_tps[0]
             if len(found_tps) == 1:
                 tp_p = found_tps[0]
+
+        health_flags = []
+        if ord_ok:
+            if len(found_sls) == 0:
+                health_flags.append("SL_MISSING")
+                sl_p = 0.0
+            elif len(found_sls) > 1:
+                health_flags.append(f"DUP_SL({len(found_sls)})")
+            if len(found_sls) >= 1 and live_sl_qty > 0 and sz > 0 and abs(live_sl_qty - sz) > (sz * 0.08):
+                health_flags.append(f"SL_QTY({live_sl_qty:g}v{sz:g})")
+
+            if len(found_tps) == 0:
+                health_flags.append("TP_MISSING")
+                tp_p = 0.0
+            elif len(found_tps) > 1:
+                health_flags.append(f"DUP_TP({len(found_tps)})")
+            if len(found_tps) >= 1 and live_tp_qty > 0 and sz > 0 and abs(live_tp_qty - sz) > (sz * 0.08):
+                health_flags.append(f"TP_QTY({live_tp_qty:g}v{sz:g})")
 
         lev = float(p.get("leverage") or getattr(acc, "leverage", 10) or 10)
         if side == "SHORT":
@@ -1755,6 +1781,12 @@ async def _fetch_account_positions_snapshot(acc, session) -> dict:
             "mark": mark_p,
             "sl": sl_p,
             "tp": tp_p,
+            "sl_count": len(found_sls),
+            "tp_count": len(found_tps),
+            "sl_qty": live_sl_qty,
+            "tp_qty": live_tp_qty,
+            "health_flags": health_flags,
+            "ord_ok": ord_ok,
             "upnl_inr": upnl_inr,
             "pct": pct,
         })
@@ -1762,6 +1794,7 @@ async def _fetch_account_positions_snapshot(acc, session) -> dict:
     return {
         "pos_ok": pos_ok,
         "ord_ok": ord_ok,
+        "consec_api_fails": int(getattr(acc, "_consec_api_fail_count", 0)),
         "positions": parsed_positions,
         "resting_orders": resting_orders,
         "total_upnl_inr": tot_unrealized_inr,
@@ -1777,16 +1810,28 @@ def _format_position_lines(parsed_positions: list) -> list[str]:
         icon = "🟢" if p["upnl_inr"] >= 0 else "🔴"
         entry_d = format_price(p["entry"], sym)
         mark_d = format_price(p["mark"], sym)
+        flags = list(p.get("health_flags") or [])
+        ord_ok = p.get("ord_ok", True)
         brackets = []
-        if p["sl"] > 0:
+        if "SL_MISSING" in flags:
+            brackets.append("🛑 SL: 🚨 <b>MISSING</b>")
+        elif p["sl"] > 0:
             brackets.append(f"🛑 SL: <code>{format_price(p['sl'], sym)}</code>")
-        if p["tp"] > 0:
+        if "TP_MISSING" in flags:
+            brackets.append("🎯 TP: 🚨 <b>MISSING</b>")
+        elif p["tp"] > 0:
             brackets.append(f"🎯 TP: <code>{format_price(p['tp'], sym)}</code>")
         bracket_line = f"\n     {' | '.join(brackets)}" if brackets else ""
+        if flags:
+            health_line = f"\n     🚨 <i>Order/SL/TP Issue: {', '.join(flags)}</i>"
+        elif not ord_ok:
+            health_line = "\n     ⚠️ <i>Order book unverified (API retry)</i>"
+        else:
+            health_line = "\n     🛡️ <i>Health: 1 SL + 1 TP Live (Qty Match)</i>"
         lines.append(
             f"  {icon} <b>{sym}</b> [{p['side']}] Qty: {p['qty']}\n"
             f"     Entry: <code>{entry_d}</code> | Mark: <code>{mark_d}</code>"
-            f"{bracket_line}\n"
+            f"{bracket_line}{health_line}\n"
             f"     Floating: <b>{pnl_sign}₹{p['upnl_inr']:,.2f}</b> ({pct_sign}{p['pct']:.2f}%)"
         )
     return lines
@@ -1854,9 +1899,18 @@ async def build_hourly_live_lookout_cards(session, time_str_h: str) -> tuple[str
         upnl_s = "+" if acc_upnl >= 0 else ""
         acc_tag = "👑" if idx == 1 else "👤"
         bal_block = bal_str if bal_str else "💼 <b>Shark Wallet:</b> <i>Temporarily unavailable</i>"
+        all_flags = [fl for pos_i in pos_list for fl in (pos_i.get("health_flags") or [])]
+        api_streak = int(snap.get("consec_api_fails") or 0)
+        if not snap["pos_ok"] or not snap["ord_ok"] or api_streak > 0:
+            acc_health_line = f"🔴 <b>System Health:</b> API Read Issue (fails={api_streak}, pos={snap['pos_ok']}, ord={snap['ord_ok']})"
+        elif all_flags:
+            acc_health_line = f"🚨 <b>System Health:</b> Bracket Issue Detected ({', '.join(all_flags[:4])})"
+        else:
+            acc_health_line = "🛡️ <b>System Health:</b> ✅ API, Orders, SL &amp; TP All Healthy"
         section = (
             f"{acc_tag} <b>[{idx}] {acc.name}</b>\n"
-            f"{bal_block}\n\n"
+            f"{bal_block}\n"
+            f"{acc_health_line}\n\n"
             f"🟢 <b>Active Positions ({len(pos_list)})</b> | Net Floating: <b>{upnl_s}₹{acc_upnl:,.2f}</b>\n"
             f"{pos_str}\n\n"
             f"⏳ <b>Resting Entry Orders ({len(ord_list)}):</b>\n"
@@ -1872,7 +1926,8 @@ async def build_hourly_live_lookout_cards(session, time_str_h: str) -> tuple[str
                 f"👤 <b>Account:</b> {acc.name} (Personal Isolated)\n"
                 f"⏰ <b>Time:</b> {time_str_h}"
                 f"{maint_banner}\n\n"
-                f"{bal_block}\n\n"
+                f"{bal_block}\n"
+                f"{acc_health_line}\n\n"
                 f"🟢 <b>Active Positions ({len(pos_list)})</b> | Floating: <b>{upnl_s}₹{acc_upnl:,.2f}</b>\n"
                 f"{pos_str}\n\n"
                 f"⏳ <b>Resting Entry Orders ({len(ord_list)}):</b>\n"
