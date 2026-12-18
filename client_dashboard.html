@@ -728,7 +728,7 @@
       const active = isRealExchangeSnapshot ? (data.active_positions || []) : [];
       const resting = isRealExchangeSnapshot ? (data.resting_orders || []) : [];
       const closed = isRealExchangeSnapshot
-        ? (data.recent_executed_trades || []).filter(trade => trade.position_id && trade.closed_at && trade.pnl_inr != null)
+        ? (data.recent_executed_trades || []).filter(trade => trade.position_id && trade.closed_at && trade.pnl_inr != null).slice(0, 50)
         : [];
       const cashflowsVerified = isRealExchangeSnapshot && wallet.cashflow_coverage_verified === true;
 

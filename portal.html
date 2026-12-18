@@ -1716,7 +1716,7 @@
         <tr><td class="py-2 font-bold text-white">${escHtml(p.symbol)}</td><td>${escHtml(p.signal)}</td><td>${escHtml(p.quantity)}</td><td>${escHtml(p.entry)}</td><td>${escHtml(p.mark_price)}</td><td class="${p.unrealized_pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(p.unrealized_pnl_inr, (p.unrealized_pnl_inr || 0) >= 0)}</td><td>${escHtml(p.current_sl)} / ${escHtml(p.tp1)}</td></tr>
       `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No active open positions</td></tr>';
 
-      document.getElementById('tbl-closed-trades').innerHTML = (isRealExchangeSnapshot ? (d.recent_executed_trades || []).filter(c => c.position_id && c.closed_at && c.pnl_inr != null) : []).slice(0, 25).map(c => `
+      document.getElementById('tbl-closed-trades').innerHTML = (isRealExchangeSnapshot ? (d.recent_executed_trades || []).filter(c => c.position_id && c.closed_at && c.pnl_inr != null) : []).slice(0, 50).map(c => `
         <tr><td class="py-2 text-slate-400">${escHtml(c.time_ist || (c.closed_at || '').slice(0,16))}</td><td class="font-mono text-[10px] text-slate-500">${escHtml(c.position_id || 'Unavailable')}</td><td class="font-bold text-white">${escHtml(c.symbol)}</td><td>${escHtml(c.signal)}</td><td>${escHtml(c.entry)}</td><td>${escHtml(c.status)}</td><td class="${c.pnl_inr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${fmtInr(c.pnl_inr, (c.pnl_inr || 0) > 0)}</td></tr>
       `).join('') || '<tr><td colspan="7" class="py-4 text-slate-500 text-center">No auditable trade rows received; exchange IDs or history are incomplete</td></tr>';
     }
