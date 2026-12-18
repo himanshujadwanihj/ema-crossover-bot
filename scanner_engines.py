@@ -19,6 +19,25 @@ def to_utc_dt(ts):
     return pd.to_datetime(dt, utc=True)
 
 
+def is_closed_candle_fresh(
+    candle_open_ts,
+    tf_seconds: int,
+    max_after_close_seconds: int,
+    now_utc: datetime | None = None,
+) -> tuple[bool, float]:
+    """
+    Validates that a closed bar (`df.index[-2]`, timestamped at candle OPEN on OHLCV feeds)
+    completed its `tf_seconds` duration and closed within `max_after_close_seconds` of `now_utc`.
+    """
+    if candle_open_ts is None:
+        return False, -1.0
+    candle_open_utc = to_utc_dt(candle_open_ts)
+    ref_now = now_utc or datetime.now(timezone.utc)
+    candle_close_utc = candle_open_utc + timedelta(seconds=int(tf_seconds))
+    seconds_since_close = (ref_now - candle_close_utc).total_seconds()
+    return (0.0 <= seconds_since_close <= float(max_after_close_seconds)), seconds_since_close
+
+
 def ensure_indicators(df: pd.DataFrame) -> pd.DataFrame:
     if df is not None and "adx" in df.columns and "ema_26" in df.columns:
         return df
@@ -70,9 +89,8 @@ async def evaluate_1h_squeeze_and_t5_engine(
         from executor import round_price
 
         sq_candidate = None
-        candle_dt = to_utc_dt(df_1h.index[-2])
-        seconds_since_close = (datetime.now(timezone.utc) - candle_dt).total_seconds()
-        if not (0 <= seconds_since_close <= 3660):
+        fresh_1h, _ = is_closed_candle_fresh(df_1h.index[-2], tf_seconds=3600, max_after_close_seconds=3660)
+        if not fresh_1h:
             return None
 
         recent_12 = df_1h.iloc[-14:-2] if len(df_1h) >= 14 else df_1h.iloc[:-2]
@@ -368,9 +386,11 @@ async def evaluate_1h_squeeze_and_t5_engine(
 
             if sq_signal and candle_ts:
                 c_dt = _parse_iso_dt(candle_ts)
-                if c_dt and (datetime.now(timezone.utc) - c_dt).total_seconds() > 3900:
-                    logger.info(f"FILTERED STALE 1H SIGNAL: {symbol} 1H candle was {(datetime.now(timezone.utc) - c_dt).total_seconds()/60:.1f}m ago while bot was offline.")
-                    sq_signal = None
+                if c_dt:
+                    sq_fresh, sq_age = is_closed_candle_fresh(c_dt, tf_seconds=3600, max_after_close_seconds=3900)
+                    if not sq_fresh:
+                        logger.info(f"FILTERED STALE 1H SIGNAL: {symbol} 1H candle closed {sq_age/60:.1f}m ago while bot was offline.")
+                        sq_signal = None
 
             unique_sq_key = (
                 f"1H_TrapReversal_{trap_direction}_{candle_ts}"
@@ -558,9 +578,8 @@ async def evaluate_15m_runaway_chase_setup(
         from pullback_tracker import SPECIAL_LIST
         from executor import round_price
 
-        c15_dt = to_utc_dt(df_15m_rc.index[-2])
-        secs_15 = (datetime.now(timezone.utc) - c15_dt).total_seconds()
-        if not (0 <= secs_15 <= 1020) or is_coin_on_cooldown(symbol, "15M_RUNAWAY", max_hours=2.0):
+        fresh_15_rc, _ = is_closed_candle_fresh(df_15m_rc.index[-2], tf_seconds=900, max_after_close_seconds=960)
+        if not fresh_15_rc or is_coin_on_cooldown(symbol, "15M_RUNAWAY", max_hours=2.0):
             return None
 
         df_15m_ind = ensure_indicators(df_15m_rc)
@@ -887,9 +906,8 @@ async def evaluate_eth_15m_tight_squeeze_engine(
         from pullback_tracker import SPECIAL_LIST
         from executor import round_price
 
-        c15_dt_sq = to_utc_dt(df_15m_rc.index[-2])
-        secs_15_sq = (datetime.now(timezone.utc) - c15_dt_sq).total_seconds()
-        if not (0 <= secs_15_sq <= 1020) or is_coin_on_cooldown(symbol, "15M_TIGHT_SQUEEZE", max_hours=1.5):
+        fresh_15_sq, _ = is_closed_candle_fresh(df_15m_rc.index[-2], tf_seconds=900, max_after_close_seconds=960)
+        if not fresh_15_sq or is_coin_on_cooldown(symbol, "15M_TIGHT_SQUEEZE", max_hours=1.5):
             return None
 
         df_15m_sq_ind = ensure_indicators(df_15m_rc)
@@ -1108,9 +1126,11 @@ async def evaluate_ema_crossover_engine(
             candle_time_utc = to_utc_dt(df.index[-2])
             now_utc = datetime.now(timezone.utc)
             tf_duration_seconds = tf_seconds_map.get(label, 3600)
-            candle_close_utc = candle_time_utc + timedelta(seconds=tf_duration_seconds)
-            seconds_since_close = (now_utc - candle_close_utc).total_seconds()
-            if not (0 <= seconds_since_close <= tf_duration_seconds):
+            is_fresh_cross, seconds_since_close = is_closed_candle_fresh(
+                candle_time_utc, tf_seconds=tf_duration_seconds,
+                max_after_close_seconds=tf_duration_seconds, now_utc=now_utc,
+            )
+            if not is_fresh_cross:
                 continue
 
             target_trend = "bullish" if signal == "BUY" else "bearish"
