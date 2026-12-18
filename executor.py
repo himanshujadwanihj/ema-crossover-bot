@@ -6696,6 +6696,9 @@ class MultiAccountExecutor:
                 ex_obj._last_sync_at = prev._last_sync_at
                 ex_obj._was_idle = prev._was_idle
                 ex_obj._last_order_placed_at = prev._last_order_placed_at
+                ex_obj._ip_whitelist_blocked_until = float(getattr(prev, "_ip_whitelist_blocked_until", 0.0) or 0.0)
+                ex_obj._last_4009_log_ts = float(getattr(prev, "_last_4009_log_ts", 0.0) or 0.0)
+                ex_obj._consec_api_fail_count = int(getattr(prev, "_consec_api_fail_count", 0) or 0)
             loaded.append(ex_obj)
 
         if not rows:

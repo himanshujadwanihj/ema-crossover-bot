@@ -9282,11 +9282,40 @@ class TestFreshAuditFixes(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(st_pepe)
             self.assertEqual(st_pepe["symbol"], "1000PEPEUSDT")
 
-        # 6. 4009 IP whitelist backoff for tenant/web accounts
+        # 6. 4009 IP whitelist backoff for tenant/web accounts + preservation across reload_accounts
         ex_t = SharkExchangeExecutor("WebTenant", "k1234567890", "s1234567890", "http://127.0.0.1", user_id=9, account_id=55)
         ex_t.shark_get = AsyncMock(return_value=(403, {"error": "4009", "details": "IP address not whitelisted"}))
         await ex_t.get_open_positions(MagicMock())
-        self.assertGreater(float(getattr(ex_t, "_ip_whitelist_blocked_until", 0.0)), _t.monotonic())
+        blocked_until = float(getattr(ex_t, "_ip_whitelist_blocked_until", 0.0))
+        last_log_ts = float(getattr(ex_t, "_last_4009_log_ts", 0.0))
+        self.assertGreater(blocked_until, _t.monotonic())
+
+        from unittest.mock import patch as _patch
+        from executor import MultiAccountExecutor
+        fake_db = MagicMock()
+        fake_db.db_path = ":memory:"
+        fake_db.get_accounts_revision.return_value = 2
+        fake_db.has_open_or_resting_trades.return_value = False
+        fake_db.get_all_configured_accounts.return_value = [{
+            "id": 55,
+            "user_id": 9,
+            "label": "WebTenant",
+            "api_key": "k1234567890",
+            "api_secret": "s1234567890",
+            "bot_enabled": True,
+            "autotrade_allowed": True,
+        }]
+        multi = MultiAccountExecutor.__new__(MultiAccountExecutor)
+        multi.accounts = [ex_t]
+        multi._loaded_accounts_revision = 1
+        multi._loaded_db_path = ":memory:"
+        multi._last_reload_monotonic = 0.0
+        with _patch("executor.get_saas_db", return_value=fake_db):
+            multi.reload_accounts(force=True)
+        self.assertEqual(len(multi.accounts), 1)
+        self.assertEqual(float(getattr(multi.accounts[0], "_ip_whitelist_blocked_until", 0.0)), blocked_until)
+        self.assertEqual(float(getattr(multi.accounts[0], "_last_4009_log_ts", 0.0)), last_log_ts)
+        self.assertEqual(int(getattr(multi.accounts[0], "_consec_api_fail_count", 0)), int(getattr(ex_t, "_consec_api_fail_count", 0)))
 
 
 if __name__ == "__main__":
