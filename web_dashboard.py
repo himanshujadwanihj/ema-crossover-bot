@@ -1701,8 +1701,9 @@ async def fetch_live_market_price(session, symbol: str) -> float:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     timeout = aiohttp.ClientTimeout(total=2.5)
 
-    def _cache_scaled_px(raw_px: float, force_mult: float = 1.0) -> float:
-        eff = raw_px * (force_mult if force_mult > 1.0 else get_symbol_price_multiplier(clean, raw_px))
+    def _cache_scaled_px(raw_px: float, force_mult: float = 1.0, allow_auto_mult: bool = True) -> float:
+        auto_m = get_symbol_price_multiplier(clean, raw_px) if (allow_auto_mult and clean != "1000SATSUSDT") else 1.0
+        eff = raw_px * (force_mult if force_mult > 1.0 else auto_m)
         _live_px_cache[clean] = (now_mono, eff)
         return eff
 
@@ -2365,7 +2366,7 @@ async def api_sync_positions_handler(request: web.Request) -> web.Response:
                 pos_dir_raw = str(p.get("positionType") or p.get("positionSide") or p.get("side") or "").upper()
                 sig = "SELL" if pos_dir_raw in ("SHORT", "SELL") else "BUY"
                 slot_chk = await target_acc.get_directional_risk_slots(
-                    s, signal=sig, max_at_risk=5, batch_submitted_syms=sync_submitted_by_dir[sig]
+                    s, signal=sig, max_at_risk=5, batch_submitted_syms=sync_submitted_by_dir[sig], symbol=sym
                 )
                 if not slot_chk.get("allowed", True):
                     skipped.append({"symbol": sym, "reason": slot_chk.get("reason", "Directional 5-slot cap reached")})

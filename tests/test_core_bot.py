@@ -2858,11 +2858,14 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                     cross_type="EMA 26 Support Retest", rsi=50.0, adx=28.0,
                 )
                 self.assertTrue(ok_q)
-                self.assertIn("XAU/USDT_5M_BUY_retest", tb._RECENT_ALERT_TIMESTAMPS)
+                cd_key = tb._telegram_alert_cooldown_key("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest")
+                self.assertEqual(cd_key, "XAUUSDT_5M_BUY_retest")
+                self.assertIn(cd_key, tb._RECENT_ALERT_TIMESTAMPS)
 
             with patch("state._save"):
                 st.release_unfilled_cooldowns("XAU/USDT")
-            self.assertNotIn("XAU/USDT_5M_BUY_retest", tb._RECENT_ALERT_TIMESTAMPS)
+            self.assertNotIn(cd_key, tb._RECENT_ALERT_TIMESTAMPS)
+            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest"))
             self.assertNotIn("COOLDOWN|XAU/USDT|15M", st_data)
         finally:
             st._state_cache = old_cache
@@ -7755,6 +7758,200 @@ class TestFreshAuditFixes(unittest.IsolatedAsyncioTestCase):
         finally:
             mc_reclaim.MARKET_CACHE.clear()
             mc_reclaim.MARKET_CACHE.update(prev_cache)
+
+
+class TestStreamlinedMicroFeatures(unittest.TestCase):
+    """Regression coverage for streamlined config/cache/state/executor/admin micro-features."""
+
+    def test_config_and_symbol_guards(self):
+        import config as cfg
+        import market_cache as mc
+        import fetcher as ft
+
+        self.assertEqual(cfg.normalize_trade_side("LONG"), "BUY")
+        self.assertEqual(cfg.normalize_trade_side("short"), "SELL")
+        self.assertEqual(cfg.canon_tf_label("15min"), "15M")
+        self.assertEqual(cfg.canon_tf_label("60m"), "1H")
+        self.assertEqual(cfg.extract_base_asset("1000PEPEUSDT", strip_multiplier=True), "PEPE")
+        self.assertIsInstance(cfg.is_weekend_trading_blocked(), bool)
+        self.assertFalse(cfg.is_weekend_trading_blocked("BTCUSDT"))
+        self.assertFalse(cfg.is_allowed_trading_asset("AAPL/USDT"))
+        self.assertFalse(cfg.is_allowed_trading_asset("PAXG/USDT"))
+        self.assertTrue(cfg.is_allowed_trading_asset("XAU/USDT"))
+        self.assertTrue(cfg.is_allowed_trading_asset("SOLUSDT"))
+
+        # BAT / BAND must not match BA (Boeing); AUDIO must not match AUD fiat
+        self.assertFalse(mc.is_stock_symbol("BAT/USDT"))
+        self.assertFalse(mc.is_stock_symbol("BAND/USDT"))
+        self.assertTrue(mc.is_stock_symbol("TSLA/USDT"))
+        self.assertFalse(ft.is_non_crypto_futures_symbol("AUDIO/USDT"))
+        self.assertTrue(ft.is_non_crypto_futures_symbol("AUD/USDT"))
+
+        # Word-boundary TF normalization stops '24H' -> '4H' false match
+        self.assertEqual(mc.normalize_timeframe_tokens(["24H", "15M1H"]), ["15m", "1H"])
+
+    def test_nan_guards_and_btc_pulse_isolation(self):
+        import signal_analyser as sa
+        import market_cache as mc
+        import numpy as np
+        import pandas as pd
+        from config import is_btc_symbol
+
+        score_r, lbl_r = sa._rsi_score(float("nan"), "BUY")
+        self.assertEqual(lbl_r, "RSI: N/A")
+        self.assertEqual(score_r, 10)
+        score_m, lbl_m = sa._macd_score(float("nan"), 1.0, "BUY")
+        self.assertEqual(lbl_m, "MACD: N/A")
+
+        self.assertFalse(is_btc_symbol("WBTC/USDT"))
+        self.assertTrue(is_btc_symbol("BTCUSDT"))
+
+        prev_cache = dict(mc.MARKET_CACHE)
+        prev_pulse = dict(mc._BTC_PULSE)
+        try:
+            idx = pd.date_range("2026-12-18 00:00", periods=30, freq="1h", tz="UTC")
+            df = pd.DataFrame({
+                "open": np.linspace(100, 105, 30),
+                "high": np.linspace(101, 106, 30),
+                "low": np.linspace(99, 104, 30),
+                "close": np.linspace(100, 105, 30),
+                "volume": np.full(30, 100.0),
+            }, index=idx)
+            mc._BTC_PULSE.clear()
+            mc._BTC_PULSE["sentinel"] = True
+            mc.update_symbol_cache("WBTC/USDT", {"1H": df})
+            self.assertEqual(mc._BTC_PULSE, {"sentinel": True})
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(prev_cache)
+            mc._BTC_PULSE.clear()
+            mc._BTC_PULSE.update(prev_pulse)
+
+    def test_state_normalization_and_reentry(self):
+        import tempfile
+        import state as st
+
+        old_state = st._state_cache
+        old_state_file = st.STATE_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                st.STATE_FILE = os.path.join(tmpd, "sig_state.json")
+                st._state_cache = {}
+                st.mark_sent(
+                    "BTCUSDT",
+                    "1H",
+                    "LONG",
+                    "2026-12-18T10:00:00+00:00",
+                    entry=100.0,
+                    sl=95.0,
+                    tp=110.0,
+                )
+                saved = st._load()
+                self.assertEqual(len(saved), 1)
+                rec = next(iter(saved.values()))
+                self.assertGreater(float(rec.get("tp1", 0.0)), 100.0)
+
+                st.set_post_sl_cooldown("1000PEPE/USDT", "BUY")
+                on_cd, rem_m = st.is_post_sl_cooldown("PEPEUSDT", "LONG")
+                self.assertTrue(on_cd)
+                self.assertGreater(rem_m, 0.0)
+
+                cand = {
+                    "unique_key": "1H_EMACross",
+                    "candle_ts": "2026-12-18T11:00:00+00:00",
+                    "entry": 100.0,
+                    "sl": 95.0,
+                    "tp1": 110.0,
+                    "tp2": 115.0,
+                    "tp3": 120.0,
+                    "tf": "1H",
+                }
+                k1 = st.record_shark_order_state("SOLUSDT", "BUY", cand, total_qty=1.0, filled_immediately=True)
+                st_map = st._load()
+                st_map[k1]["outcome"] = "SHARK_WIN"
+                st_map[k1]["sent_at"] = "2026-12-18T10:00:00+00:00"
+                st._save(st_map)
+                k_reentry = st.record_shark_order_state("SOLUSDT", "BUY", cand, total_qty=2.0, filled_immediately=True)
+                self.assertEqual(k1, k_reentry)
+                self.assertEqual(st._load()[k_reentry]["outcome"], "PENDING")
+                self.assertEqual(float(st._load()[k_reentry]["total_qty"]), 2.0)
+                cand_next = dict(cand, candle_ts="2026-12-18T12:00:00+00:00")
+                k2 = st.record_shark_order_state("SOLUSDT", "BUY", cand_next, total_qty=3.0, filled_immediately=True)
+                self.assertNotEqual(k1, k2)
+                self.assertEqual(st._load()[k2]["outcome"], "PENDING")
+        finally:
+            st._state_cache = old_state
+            st.STATE_FILE = old_state_file
+
+    def test_executor_indicators_and_telegram_helpers(self):
+        import executor as ex
+        import indicators as ind
+        import telegram_bot as tb
+        import pandas as pd
+        import numpy as np
+
+        self.assertAlmostEqual(ex._order_sl_price({"triggerPrice": "123.45"}), 123.45, places=4)
+        self.assertAlmostEqual(ex._order_tp_price({"limitPrice": "234.50"}), 234.50, places=4)
+        us_sec = ex.SharkExchangeExecutor._parse_any_ts_sec(1760000000000000)
+        self.assertAlmostEqual(us_sec, 1760000000.0, places=2)
+
+        idx = pd.date_range("2026-12-18 00:00", periods=40, freq="1h", tz="UTC")
+        closes = np.concatenate([np.full(25, 100.0), np.linspace(100.0, 120.0, 15)])
+        df_40 = pd.DataFrame({
+            "open": closes,
+            "high": closes * 1.01,
+            "low": closes * 0.99,
+            "close": closes,
+            "volume": np.full(40, 500.0),
+        }, index=idx)
+        df_40 = ind._compute_indicators(df_40)
+        cross_t = ind.find_last_crossover_time(df_40, "BUY", "9/26 EMA Cross")
+        self.assertNotEqual(cross_t, "Unknown")
+        self.assertEqual(ind.find_last_crossover_time(df_40.iloc[:15], "BUY"), "Unknown")
+
+        plan = ind.evaluate_sl_protection_plan(
+            direction="BUY",
+            entry_price=100.0,
+            risk_step=2.0,
+            mark_price=102.0,
+            live_sl_price=98.0,
+            shock_ctx={"active": True, "direction": "SELL"},
+            lock_ages={"_shock_be": 999.0},
+        )
+        shock_cands = [c for c in plan.get("candidates", []) if c.get("rule") == "shock_be"]
+        self.assertEqual(len(shock_cands), 1)
+        self.assertTrue(shock_cands[0]["state_updates"].get("be_hit"))
+
+        sk_5m = tb._get_sort_key({"tf_label": "5M", "tf_states": {"1H": "bullish"}, "signal": "LONG"})
+        sk_3m = tb._get_sort_key({"tf_label": "3M", "tf_states": {"1H": "bullish"}, "signal": "LONG"})
+        self.assertLess(sk_5m, sk_3m)
+
+    def test_channel_ban_persistence_and_admin_panel(self):
+        import tempfile
+        import channel_manager as cm
+        import admin_panel as ap
+        import user_prefs as up
+
+        old_banned_file = cm.CHANNEL_BANNED_FILE
+        old_banned_cache = cm._banned_cache
+        old_alpha_banned = up.BANNED_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                cm.CHANNEL_BANNED_FILE = os.path.join(tmpd, "channel_banned.json")
+                cm._banned_cache = None
+                up.BANNED_FILE = os.path.join(tmpd, "alpha_banned.json")
+                cm.record_channel_ban("-1004332146822", "998877", username="tester", first_name="Tester")
+                banned_all = cm.get_banned_channel_users()
+                self.assertIn("998877", banned_all)
+                msg, _kb = ap.build_banned_users_overview()
+                self.assertIn("998877", msg)
+                self.assertIn("EMA Scanner", msg)
+                cm.remove_channel_ban("-1004332146822", "998877")
+                self.assertNotIn("998877", cm.get_banned_channel_users())
+        finally:
+            cm.CHANNEL_BANNED_FILE = old_banned_file
+            cm._banned_cache = old_banned_cache
+            up.BANNED_FILE = old_alpha_banned
 
 
 if __name__ == "__main__":

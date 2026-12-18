@@ -232,7 +232,11 @@ USD_INR_RATE = 102.0  # Shark Exchange native USDT/INR conversion rate
 
 
 def _order_sl_price(o: dict) -> float:
-    return float(o.get("stopLossPrice") or o.get("stopPrice") or o.get("price") or 0)
+    return float(o.get("stopLossPrice") or o.get("stopPrice") or o.get("triggerPrice") or o.get("price") or 0)
+
+
+def _order_tp_price(o: dict) -> float:
+    return float(o.get("price") or o.get("limitPrice") or 0)
 
 
 def _is_sl_order(o: dict) -> bool:
@@ -268,18 +272,9 @@ def _extract_tp_orders(orders: list, exit_side: str | None = None, include_link:
 
 
 def is_us_stock_token(symbol: str) -> bool:
-    """Identifies US stock tokens / synthetic equities using exact base-asset matching.
-    Avoids substring collisions: SHIB≠SHI, ARB≠AR, METAM≠META, TRB≠TR, BNB≠BN etc.
-    """
-    clean = clean_contract_symbol(symbol).replace("USDT", "").replace("USD", "").replace("FDUSD", "").upper()
-    us_set = set(US_STOCK_TOKENS)
-    # Exact match (e.g. META, NVDA, MSTR, SPYB)
-    if clean in us_set:
-        return True
-    # B-suffix synthetic strip: NVDAB→NVDA, TSLABUSDT already cleaned to TSLAB→TSLA
-    if len(clean) > 2 and clean.endswith("B") and clean[:-1] in us_set:
-        return True
-    return False
+    """Identifies US stock tokens / synthetic equities. Single source in config.py."""
+    from config import is_us_stock_token as _cfg_is_stock
+    return _cfg_is_stock(symbol)
 
 
 def sanitize_payload(obj):
@@ -1114,8 +1109,9 @@ class SharkExchangeExecutor:
         self._full_trail_peak_cache.pop(clean_sym, None)
         self._last_placed_sl.pop(clean_sym, None)
         self.__dict__.get("_initial_risk_cache", {}).pop(clean_sym, None)
-        for suffix in ("_enforced_tp1", "_tp1_realigned", "_tp", "_sl", "_sl_adjust", "_sl_scalein", "_shock_be", "_auto_be", "_night_be", "_stagnation_done", "_failed_reclaim_done", "_btc_sweep_pre", "_btc_sweep_lock", "_mid_lock", "_continuation_trail", "_cont_entry_sl", "_deferred_cont_entry_sl", "_full_trail", "_market_placing", "_dir_mismatch_BUY", "_dir_mismatch_SELL"):
-            self._tp_sl_heal_lock.pop(clean_sym + suffix, None)
+        prefix = clean_sym + "_"
+        for lk in [k for k in self._tp_sl_heal_lock.keys() if k.startswith(prefix)]:
+            self._tp_sl_heal_lock.pop(lk, None)
 
     @staticmethod
     def _parse_any_ts_sec(raw_ts) -> float | None:
@@ -2444,7 +2440,7 @@ class SharkExchangeExecutor:
             tp_orders = _extract_tp_orders(cur_orders)
 
             current_sl = _order_sl_price(sl_orders[0]) if sl_orders else 0
-            current_tp = float(tp_orders[0].get("price") or 0) if tp_orders else 0
+            current_tp = _order_tp_price(tp_orders[0]) if tp_orders else 0
 
             # Scale prices if needed for 1000x multiplier contracts
             mult = get_symbol_price_multiplier(clean_sym, entry)
@@ -2982,6 +2978,9 @@ class SharkExchangeExecutor:
             "trail_lock_r": float(trail_lock_r or 1.02),
             "trail_gap_r": float(trail_gap_r or 0.0),
             "auto_be_r": float(auto_be_r) if auto_be_r is not None else None,
+            "entry_adx": float(adx) if adx is not None else None,
+            "is_choppy_entry": is_choppy,
+            "is_eth_tight_squeeze": ("15M_TIGHTSQUEEZE" in str(unique_key or "").upper()),
             "tf_label": str(tf_label or ""),
             "unique_key": str(unique_key or ""),
             "placed_ts": time.time(),
@@ -4636,6 +4635,7 @@ class SharkExchangeExecutor:
                             tf_exp = str(
                                 pending_st.get("tf_label")
                                 or pending_st.get("tf")
+                                or meta_exp.get("tf_label")
                                 or meta_exp.get("tf")
                                 or ""
                             ).upper()
@@ -5271,15 +5271,12 @@ class SharkExchangeExecutor:
                                 state_entry["tp2_hit"] = True
                                 state_entry["outcome"] = "TP1_HIT_100_PERCENT"
                             if self._can_mutate_global_state():
-                                from state import _load, _save
-                                st_map = _load()
-                                for k_st in list(st_map.keys()):
-                                    if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                                        st_map[k_st]["tp1_hit"] = True
-                                        st_map[k_st]["tp2_hit"] = True
-                                        st_map[k_st]["outcome"] = "TP1_HIT_100_PERCENT"
-                                        _save(st_map)
-                                        break
+                                from state import update_latest_shark_state
+                                update_latest_shark_state(sym, {
+                                    "tp1_hit": True,
+                                    "tp2_hit": True,
+                                    "outcome": "TP1_HIT_100_PERCENT",
+                                })
                             self._tp_order_count_cache.pop(sym, None)
                             self._known_live_positions.pop(sym, None)
                             return True
@@ -5317,14 +5314,8 @@ class SharkExchangeExecutor:
                 state_entry["tp1_hit"] = False
                 state_entry.pop("tp1_hit_at", None)
                 if self._can_mutate_global_state():
-                    from state import _load, _save
-                    st_map = _load()
-                    for k_st in list(st_map.keys()):
-                        if to_shark_symbol(k_st.split("|")[0]) == sym and st_map[k_st].get("shark_order_placed"):
-                            st_map[k_st]["tp1_hit"] = False
-                            st_map[k_st].pop("tp1_hit_at", None)
-                            _save(st_map)
-                            break
+                    from state import update_latest_shark_state
+                    update_latest_shark_state(sym, {"tp1_hit": False, "tp1_hit_at": None})
 
         if tps_hit > 0:
             logger.info(f"🎯 TP MONITOR: {sym} [{direction}] TPs {prev_tp_count}→{current_tp_count}")
@@ -5386,8 +5377,9 @@ class SharkExchangeExecutor:
                 logger.warning(f"🚨 SL MISSING on Shark for active position {sym} (Qty: {pos_qty_abs}) — placing emergency SL immediately!")
                 st_heal = state_entry or self._load_direction_matched_state(sym, direction)
                 raw_sl = float(st_heal.get("cur_sl") or st_heal.get("initial_sl") or safe_sl_threshold) if st_heal else safe_sl_threshold
-                safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq)
-                sl_ok = await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
+                heal_trailed = self._has_trailed_or_be_sl(sym, direction, entry_price, raw_sl, st_heal) or self._is_sl_at_breakeven(direction, raw_sl, entry_price)
+                safe_sl = enforce_sl_above_liquidation(sym, entry_price, raw_sl, direction, self.leverage, live_liq, is_trailed=heal_trailed)
+                sl_ok = await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs, is_trailed=heal_trailed)
                 if sl_ok:
                     self._tp_sl_heal_lock[sym + "_sl"] = time.time()
                 else:
@@ -5431,9 +5423,10 @@ class SharkExchangeExecutor:
                 if len(sl_orders) > 1 or (time.time() - last_heal > 60):
                     logger.warning(f"🛡️ POSITION SL RESIZE: Live position {sym} is {pos_qty_abs} but SL order(s) cover {total_sl_qty} (count={len(sl_orders)}). Resizing SL to match exact remaining position size!")
                     st_heal = state_entry or self._load_direction_matched_state(sym, direction)
-                    sl_p_cur = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("price") or (st_heal.get("cur_sl") if st_heal else 0) or safe_sl_threshold)
-                    safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq)
-                    await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs)
+                    sl_p_cur = _order_sl_price(sl_orders[0]) or float((st_heal.get("cur_sl") if st_heal else 0) or safe_sl_threshold)
+                    resize_trailed = self._has_trailed_or_be_sl(sym, direction, entry_price, sl_p_cur, st_heal) or self._is_sl_at_breakeven(direction, sl_p_cur, entry_price)
+                    safe_sl = enforce_sl_above_liquidation(sym, entry_price, sl_p_cur, direction, self.leverage, live_liq, is_trailed=resize_trailed)
+                    await self.modify_stop_loss(session, sym, direction, safe_sl, pos_qty_abs, is_trailed=resize_trailed)
                     self._tp_sl_heal_lock[sym + "_sl_scalein"] = time.time()
 
             for o_sl in sl_orders:
@@ -5511,12 +5504,17 @@ class SharkExchangeExecutor:
             or self._tp_sl_heal_lock.get(sym + "_continuation_trail")
         )
         is_sl_protected_or_be = self._has_trailed_or_be_sl(sym, direction, entry_price, live_sl_order_p, st_heal or state_entry)
+        is_early_cut_locked = bool(
+            (st_heal and st_heal.get("early_cut_locked"))
+            or self._tp_sl_heal_lock.get(sym + "_failed_reclaim_done")
+            or self._tp_sl_heal_lock.get(sym + "_stagnation_done")
+        )
         target_r = _resolve_target_r(st_heal) if st_heal else 1.5
         if implied_tp_r_ft >= 1.35 and (not st_heal or not float(st_heal.get("target_r") or 0.0)):
             target_r = round(implied_tp_r_ft, 2)
 
-        if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not self._tp_sl_heal_lock.get(realigned_key):
-            valid_tp_prices = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
+        if not tp1_already_hit and pos_qty_abs > 0 and tp_orders and not is_sl_protected_or_be and not is_early_cut_locked and not self._tp_sl_heal_lock.get(realigned_key):
+            valid_tp_prices = [_order_tp_price(o) for o in tp_orders if _order_tp_price(o) > 0]
             if valid_tp_prices:
                 if direction == "BUY":
                     nearest_tp = min(valid_tp_prices)
@@ -5534,19 +5532,19 @@ class SharkExchangeExecutor:
             if never_healed or (time.time() - last_heal > 60):
                 trailed_tp_val = float((st_heal.get("tp1") if st_heal else 0) or 0)
                 if is_tp_oversized and tp_orders:
-                    live_tp_px = float(tp_orders[0].get("price") or tp_orders[0].get("limitPrice") or trailed_tp_val or 0)
+                    live_tp_px = _order_tp_price(tp_orders[0]) or trailed_tp_val
                     calc_tp1 = round_price(sym, live_tp_px) if live_tp_px > 0 else round_price(sym, entry_price)
                 elif (is_continuation_trailed or is_sl_protected_or_be) and trailed_tp_val > 0:
                     calc_tp1 = round_price(sym, trailed_tp_val)
                 else:
-                    tp_risk_step = orig_risk_step if (is_sl_protected_or_be and orig_risk_step > 0) else risk_step
+                    tp_risk_step = orig_risk_step if ((is_sl_protected_or_be or is_early_cut_locked) and orig_risk_step > 0) else risk_step
                     calc_tp1 = round_price(sym, entry_price + target_r * tp_risk_step if direction == "BUY" else entry_price - target_r * tp_risk_step)
                 reason_lbl = f"{target_r}R realignment" if has_distant_tp1 else ("oversized TP resize" if is_tp_oversized else ("scale-in expansion" if is_tp_undersized else ("missing TP heal" if current_tp_count == 0 else "re-heal")))
                 logger.warning(f"⚠️ {sym}: {reason_lbl} for qty={pos_qty_abs} — enforcing TP limits now (TP1={calc_tp1})")
                 st_heal = state_entry or self._load_direction_matched_state(sym, direction)
                 orig_st_sl_heal = float((st_heal.get("initial_sl") if st_heal else 0) or 0)
-                sl_from_order = float(sl_orders[0].get("stopLossPrice") or sl_orders[0].get("stopPrice") or sl_orders[0].get("price") or 0) if sl_orders else 0
-                if is_sl_protected_or_be and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
+                sl_from_order = _order_sl_price(sl_orders[0]) if sl_orders else 0
+                if (is_sl_protected_or_be or is_early_cut_locked) and orig_st_sl_heal > 0 and orig_st_sl_heal != entry_price:
                     sl_val = orig_st_sl_heal
                 else:
                     sl_val = sl_from_order or float((st_heal.get("cur_sl") or st_heal.get("initial_sl") or entry_price) if st_heal else entry_price)
@@ -5731,19 +5729,20 @@ class SharkExchangeExecutor:
                 # Check 20-Hour Position Timeout and 12-Hour Stale Runner on Real Exchange
                 now_utc = datetime.now(timezone.utc)
                 pos_time = None
-                raw_pos_t = pos.get("createdAt") or pos.get("time") or (state_entry.get("limit_filled_at") if state_entry else None) or (state_entry.get("created_at") if state_entry else None)
-                if raw_pos_t:
-                    try:
-                        raw_s = str(raw_pos_t).strip().replace("Z", "+00:00").replace(" ", "T")
-                        if raw_s.replace(".", "", 1).isdigit():
-                            ts_n = float(raw_s)
-                            if ts_n > 1e11: ts_n /= 1000.0
-                            pos_time = datetime.fromtimestamp(ts_n, tz=timezone.utc)
-                        else:
-                            pos_time = datetime.fromisoformat(raw_s)
-                            if pos_time.tzinfo is None: pos_time = pos_time.replace(tzinfo=timezone.utc)
-                    except Exception:
-                        pass
+                raw_pos_t = (
+                    pos.get("createdAt")
+                    or pos.get("createdTime")
+                    or pos.get("time")
+                    or (state_entry.get("limit_filled_at") if state_entry else None)
+                    or (state_entry.get("created_at") if state_entry else None)
+                    or (state_entry.get("limit_placed_at") if state_entry else None)
+                    or (state_entry.get("sent_at") if state_entry else None)
+                    or (state_entry.get("opened_at") if state_entry else None)
+                    or (state_entry.get("placed_ts") if state_entry else None)
+                )
+                pos_ts_s = self._parse_any_ts_sec(raw_pos_t)
+                if pos_ts_s is not None:
+                    pos_time = datetime.fromtimestamp(pos_ts_s, tz=timezone.utc)
                 if state_entry is None:
                     state_entry = self._recover_immutable_setup_for_secondary(sym, direction, pos_time, entry_price)
 
@@ -5802,11 +5801,17 @@ class SharkExchangeExecutor:
                     prev_tp_count = current_tp_count
                     logger.info(f"TP Monitor [INIT]: {sym} seeded cleanly at {current_tp_count} TPs live.")
 
-                    # SL Protection on reboot/startup: ensure SL is moved ONLY if state explicitly recorded TP1 hit
+                    # SL Protection on reboot/startup: ensure SL is at cur_sl/profit floor ONLY if state recorded TP1 hit
                     if pos_qty_abs > 0 and state_entry and state_entry.get("tp1_hit"):
-                        target_sl = float(state_entry.get("initial_sl") or entry_price)
-                        if (direction == "BUY" and target_sl <= entry_price) or (direction == "SELL" and target_sl >= entry_price):
-                            logger.info(f"TP Monitor [INIT]: {sym} TP1 hit in state. Ensuring SL is at CTC ({target_sl}) on exchange.")
+                        cand_cur_sl = float(state_entry.get("cur_sl") or 0.0)
+                        target_sl = (
+                            cand_cur_sl
+                            if self._is_sl_at_breakeven(direction, cand_cur_sl, entry_price)
+                            else round_price(sym, entry_price * (1.004 if direction == "BUY" else 0.996))
+                        )
+                        live_sl_chk_p = _order_sl_price(sl_orders[0]) if sl_orders else 0.0
+                        if not self._is_sl_at_breakeven(direction, live_sl_chk_p, entry_price):
+                            logger.info(f"TP Monitor [INIT]: {sym} TP1 hit in state. Ensuring SL is protected at ({target_sl}) on exchange.")
                             await self.modify_stop_loss(session, sym, direction, target_sl, pos_qty_abs, is_trailed=True)
                 else:
                     prev_tp_count = self._tp_order_count_cache[sym]
@@ -5827,7 +5832,7 @@ class SharkExchangeExecutor:
                         tp2 = state_entry.get("tp2")
                         tp3 = state_entry.get("tp3")
                 if not tp1 and tp_orders and entry_price > 0:
-                    tp_cands = [float(o.get("price") or 0) for o in tp_orders if float(o.get("price") or 0) > 0]
+                    tp_cands = [_order_tp_price(o) for o in tp_orders if _order_tp_price(o) > 0]
                     if direction == "BUY":
                         tp_dir_cands = [p for p in tp_cands if p > entry_price]
                         if tp_dir_cands:
@@ -6066,20 +6071,19 @@ class SharkExchangeExecutor:
 
             # Update persistent state (Primary owner account only)
             if self._can_mutate_global_state():
+                from state import update_latest_shark_state
                 now_iso = datetime.now(timezone.utc).isoformat()
-                st_map = _load()
-                for k_st in list(st_map.keys()):
-                    if to_shark_symbol(k_st.split("|")[0]) == clean_sym and st_map[k_st].get("shark_order_placed"):
-                        st_map[k_st]["tp1_hit"] = True
-                        st_map[k_st]["cur_sl"] = safe_trailed_sl
-                        st_map[k_st]["trail_stage"] = 0
-                        st_map[k_st]["tp1_hit_at"] = now_iso
-                        if runner_qty <= 0:
-                            st_map[k_st]["tp2_hit"] = True
-                            st_map[k_st]["tp2_hit_at"] = now_iso
-                            st_map[k_st]["outcome"] = "TP1_HIT_100_PERCENT"
-                        _save(st_map)
-                        break
+                tp_updates = {
+                    "tp1_hit": True,
+                    "cur_sl": safe_trailed_sl,
+                    "trail_stage": 0,
+                    "tp1_hit_at": now_iso,
+                }
+                if runner_qty <= 0:
+                    tp_updates["tp2_hit"] = True
+                    tp_updates["tp2_hit_at"] = now_iso
+                    tp_updates["outcome"] = "TP1_HIT_100_PERCENT"
+                update_latest_shark_state(clean_sym, tp_updates)
 
             bal_summary = await self.get_wallet_balance_summary(session)
             bal_block = f"\n\n{bal_summary}" if bal_summary else ""

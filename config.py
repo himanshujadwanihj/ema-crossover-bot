@@ -157,8 +157,118 @@ OHLCV_LIMIT: int = 150
 # ── Validation ────────────────────────────────────────────────────────────────
 def clean_contract_symbol(symbol: str) -> str:
     """Standardizes any pair format (e.g. 'SOL/USDT', 'SOL/USDT:USDT', 'SOL-USDT') to 'SOLUSDT'."""
-    s = str(symbol).split(':')[0]
-    return s.replace('/', '').replace('-', '').upper()
+    s = str(symbol or "").split(':')[0]
+    return s.replace('/', '').replace('-', '').replace('_', '').strip().upper()
+
+
+def normalize_trade_side(side: str, default: str = "SELL") -> str:
+    """Normalizes BUY/LONG -> 'BUY' and SELL/SHORT -> 'SELL'."""
+    s = str(side or "").strip().upper()
+    if s in ("BUY", "LONG"):
+        return "BUY"
+    if s in ("SELL", "SHORT"):
+        return "SELL"
+    return default
+
+
+def is_buy_dir(side: str) -> bool:
+    """True when trade direction/signal is BUY or LONG."""
+    return str(side or "").strip().upper() in ("BUY", "LONG")
+
+
+def canon_tf_label(tf: str, default: str = "") -> str:
+    """Canonical uppercase timeframe label (e.g. '15m'/'15min' -> '15M', '60m'/'1hr' -> '1H')."""
+    s = str(tf or "").strip().upper().replace("MIN", "M").replace("HR", "H")
+    if s == "60M":
+        return "1H"
+    if s == "240M":
+        return "4H"
+    return s or default
+
+
+def get_tf_df(tf_data: dict | None, tf: str, fallback_tfs: tuple = ()):
+    """Retrieves a DataFrame from `tf_data` matching `tf` case-insensitively (`15M` <-> `15m`)."""
+    if not isinstance(tf_data, dict):
+        return None
+    target = canon_tf_label(tf)
+    if target:
+        for cand in (tf, target, target.lower()):
+            val = tf_data.get(cand)
+            if val is not None:
+                return val
+        for k, val in tf_data.items():
+            if val is not None and canon_tf_label(k) == target:
+                return val
+    for fb in fallback_tfs:
+        val = get_tf_df(tf_data, fb)
+        if val is not None:
+            return val
+    return None
+
+
+def safe_float(val, default: float | None = None) -> float | None:
+    """Converts value to finite float, returning `default` for None, NaN, inf, or unparseable inputs."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        import math
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_utc_dt(raw_ts):
+    """Parses epoch (s/ms/us) or ISO/space timestamp into timezone-aware UTC datetime, or None."""
+    from datetime import datetime, timezone
+    if raw_ts is None or raw_ts == "":
+        return None
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=timezone.utc) if raw_ts.tzinfo is None else raw_ts.astimezone(timezone.utc)
+    try:
+        if isinstance(raw_ts, (int, float)):
+            val = float(raw_ts)
+        else:
+            s_val = str(raw_ts).strip()
+            if not s_val:
+                return None
+            if s_val.replace(".", "", 1).isdigit():
+                val = float(s_val)
+            else:
+                dt = datetime.fromisoformat(s_val.replace("Z", "+00:00").replace(" ", "T"))
+                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        if val > 1e14:
+            val /= 1e6
+        elif val > 1e11:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc) if val > 0 else None
+    except Exception:
+        return None
+
+
+def to_ist_dt(raw_ts=None):
+    """Converts `raw_ts` (or current time when None) to IST datetime."""
+    from datetime import datetime, timezone, timedelta
+    dt = datetime.now(timezone.utc) if raw_ts is None else parse_utc_dt(raw_ts)
+    if dt is None:
+        return None
+    try:
+        import zoneinfo
+        return dt.astimezone(zoneinfo.ZoneInfo(TIMEZONE))
+    except Exception:
+        return dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+
+
+def ist_date_str(raw_ts=None) -> str:
+    """Returns YYYY-MM-DD in IST for `raw_ts` (or now), or '' if unparseable."""
+    dt = to_ist_dt(raw_ts)
+    return dt.strftime("%Y-%m-%d") if dt is not None else ""
+
+
+def format_ist_display(raw_ts=None, fmt: str = "%Y-%m-%d %H:%M:%S IST") -> str:
+    """Formats `raw_ts` (or now) in IST."""
+    dt = to_ist_dt(raw_ts)
+    return dt.strftime(fmt) if dt is not None else "Unknown"
 
 
 def to_shark_symbol(symbol: str) -> str:
@@ -301,7 +411,7 @@ def to_shark_symbol(symbol: str) -> str:
 def extract_base_asset(symbol: str, strip_multiplier: bool = False) -> str:
     """Returns uppercase base token for a contract symbol (e.g. 'RAYSOL/USDT' -> 'RAYSOL', 'CRCLB/USDT' -> 'CRCLB')."""
     clean = clean_contract_symbol(symbol)
-    for quote in ("USDT", "BUSD", "USDC", "USD"):
+    for quote in ("FDUSD", "USDT", "BUSD", "USDC", "USD"):
         if clean.endswith(quote) and len(clean) > len(quote):
             clean = clean[:-len(quote)]
             break
@@ -413,10 +523,46 @@ def is_pre_night_purge_window(now_utc=None) -> bool:
     return now_ist.hour == 0 and 15 <= now_ist.minute < 30
 
 
+_COMMODITY_BASES: set[str] = {
+    "XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CL", "CRUDEOIL",
+    "OIL", "WTI", "BRENT", "BZ", "COPPER", "BRONZE", "HG", "XPD", "PALLADIUM", "XPT", "PLATINUM",
+}
+_COMMODITY_EXACT_CLEAN: set[str] = {
+    "XAUUSD", "XAUUSDT", "XAUTUSDT", "XAUTUSD", "GOLD", "GOLDUSDT",
+    "NATGASUSDT", "NATGASUSD", "NATGAS", "NGF",
+    "CLUSDT", "CLUSD", "CRUDEOIL", "CRUDEOILUSDT", "OILUSDT", "OILUSD", "WTIUSD", "WTICOUSD", "CLF",
+    "XAGUSDT", "XAGUSD", "SILVERUSDT", "SILVERUSD", "SIF",
+    "BZUSDT", "BZUSD", "BRENTUSDT", "BRENTUSD", "BZF",
+    "COPPERUSDT", "COPPERUSD", "HGUSD", "HGF",
+}
+_US_STOCK_SET: set[str] = {s.upper() for s in US_STOCK_TOKENS}
+
+
 def _extract_symbol_clean_base(symbol: str) -> tuple:
-    clean = str(symbol or "").upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
-    base = clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
+    clean = clean_contract_symbol(symbol)
+    base = extract_base_asset(clean)
     return clean, base
+
+
+def is_us_stock_token(symbol: str) -> bool:
+    """True for configured US Equity synthetics (exact/B-suffix match; avoids crypto collisions like BAT/BAND)."""
+    if not symbol:
+        return False
+    _, base = _extract_symbol_clean_base(symbol)
+    return base in _US_STOCK_SET or (len(base) > 3 and base.endswith("B") and base[:-1] in _US_STOCK_SET)
+
+
+def is_commodity_symbol(symbol: str) -> bool:
+    """Identifies Commodities (Gold, Silver, Crude Oil, Natgas, Brent, Copper, Platinum, Palladium)."""
+    if not symbol:
+        return False
+    clean, base = _extract_symbol_clean_base(symbol)
+    if clean in _COMMODITY_EXACT_CLEAN or base in _COMMODITY_BASES:
+        return True
+    safe_prefixes = ("XAU", "XAUT", "GOLD", "NATGAS", "CRUDE", "WTI", "XAG", "SILVER", "BRENT", "COPPER", "BRONZE")
+    if any(clean.startswith(p) for p in safe_prefixes) and not is_us_stock_token(clean):
+        return True
+    return clean.startswith(("CLUSDT", "CLUSD", "OIL", "HGUSD"))
 
 
 def is_btc_symbol(symbol: str) -> bool:
@@ -442,29 +588,12 @@ def _is_sat_or_sun_utc_or_ist() -> bool:
     now_utc = datetime.now(timezone.utc)
     if now_utc.weekday() in (5, 6):
         return True
-    try:
-        import zoneinfo
-        now_ist = now_utc.astimezone(zoneinfo.ZoneInfo("Asia/Kolkata"))
-        return now_ist.weekday() in (5, 6)
-    except Exception:
-        return False
+    now_ist = to_ist_dt(now_utc)
+    return bool(now_ist is not None and now_ist.weekday() in (5, 6))
 
 
 def _is_weekend_non_crypto_asset(clean: str, base: str) -> bool:
-    # Commodities (Gold, Silver, Crude Oil, Natgas; match CL exactly to avoid CLV collision)
-    if (
-        any(clean.startswith(c) for c in ["XAU", "XAUT", "XAG", "NATGAS", "CRUDEOIL"])
-        or base in ("GOLD", "SILVER", "OIL", "CL")
-        or clean.startswith(("CLUSDT", "CLUSD"))
-    ):
-        return True
-    # US Equities / Stocks (Exact symbol matching - avoids substring collisions like HBAR/BAT matching BA)
-    us_stocks_exact = {
-        "NVDA", "TSLA", "MSTR", "AAPL", "AMZN", "GOOGL", "META", "MSFT",
-        "COINB", "AMDB", "QQQ", "SPY", "BABAB", "INTCB", "DISB", "PYPLB",
-        "BAB", "XOMB", "SOXL", "SNDKB",
-    }
-    return base in us_stocks_exact or (len(base) > 3 and base.endswith("B") and base[:-1] in us_stocks_exact)
+    return is_commodity_symbol(clean) or is_us_stock_token(clean)
 
 
 def is_weekend_analysis_blocked(symbol: str) -> bool:
@@ -479,7 +608,7 @@ def is_weekend_analysis_blocked(symbol: str) -> bool:
     return _is_weekend_non_crypto_asset(clean, base)
 
 
-def is_weekend_trading_blocked(symbol: str) -> bool:
+def is_weekend_trading_blocked(symbol: str = "") -> bool:
     """
     WEEKEND LIVE EXECUTION RULE:
     - Commodities & US Stock Tokens: strictly weekday-only (Mon-Fri) auto-trading;
@@ -489,6 +618,8 @@ def is_weekend_trading_blocked(symbol: str) -> bool:
     """
     if not _is_sat_or_sun_utc_or_ist():
         return False
+    if not symbol:
+        return True
     clean, base = _extract_symbol_clean_base(symbol)
     if base in ("BTC", "ETH"):
         try:
@@ -503,35 +634,22 @@ def is_weekend_trading_blocked(symbol: str) -> bool:
 
 def is_allowed_trading_asset(symbol: str) -> bool:
     """
-    STRICT USER DIRECTIVE:
-    'and from now for signal we are sending as it is but trading will be done in only top 25 coins in volume comodities and us tokens thats it nothng else'
-
-    Trading is strictly restricted to:
-      1. Top 25 Crypto Coins by 24h Volume (Binance Futures)
-      2. Commodities (Spot Gold, Tether Gold, Silver, Crude Oil, Natural Gas)
-      3. US Stock Tokens (NVDA, TSLA, MSTR, AAPL, AMZN, GOOGL, META, MSFT, COIN, AMD, QQQ, SPY, etc.)
-    Everything else is 100% blocked from paper trading / live trading execution.
+    Trading is restricted to:
+      1. Commodities (Gold, Silver, Crude Oil, Natural Gas, Copper, Brent, etc.)
+      2. Top 25 Crypto Coins by 24h Volume (Binance Futures, excluding stables/TradFi)
+    US Stock Tokens remain blocked from auto-trading per active configuration.
     """
     if not symbol:
         return False
 
-    clean = symbol.upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0]
-    us_stock_set = {s.upper() for s in US_STOCK_TOKENS}
-    base = clean.replace("USDT", "").replace("USD", "").replace("FDUSD", "")
+    clean, _ = _extract_symbol_clean_base(symbol)
 
     # 1. US Equities / Stocks FIRST (so CRCL/CRCLB never match Crude Oil "CL")
-    if base in us_stock_set:
-        return False
-    # Also block B-suffix synthetics (e.g. NVDABUSDT -> base=NVDAB -> base[:-1]=NVDA in set)
-    if len(base) > 3 and base.endswith("B") and base[:-1] in us_stock_set:
+    if is_us_stock_token(clean):
         return False
 
-    # 2. Commodities (Gold, Silver, Crude Oil, Natural Gas, Copper, Bronze)
-    if (
-        base in ("XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CL", "CRUDEOIL", "OIL", "WTI", "BRENT", "COPPER", "BRONZE", "HG")
-        or any(c in clean for c in ("XAU", "XAUT", "GOLD", "XAG", "SILVER", "NATGAS", "CRUDEOIL", "WTI", "BRENT", "COPPER", "BRONZE"))
-        or clean.startswith(("CLUSDT", "CLUSD", "OIL", "HGUSD"))
-    ):
+    # 2. Commodities
+    if is_commodity_symbol(clean):
         return True
 
     # 3. Top 25 Crypto Coins by 24h Volume (strictly excluding non-crypto/TradFi/stable tokens first)
@@ -539,14 +657,14 @@ def is_allowed_trading_asset(symbol: str) -> bool:
         from fetcher import get_top_pairs_by_volume, is_non_crypto_futures_symbol
         top_raw = get_top_pairs_by_volume(top_n=60)
         top_25 = [s for s in top_raw if not is_non_crypto_futures_symbol(s)][:25]
-        top_25_clean = {s.upper().replace("/", "").replace("_", "").replace("-", "").split(":")[0] for s in top_25}
+        top_25_clean = {clean_contract_symbol(s) for s in top_25}
         top_25_shark = {to_shark_symbol(s) for s in top_25}
         if clean in top_25_clean or to_shark_symbol(clean) in top_25_shark:
             return True
     except Exception:
         pass
 
-    # Static fallback for Top 25 crypto volume if network query unavailable
+    # Static fallback for Top 25 crypto volume if network query unavailable (supports 1000x aliases)
     fallback_top_25 = {
         "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
         "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT",
@@ -554,4 +672,5 @@ def is_allowed_trading_asset(symbol: str) -> bool:
         "UNIUSDT", "AAVEUSDT", "ARBUSDT", "POLUSDT", "RENDERUSDT",
         "TAOUSDT", "JUPUSDT", "ONDOUSDT", "OPUSDT", "PEPEUSDT"
     }
-    return clean in fallback_top_25
+    fallback_shark = {to_shark_symbol(x) for x in fallback_top_25}
+    return clean in fallback_top_25 or to_shark_symbol(clean) in fallback_shark

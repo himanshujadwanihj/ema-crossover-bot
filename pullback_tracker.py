@@ -78,6 +78,12 @@ def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, th
     clean_sym = symbol.upper()
     clean_tf = str(tf).upper()
 
+    from config import get_symbol_price_multiplier, to_shark_symbol
+    target_shark_sym = to_shark_symbol(clean_sym) or clean_sym
+    eff_new_px = float(new_price or 0.0)
+    if eff_new_px > 0:
+        eff_new_px *= get_symbol_price_multiplier(symbol, eff_new_px)
+
     for k, v in reversed(list(state.items())):
         if not isinstance(v, dict):
             continue
@@ -89,7 +95,7 @@ def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, th
         if len(parts) < 4:
             continue
         sym_part, tf_part, sig_part, _ = parts
-        if sym_part.upper() != clean_sym:
+        if sym_part.upper() != clean_sym and to_shark_symbol(sym_part) != target_shark_sym:
             continue
 
         # Scope level dedup strictly to the same timeframe category so 15M does not suppress 1H/4H/1D!
@@ -115,8 +121,9 @@ def is_same_level_retest(symbol: str, tf: str, new_price: float, signal: str, th
         prev_entry = float(v.get("entry") or 0.0)
         if prev_entry <= 0:
             continue
-            
-        pct_diff = abs(new_price - prev_entry) / prev_entry
+        prev_entry *= get_symbol_price_multiplier(sym_part, prev_entry)
+
+        pct_diff = abs(eff_new_px - prev_entry) / prev_entry
         if pct_diff <= threshold_pct:
             return True
             
@@ -176,9 +183,12 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
     # Collect ALL qualified retest candidates across timeframes for execution/rejection tracking.
     retest_cands = []
     
+    from config import get_tf_df, safe_float
     for tf, tf_key in tf_map.items():
         try:
-            df = tf_data.get(tf_key)
+            df = get_tf_df(tf_data, tf_key)
+            if df is None:
+                df = get_tf_df(tf_data, tf)
             if df is None or len(df) < 30: continue
             
             df = _compute_indicators(df)
@@ -373,18 +383,18 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                 # A. 4H HIGHER TIMEFRAME TREND FILTER (ELIMINATES 3,200+ COUNTER-TREND TRAPS)
                 target_trend = "bullish" if sig_type == "BUY" else "bearish"
                 if tf_label == "1H":
-                    h4_trend = get_trend_state(tf_data.get("4H"))
+                    h4_trend = get_trend_state(get_tf_df(tf_data, "4H"))
                     if h4_trend and h4_trend.lower() != target_trend:
                         logger.info(f"FILTERED 1H RETEST: {symbol} {sig_type} rejected due to opposing 4H trend ({h4_trend}).")
                         continue
                 elif tf_label in ["5M", "15M"]:
-                    h1_trend = get_trend_state(tf_data.get("1H"))
+                    h1_trend = get_trend_state(get_tf_df(tf_data, "1H"))
                     if h1_trend and h1_trend.lower() != target_trend:
                         logger.info(f"FILTERED {tf_label} RETEST: {symbol} {sig_type} rejected due to opposing 1H trend ({h1_trend}).")
                         continue
 
                 # B. SUB-CANDLE EARLY FAILURE CHECK (30M BREAKDOWN ELIMINATES 66.6% FAILURES)
-                df_30m = tf_data.get("30M")
+                df_30m = get_tf_df(tf_data, "30M")
                 if tf_label == "1H" and df_30m is not None and len(df_30m) >= 5:
                     last_30m = df_30m.iloc[-1]
                     if sig_type == "BUY" and last_30m['close'] < target_ema * 0.998:
@@ -395,7 +405,7 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                         continue
 
                 # B2. 15M CLOSED SUB-CANDLE EMA-CUT CHECK (prevents entering 1H retests while 15M is actively cutting opposite)
-                df_15m_chk = tf_data.get("15M")
+                df_15m_chk = get_tf_df(tf_data, "15M")
                 if (
                     tf_label == "1H"
                     and (not is_stock_symbol(symbol))
@@ -487,34 +497,34 @@ async def check_symbol_pullbacks(symbol: str, tf_data: dict, session=None, activ
                     logger.warning(f"Retest trailing check error for {symbol}: {e_trail}")
                 
                 tf_states = {
-                    "1H": get_trend_state(tf_data.get("1H")),
-                    "4H": get_trend_state(tf_data.get("4H")),
-                    "1D": get_trend_state(tf_data.get("1D")),
-                    "1W": get_trend_state(tf_data.get("1W")),
+                    "1H": get_trend_state(get_tf_df(tf_data, "1H")),
+                    "4H": get_trend_state(get_tf_df(tf_data, "4H")),
+                    "1D": get_trend_state(get_tf_df(tf_data, "1D")),
+                    "1W": get_trend_state(get_tf_df(tf_data, "1W")),
                 }
 
-                cur_rsi = float(row['rsi']) if ('rsi' in row and not pd.isna(row['rsi'])) else None
+                cur_rsi = safe_float(row.get('rsi'))
                 # Use prev_row (closed candle) consistently across volume, ADX, MACD, and body ratio
                 # so forming pin-bar retest wicks match telegram_bot metrics and never lose -8 AI points.
-                p_open = float(prev_row['open']) if ('open' in prev_row and not pd.isna(prev_row['open'])) else float(row.get('open', 0))
-                p_close = float(prev_row['close']) if ('close' in prev_row and not pd.isna(prev_row['close'])) else float(row.get('close', 0))
-                p_high = float(prev_row['high']) if ('high' in prev_row and not pd.isna(prev_row['high'])) else float(row.get('high', 0))
-                p_low = float(prev_row['low']) if ('low' in prev_row and not pd.isna(prev_row['low'])) else float(row.get('low', 0))
+                p_open = safe_float(prev_row.get('open'), safe_float(row.get('open'), 0.0)) or 0.0
+                p_close = safe_float(prev_row.get('close'), safe_float(row.get('close'), 0.0)) or 0.0
+                p_high = safe_float(prev_row.get('high'), safe_float(row.get('high'), 0.0)) or 0.0
+                p_low = safe_float(prev_row.get('low'), safe_float(row.get('low'), 0.0)) or 0.0
                 p_range = max(p_high - p_low, 0.0)
                 if p_range > 1e-8:
                     b_ratio = abs(p_close - p_open) / p_range
                 else:
-                    c_open = float(row.get('open', 0))
-                    c_close = float(row.get('close', 0))
-                    c_high = float(row.get('high', 0))
-                    c_low = float(row.get('low', 0))
+                    c_open = safe_float(row.get('open'), 0.0) or 0.0
+                    c_close = safe_float(row.get('close'), 0.0) or 0.0
+                    c_high = safe_float(row.get('high'), 0.0) or 0.0
+                    c_low = safe_float(row.get('low'), 0.0) or 0.0
                     b_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-8)
 
-                p_vol = float(prev_row.get('volume', 0)) if 'volume' in prev_row else (float(row.get('volume', 0)) if 'volume' in row else None)
-                p_vol_sma = float(prev_row.get('vol_sma_20', 0)) if 'vol_sma_20' in prev_row else (float(row.get('vol_sma_20', 0)) if 'vol_sma_20' in row else None)
-                adx_val = float(prev_row.get('adx', row.get('adx', 25.0))) if ('adx' in prev_row and not pd.isna(prev_row['adx'])) else (float(row.get('adx', 25.0)) if ('adx' in row and not pd.isna(row['adx'])) else 25.0)
-                macd_line_val = float(prev_row.get('macd_line', 0)) if ('macd_line' in prev_row and not pd.isna(prev_row['macd_line'])) else (float(row.get('macd_line', 0)) if 'macd_line' in row and not pd.isna(row.get('macd_line')) else None)
-                macd_sig_val = float(prev_row.get('macd_signal', 0)) if ('macd_signal' in prev_row and not pd.isna(prev_row['macd_signal'])) else (float(row.get('macd_signal', 0)) if 'macd_signal' in row and not pd.isna(row.get('macd_signal')) else None)
+                p_vol = safe_float(prev_row.get('volume'), safe_float(row.get('volume')))
+                p_vol_sma = safe_float(prev_row.get('vol_sma_20'), safe_float(row.get('vol_sma_20')))
+                adx_val = safe_float(prev_row.get('adx'), safe_float(row.get('adx'), 25.0)) or 25.0
+                macd_line_val = safe_float(prev_row.get('macd_line'), safe_float(row.get('macd_line')))
+                macd_sig_val = safe_float(prev_row.get('macd_signal'), safe_float(row.get('macd_signal')))
 
                 # Compute canonical AI analysis once for ALL retest signals (shared across Telegram & auto-trade)
                 from market_cache import get_healthy_rsi_bounds, is_2star_1h_4h_bull_long

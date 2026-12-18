@@ -45,6 +45,8 @@ def _get_market_session() -> tuple[str, bool]:
 
 def _rsi_score(rsi: float, signal: str) -> tuple[int, str]:
     """Score RSI zone (0-20). Returns (score, label)."""
+    from config import safe_float
+    rsi = safe_float(rsi)
     if rsi is None or rsi == 0:
         return 10, "RSI: N/A"
     if signal == "BUY":
@@ -73,6 +75,8 @@ def _rsi_score(rsi: float, signal: str) -> tuple[int, str]:
 
 def _adx_score(adx: float) -> tuple[int, str]:
     """Score ADX trend strength (0-15)."""
+    from config import safe_float
+    adx = safe_float(adx)
     if adx is None or adx == 0:
         return 7, "ADX: N/A"
     if adx >= 35:
@@ -87,6 +91,9 @@ def _adx_score(adx: float) -> tuple[int, str]:
 
 def _volume_score(vol: float, vol_sma: float, symbol: str = "") -> tuple[int, str]:
     """Score volume surge (0-15)."""
+    from config import safe_float
+    vol = safe_float(vol)
+    vol_sma = safe_float(vol_sma)
     # Commodities (Gold, Silver, Crude, Natgas) use CFD/tick feeds where exchange SMA ratio is unrepresentative
     try:
         from market_cache import is_commodity_symbol
@@ -132,6 +139,9 @@ def _htf_score(aligned_count: int, signal: str) -> tuple[int, str]:
 
 def _macd_score(macd_line: float, macd_signal: float, signal: str) -> tuple[int, str]:
     """Score MACD alignment (0-10)."""
+    from config import safe_float
+    macd_line = safe_float(macd_line)
+    macd_signal = safe_float(macd_signal)
     if macd_line is None or macd_signal is None:
         return 5, "MACD: N/A"
     if signal == "BUY":
@@ -157,6 +167,8 @@ def _session_score(is_good: bool) -> tuple[int, str]:
 
 def _candle_body_score(body_ratio: float | None) -> tuple[int, str]:
     """Score candle body quality (0-10)."""
+    from config import safe_float
+    body_ratio = safe_float(body_ratio)
     if body_ratio is None:
         return 5, "Body: N/A"
     pct = body_ratio * 100

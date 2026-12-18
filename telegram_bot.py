@@ -211,10 +211,12 @@ def format_price(p: float, symbol: str = None) -> str:
 _RECENT_ALERT_TIMESTAMPS = {}
 
 def _telegram_alert_cooldown_key(symbol: str, tf_label: str, signal: str, cross_type: str) -> str:
-    clean_sym = symbol.upper()
-    clean_tf = str(tf_label).upper()
+    from config import clean_contract_symbol, to_shark_symbol, canon_tf_label, normalize_trade_side
+    clean_sym = to_shark_symbol(symbol) or clean_contract_symbol(symbol) or str(symbol or "").upper()
+    clean_tf = canon_tf_label(tf_label)
+    norm_sig = normalize_trade_side(signal, default=str(signal or "").upper())
     kind = "retest" if "retest" in str(cross_type).lower() else ("squeeze" if "squeeze" in str(cross_type).lower() else "cross")
-    return f"{clean_sym}_{clean_tf}_{signal}_{kind}"
+    return f"{clean_sym}_{clean_tf}_{norm_sig}_{kind}"
 
 
 def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cross_type: str, record: bool = False) -> bool:
@@ -237,6 +239,9 @@ def _is_telegram_alert_in_cooldown(symbol: str, tf_label: str, signal: str, cros
     key = _telegram_alert_cooldown_key(symbol, tf_label, signal, cross_type)
     now = time.time()
     last_time = _RECENT_ALERT_TIMESTAMPS.get(key, 0.0)
+    if not last_time:
+        kind = "retest" if "retest" in str(cross_type).lower() else ("squeeze" if "squeeze" in str(cross_type).lower() else "cross")
+        last_time = _RECENT_ALERT_TIMESTAMPS.get(f"{symbol}_{clean_tf}_{signal}_{kind}", 0.0)
     if now - last_time < cooldown_seconds:
         return True
 
@@ -272,11 +277,8 @@ def clear_telegram_alert_cooldown(symbol: str) -> int:
 
 def _extract_signal_candle_metrics(tf_data, tf_label: str) -> dict:
     """Extracts last completed candle volume, volume SMA, body ratio, and MACD from tf_data."""
-    df_tf = None
-    if isinstance(tf_data, dict):
-        df_tf = tf_data.get(tf_label)
-        if df_tf is None:
-            df_tf = tf_data.get("1H")
+    from config import get_tf_df
+    df_tf = get_tf_df(tf_data, tf_label, fallback_tfs=("1H",))
 
     out = {"volume": None, "volume_sma": None, "body_ratio": None, "macd_line": None, "macd_signal_val": None}
     if df_tf is not None and len(df_tf) >= 22:
@@ -625,16 +627,12 @@ async def queue_alert(symbol, tf_label, signal, entry, sl, tp, tf_states, cross_
  
             
     # Fetch live Futures Microstructure (Funding Rate, OI trend, CVD Delta & Session timing)
+    from config import get_tf_df
     from fetcher import fetch_futures_microstructure_async, get_market_session_info
     micro = None
     try:
-        df_signal = None
-        if isinstance(tf_data, dict):
-            if str(tf_label).upper() in ["15M", "15MIN"]:
-                df_signal = tf_data.get("15M") if tf_data.get("15M") is not None else tf_data.get("15m")
-            if df_signal is None:
-                df_signal = tf_data.get("1H") if tf_data.get("1H") is not None else tf_data.get(tf_label)
-        micro = await fetch_futures_microstructure_async(None, symbol, signal, df=df_signal)
+        df_signal = get_tf_df(tf_data, tf_label, fallback_tfs=("1H",))
+        micro = await fetch_futures_microstructure_async(None, symbol, signal, df=df_signal, closed_only=True)
     except Exception as e_micro:
         logger.warning(f"Error fetching microstructure for {symbol}: {e_micro}")
         micro = {"session_info": get_market_session_info()}
@@ -1053,23 +1051,20 @@ def _format_time(candle_time):
 def _get_sort_key(data):
     # USER PRIORITY RANKING:
     # 1. Highest Stars FIRST (4★ before 3★, etc.)
-    # 2. Highest Timeframe FIRST (1W > 1D > 4H > 1H > 30M > 15M)
+    # 2. Highest Timeframe FIRST (1W > 1D > 4H > 1H > 30M > 15M > 5M > 3M)
     # 3. Direction (BUY then SELL)
-    target_trend = "bullish" if data["signal"] == "BUY" else "bearish"
-    aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if data["tf_states"].get(t, "neutral").lower() == target_trend)
+    from config import canon_tf_label, is_buy_dir
+    is_buy = is_buy_dir(data.get("signal", ""))
+    target_trend = "bullish" if is_buy else "bearish"
+    tf_states_map = data.get("tf_states") or {}
+    aligned_count = sum(1 for t in ["1H", "4H", "1D", "1W"] if str(tf_states_map.get(t, "neutral")).lower() == target_trend)
     stars_rank = -aligned_count  # -4 comes before -3
 
     tf_weight = {
-        "1W": 0, "1w": 0,
-        "1D": 1, "1d": 1,
-        "4H": 2, "4h": 2,
-        "1H": 3, "1h": 3,
-        "30M": 4, "30m": 4,
-        "15M": 5, "15m": 5,
-        "3M": 6, "3m": 6
+        "1W": 0, "1D": 1, "4H": 2, "1H": 3, "30M": 4, "15M": 5, "5M": 6, "3M": 7,
     }
-    tf_rank = tf_weight.get(data.get("tf_label"), 99)
-    direction_val = 0 if data["signal"] == "BUY" else 1
+    tf_rank = tf_weight.get(canon_tf_label(data.get("tf_label")), 99)
+    direction_val = 0 if is_buy else 1
 
     return (stars_rank, tf_rank, direction_val)
 
@@ -1139,13 +1134,20 @@ async def flush_alerts():
     # Sends fresh crossovers across ALL scanned coins:
     # - 15M: Allowed ONLY for coins in ALLOWED_15M_COINS (sent regardless of star count).
     # - HTF (30M, 1H, 4H, 1D, 1W): Strictly 3★ and 4★ only.
+    from config import canon_tf_label, clean_contract_symbol, to_shark_symbol
+    allowed_15m_canon = {to_shark_symbol(x) or clean_contract_symbol(x) for x in ALLOWED_15M_COINS}
+    curated_pool_canon = {to_shark_symbol(x) or clean_contract_symbol(x) for x in CURATED_SCANNER_POOL}
+
+    def _in_canon_pool(sym_val: str, raw_pool: set, canon_pool: set) -> bool:
+        return (sym_val in raw_pool) or ((to_shark_symbol(sym_val) or clean_contract_symbol(sym_val)) in canon_pool)
+
     cross_channel_items = [
         item for item in BATCH_CROSSOVERS
         if (
-            (str(item.get("tf_label", "")).upper() in ["15M", "15MIN"] and (item["symbol"] in ALLOWED_15M_COINS or item.get("is_squeeze", False) or "Squeeze" in item.get("cross_type", "")))
+            (canon_tf_label(item.get("tf_label", "")) == "15M" and (_in_canon_pool(item["symbol"], ALLOWED_15M_COINS, allowed_15m_canon) or item.get("is_squeeze", False) or "Squeeze" in item.get("cross_type", "")))
             or item.get("is_btc_3m_scalp", False)
             or item.get("is_btc_continuation_trail", False)
-            or (str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"] and (item.get("aligned_count", 0) >= 3 or item.get("is_1h_4h_bull_long", False)))
+            or (canon_tf_label(item.get("tf_label", "")) not in ("5M", "15M") and (item.get("aligned_count", 0) >= 3 or item.get("is_1h_4h_bull_long", False)))
         )
     ]
 
@@ -1167,14 +1169,14 @@ async def flush_alerts():
     # - 30M, 1H, 4H, 1D, 1W: All standard crossovers and retests
     scanner_crossovers = [
         item for item in BATCH_CROSSOVERS
-        if item["symbol"] in CURATED_SCANNER_POOL and (
-            str(item.get("tf_label", "")).upper() not in ["5M", "5MIN", "15M", "15MIN"]
+        if _in_canon_pool(item["symbol"], CURATED_SCANNER_POOL, curated_pool_canon) and (
+            canon_tf_label(item.get("tf_label", "")) not in ("5M", "15M")
             or "XAU" in item["symbol"].upper()
             or item.get("is_squeeze", False)
             or "Squeeze" in item.get("cross_type", "")
         )
     ]
-    scanner_retests = [item for item in BATCH_RETESTS if item["symbol"] in CURATED_SCANNER_POOL]
+    scanner_retests = [item for item in BATCH_RETESTS if _in_canon_pool(item["symbol"], CURATED_SCANNER_POOL, curated_pool_canon)]
 
     if scanner_crossovers:
         scanner_crossovers.sort(key=_get_sort_key)
@@ -1324,14 +1326,12 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     from state import get_all_signals
-    import zoneinfo
-    tz = zoneinfo.ZoneInfo(TIMEZONE)
-    now_ist = datetime.now(timezone.utc).astimezone(tz)
-    today_str = now_ist.strftime("%Y-%m-%d")
+    from config import ist_date_str
+    today_str = ist_date_str()
     
-    # ── Signals sent today (from state) ──
+    # ── Signals sent today (from state, IST normalized) ──
     signals = get_all_signals()
-    today_signals = [s for s in signals if today_str in str(s.get("sent_at", ""))]
+    today_signals = [s for s in signals if ist_date_str(s.get("sent_at")) == today_str]
     total_signals = len(today_signals)
 
     from config import PAPER_TRADING_ENABLED
@@ -1347,7 +1347,7 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 shark_bal = await executor.get_wallet_balance_summary(sess)
                 st_cl, closed_raw = await executor.shark_get(sess, "/v1/positions/CLOSED")
                 if st_cl == 200 and isinstance(closed_raw, list):
-                    today_closed = [p for p in closed_raw if str(p.get("updatedAt", "")) >= today_str]
+                    today_closed = [p for p in closed_raw if ist_date_str(p.get("updatedAt") or p.get("closedAt")) == today_str]
                 else:
                     today_closed = []
         except Exception:
@@ -1446,8 +1446,8 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if today_signals:
         msg += f"<b>Recent Signals Log (last 15):</b>\n"
-        wins = sum(1 for s in today_signals if s.get("outcome") in ["WIN", "TP1_EXIT", "TP2_EXIT", "TP3_EXIT"])
-        losses = sum(1 for s in today_signals if s.get("outcome") in ["LOSS", "SL_HIT"])
+        wins = sum(1 for s in today_signals if str(s.get("outcome") or "").upper() in ("WIN", "TP1_EXIT", "TP2_EXIT", "TP3_EXIT", "TP1_HIT_100_PERCENT", "SHARK_WIN", "SHARK_TRAIL_LOCK"))
+        losses = sum(1 for s in today_signals if str(s.get("outcome") or "").upper() in ("LOSS", "SL_HIT", "SHARK_SL", "SHARK_CHOP_LOCK"))
         pending = total_signals - (wins + losses)
         msg += f"🎯 Wins: {wins} | 🔴 Losses: {losses} | ⏳ Pending/Active: {pending}\n\n"
         for idx, s in enumerate(today_signals[:15], 1):
@@ -2075,6 +2075,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await msg.reply_text(welcome_text, reply_markup=ReplyKeyboardRemove(), parse_mode="HTML")
 
+    if not is_admin and acc_idx < 2 and chat_id != ANUJ_CHAT_ID:
+        return
     from executor import executor
     import aiohttp
     acc = executor.get_account(str(acc_idx)) or executor.primary
@@ -2247,12 +2249,14 @@ async def on_account_filter_callback(update: Update, context: ContextTypes.DEFAU
     query = update.callback_query
     if not query:
         return
-    await query.answer()
     data = query.data or ""
-    
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
-    
+    if not (is_admin or acc_idx >= 2 or chat_id == ANUJ_CHAT_ID):
+        await query.answer("Access Denied.", show_alert=True)
+        return
+    await query.answer()
+
     from executor import executor
     import aiohttp
     
@@ -2420,11 +2424,14 @@ async def cmd_trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
+    if not (is_admin or acc_idx >= 2 or chat_id == ANUJ_CHAT_ID):
+        await msg.reply_text("🔒 <b>Personal Trade Ledger:</b> Access restricted to configured account holders.", parse_mode="HTML")
+        return
 
     if is_admin and context.args:
         arg = context.args[0].lower()
-        acc_idx = 2 if arg in ("2", "anuj", "sharma") else 1
-    elif not is_admin:
+        acc_idx = 2 if arg in ("2", "anuj", "sharma") else (int(arg) if arg.isdigit() else 1)
+    elif not is_admin and acc_idx < 2:
         acc_idx = 2
 
     from executor import executor
@@ -2443,6 +2450,9 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = str(update.effective_chat.id)
     acc_idx, is_admin = resolve_user_account_context(chat_id)
+    if not (is_admin or acc_idx >= 2 or chat_id == ANUJ_CHAT_ID):
+        await msg.reply_text("🔒 <b>Personal Live Positions:</b> Access restricted to configured account holders.", parse_mode="HTML")
+        return
 
     try:
         from executor import executor
@@ -2456,8 +2466,8 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     kb = get_account_keyboard(acc_idx=1, view="pos", is_admin=True)
                     await msg.reply_text(card, reply_markup=kb, parse_mode="HTML")
                     return
-            acc_idx = 2 if arg in ("2", "anuj", "sharma") else 1
-        elif not is_admin:
+            acc_idx = 2 if arg in ("2", "anuj", "sharma") else (int(arg) if arg.isdigit() else 1)
+        elif not is_admin and acc_idx < 2:
             acc_idx = 2
 
         acc = executor.get_account(str(acc_idx)) or executor.primary
@@ -2745,7 +2755,6 @@ async def cmd_quick_channel_action(update: Update, context: ContextTypes.DEFAULT
 
 async def on_channel_member_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
     from config import TELEGRAM_CHAT_ID
     admin_id = str(TELEGRAM_CHAT_ID or "771305593").strip()
@@ -2754,6 +2763,7 @@ async def on_channel_member_callback(update: Update, context: ContextTypes.DEFAU
     if user_id != admin_id:
         await query.answer("Access Denied.", show_alert=True)
         return
+    await query.answer()
 
     if data.startswith("act_"):
         user_id = str(update.effective_user.id if update.effective_user else "")
@@ -2863,8 +2873,8 @@ def get_application() -> Application:
         from telegram.ext import MessageHandler, filters, ChatMemberHandler
         
         # Core bot command handlers
-        _app_instance.add_handler(CommandHandler(["start", "help", "menu", "front", "dashboard"], cmd_start))
-        _app_instance.add_handler(CommandHandler(["accounts", "account", "users", "filter"], cmd_accounts))
+        _app_instance.add_handler(CommandHandler(["start", "help", "status", "menu", "front", "dashboard"], cmd_start))
+        _app_instance.add_handler(CommandHandler(["accounts", "account"], cmd_accounts))
         _app_instance.add_handler(CommandHandler(["trades", "trade", "history", "closed", "ledger"], cmd_trades))
         _app_instance.add_handler(CommandHandler(["sync", "syncaccounts", "copysync"], cmd_sync))
         _app_instance.add_handler(CommandHandler(["setchannel", "linkchannel"], cmd_setchannel))
@@ -2882,7 +2892,7 @@ def get_application() -> Application:
 
         # Channel member management handlers
         _app_instance.add_handler(CommandHandler(["admin", "users", "channels", "channelusers", "channelmembers", "members"], cmd_channels))
-        _app_instance.add_handler(MessageHandler(filters.Regex(r"^/(rm|ban|unban)_(scan|scanner|cross|alpha)_\\d+"), cmd_quick_channel_action))
+        _app_instance.add_handler(MessageHandler(filters.Regex(r"^/(rm|ban|unban)_(scan|scanner|cross|alpha)_\d+"), cmd_quick_channel_action))
         _app_instance.add_handler(CommandHandler(["kick", "kickchannel", "removechanneluser", "banchannel"], cmd_kick_or_ban))
         _app_instance.add_handler(MessageHandler(filters.Regex(r"^/(kick|ban)_(scanner|cross)_\d+"), cmd_quick_channel_action))
         _app_instance.add_handler(CallbackQueryHandler(on_channel_member_callback, pattern=r"^(act_|ch_)"))
