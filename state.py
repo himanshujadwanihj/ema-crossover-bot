@@ -327,6 +327,8 @@ def get_latest_symbol_state(symbol: str) -> dict:
         from config import get_symbol_price_multiplier
         res = dict(val)
         parts = key.split("|")
+        if "unique_key" not in res and len(parts) >= 2:
+            res["unique_key"] = parts[1]
         # If signal/direction already explicitly in state dict, preserve it
         if "signal" not in res and len(parts) >= 3:
             # Check if parts[2] is a recognized direction (BUY, SELL, LONG, SHORT)

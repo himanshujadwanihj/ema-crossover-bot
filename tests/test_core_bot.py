@@ -8193,5 +8193,275 @@ class TestAsyncRejectRecoveryAndBbo(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bbo, (0.003801, 0.003805))
 
 
+class TestRetestGuardAndTpDedup(unittest.IsolatedAsyncioTestCase):
+    async def test_pullback_rejects_deep_pierce_without_body_or_15m_ema_cut(self):
+        import pandas as pd
+        from datetime import datetime, timedelta, timezone
+        import pullback_tracker as pt
+        import state as st
+
+        def _build_frames(last_open, last_high, last_low, last_close, df15_closes):
+            base_t = datetime(2026, 12, 17, 0, 0, 0, tzinfo=timezone.utc)
+            rows_1h = []
+            for i in range(35):
+                is_bull = i >= 6
+                rows_1h.append({
+                    "timestamp": int((base_t + timedelta(hours=i)).timestamp() * 1000),
+                    "open": 41.00 if i < 34 else last_open,
+                    "high": 41.50 if i < 34 else last_high,
+                    "low": 40.90 if i < 34 else last_low,
+                    "close": 41.10 if i < 34 else last_close,
+                    "volume": 1000.0 if i < 34 else 1600.0,
+                    "ema_9": 40.80 if not is_bull else 41.45,
+                    "ema_26": 41.07,
+                    "adx": 28.0,
+                    "rsi": 50.0,
+                    "atr": 0.45,
+                })
+            df_1h = pd.DataFrame(rows_1h)
+            df_4h = pd.DataFrame([
+                {
+                    "timestamp": int((base_t + timedelta(hours=4 * i)).timestamp() * 1000),
+                    "open": 40.0 + 0.04 * i, "high": 40.5 + 0.04 * i,
+                    "low": 39.8 + 0.04 * i, "close": 40.1 + 0.04 * i,
+                    "volume": 2000.0, "ema_9": 41.30, "ema_26": 40.90, "adx": 27.0, "rsi": 55.0, "atr": 0.8,
+                }
+                for i in range(55)
+            ])
+            df_30m = pd.DataFrame([
+                {
+                    "timestamp": int((base_t + timedelta(minutes=30 * i)).timestamp() * 1000),
+                    "open": 41.05, "high": 41.30, "low": 41.00, "close": 41.20,
+                    "volume": 800.0, "ema_9": 41.18, "ema_26": 41.07, "adx": 26.0, "rsi": 52.0, "atr": 0.25,
+                }
+                for i in range(35)
+            ])
+            df_15m = pd.DataFrame([
+                {
+                    "timestamp": int((base_t + timedelta(minutes=15 * i)).timestamp() * 1000),
+                    "open": df15_closes[i], "high": df15_closes[i] + 0.1,
+                    "low": df15_closes[i] - 0.1, "close": df15_closes[i],
+                    "volume": 400.0, "adx": 26.0, "rsi": 50.0, "atr": 0.18,
+                }
+                for i in range(len(df15_closes))
+            ])
+            return {"1H": df_1h, "4H": df_4h, "1D": df_4h.copy(), "1W": df_4h.copy(), "30M": df_30m, "15M": df_15m}
+
+        bull_15m = [41.0 + i * 0.01 for i in range(35)]
+        bear_cut_15m = [41.6 - (0.01 * i) for i in range(33)] + [40.80, 40.90]
+
+        with patch("state.is_trading_paused", return_value=(False, 0, "")), \
+             patch("state._load", return_value={}), \
+             patch("pullback_tracker.is_coin_on_cooldown", return_value=False), \
+             patch("pullback_tracker.set_coin_cooldown"), \
+             patch("pullback_tracker.queue_alert", AsyncMock(return_value=True)), \
+             patch("pullback_tracker.find_liquidity_pool_targets", return_value=(40.40, (42.4, 43.0), (1.8, 2.5), ("LP1", "LP2"))), \
+             patch("market_cache.evaluate_rsi_and_ai_gate", return_value=(True, False, "")):
+            tf_ok = _build_frames(40.98, 41.38, 40.77, 41.20, bull_15m)
+            cands_ok = await pt.check_symbol_pullbacks("LTC/USDT", tf_ok)
+            self.assertTrue(isinstance(cands_ok, list) and len(cands_ok) >= 1)
+
+            tf_bad_body = _build_frames(41.15, 41.35, 40.77, 41.12, bull_15m)
+            cands_bad_body = await pt.check_symbol_pullbacks("LTC/USDT", tf_bad_body)
+            self.assertFalse(cands_bad_body)
+
+            tf_bad_15m = _build_frames(40.98, 41.38, 40.77, 41.20, bear_cut_15m)
+            cands_bad_15m = await pt.check_symbol_pullbacks("LTC/USDT", tf_bad_15m)
+            self.assertFalse(cands_bad_15m)
+
+    async def test_state_unique_key_and_sweeper_cancels_failed_1h_retest_on_close(self):
+        import tempfile
+        import pandas as pd
+        from datetime import datetime, timedelta, timezone
+        import state as st
+        import executor as ex_mod
+        from executor import SharkExchangeExecutor
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base = datetime(2026, 12, 18, 1, 0, 10, tzinfo=timezone.utc)
+                return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+        orig_sf = st.STATE_FILE
+        orig_cache = st._state_cache
+        with tempfile.TemporaryDirectory() as tmpd:
+            st.STATE_FILE = os.path.join(tmpd, "sweeper_state.json")
+            st._state_cache = None
+            try:
+                st.mark_sent(
+                    "LTC/USDT", "1H_EMA26_SupportRetest", "BUY", "2026-12-18 00:00:00+00:00",
+                    entry=41.07, sl=40.41, tp1=42.26, tp2=42.26, limit_expire_mins=45.0,
+                )
+                loaded = st.get_latest_symbol_state("LTCUSDT")
+                self.assertEqual(loaded.get("unique_key"), "1H_EMA26_SupportRetest")
+
+                ex = SharkExchangeExecutor("Main_Account", "test_key_1234567", "test_sec_1234567", "http://127.0.0.1")
+                ex.send_alert = AsyncMock()
+                ex.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+                ord_created_ms = str(int(datetime(2026, 12, 18, 0, 46, 24, tzinfo=timezone.utc).timestamp() * 1000))
+                ex.get_open_orders = AsyncMock(return_value=[{
+                    "symbol": "LTCUSDT", "type": "LIMIT", "placeType": "ORDER_FORM",
+                    "reduceOnly": False, "side": "BUY", "clientOrderId": "cid_ltc_retest", "createdAt": ord_created_ms,
+                }])
+
+                t_start = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+                rows_bad = [
+                    {
+                        "timestamp": int((t_start + timedelta(hours=i)).timestamp() * 1000),
+                        "open": 41.10 if i < 33 else 41.08,
+                        "high": 41.25 if i < 33 else 41.38,
+                        "low": 41.00 if i < 33 else 40.77,
+                        "close": 41.07,
+                        "volume": 1000.0,
+                    }
+                    for i in range(34)
+                ]
+                df_bad = pd.DataFrame(rows_bad)
+
+                with patch("executor.datetime", _FixedDatetime), \
+                     patch("executor.is_night_maintenance_window", return_value=False), \
+                     patch("fetcher.fetch_ohlcv_async", AsyncMock(return_value=df_bad)):
+                    swept = await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=60.0)
+                self.assertIn("cid_ltc_retest", swept)
+                ex.shark_delete.assert_awaited_once_with(
+                    ex.shark_delete.call_args[0][0], "/v1/order/delete-order", {"clientOrderId": "cid_ltc_retest"}
+                )
+
+                ex.shark_delete.reset_mock()
+                ex._tp_sl_heal_lock.clear()
+                rows_good = list(rows_bad)
+                rows_good[-1] = {
+                    "timestamp": int(datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000),
+                    "open": 40.95, "high": 41.38, "low": 40.90, "close": 41.30, "volume": 1200.0,
+                }
+                df_good = pd.DataFrame(rows_good)
+                with patch("executor.datetime", _FixedDatetime), \
+                     patch("executor.is_night_maintenance_window", return_value=False), \
+                     patch("fetcher.fetch_ohlcv_async", AsyncMock(return_value=df_good)):
+                    swept_good = await ex.sweep_expired_entry_orders(session=MagicMock(), max_minutes=60.0)
+                self.assertEqual(len(swept_good), 0)
+                ex.shark_delete.assert_not_awaited()
+            finally:
+                st.STATE_FILE = orig_sf
+                st._state_cache = orig_cache
+
+    async def test_tp_place_lock_no_retry_and_sync_duplicate_tp_cleanup(self):
+        import market_cache as mc
+        from executor import SharkExchangeExecutor
+
+        orig_mc = dict(mc.MARKET_CACHE)
+        try:
+            mc.MARKET_CACHE["DOGEUSDT"] = {"price_precision": 4, "qty_precision": 0, "min_qty": 1.0, "min_notional": 5.0}
+            mc.MARKET_CACHE["SOLUSDT"] = {"price_precision": 2, "qty_precision": 1, "min_qty": 0.1, "min_notional": 5.0}
+
+            ex_lock = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_lock.send_alert = AsyncMock()
+            ex_lock.get_wallet_balance_summary = AsyncMock(return_value="")
+            live_orders_store = []
+            posted_tp_calls = []
+
+            async def _get_open_pos(_s, sym):
+                return {"positionId": "pos_sol", "symbol": "SOLUSDT", "positionType": "LONG", "quantity": "2.0", "entryPrice": "100.0"}
+
+            async def _get_open_ords(_s, symbol=None):
+                return list(live_orders_store)
+
+            async def _place_post(_s, endpoint, payload, _retry_on_exc=True, **_kw):
+                if endpoint == "/v1/order/place-order":
+                    await asyncio.sleep(0.02)
+                    if payload.get("type") == "LIMIT":
+                        posted_tp_calls.append((dict(payload), _retry_on_exc))
+                        live_orders_store.append({
+                            "orderId": f"tp_{len(posted_tp_calls)}", "placeType": "POSITION",
+                            "type": "LIMIT", "side": payload.get("side"), "symbol": payload.get("symbol"),
+                            "reduceOnly": True, "price": payload.get("price"), "quantity": payload.get("quantity"),
+                        })
+                    elif payload.get("type") == "STOP_MARKET":
+                        live_orders_store.append({
+                            "orderId": "sl_1", "placeType": "POSITION", "type": "STOP_MARKET",
+                            "subType": "STOP_LOSS", "symbol": payload.get("symbol"),
+                            "stopLossPrice": payload.get("stopLossPrice"), "quantity": payload.get("quantity"),
+                        })
+                    return 200, {"data": {"orderId": "ok_1"}}
+                return 200, {}
+
+            ex_lock.get_open_position = AsyncMock(side_effect=_get_open_pos)
+            ex_lock.get_open_orders = AsyncMock(side_effect=_get_open_ords)
+            ex_lock.shark_post = AsyncMock(side_effect=_place_post)
+            ex_lock.shark_delete = AsyncMock(return_value=(200, {}))
+            with patch("state.get_latest_symbol_state", return_value={}):
+                await asyncio.gather(
+                    ex_lock.place_tp_limits(MagicMock(), "SOLUSDT", "BUY", 100.0, 104.0, 104.0, initial_sl=98.0),
+                    ex_lock.place_tp_limits(MagicMock(), "SOLUSDT", "BUY", 100.0, 104.0, 104.0, initial_sl=98.0),
+                )
+            self.assertEqual(len(posted_tp_calls), 1)
+            self.assertFalse(posted_tp_calls[0][1])
+
+            ex_em = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_em.send_alert = AsyncMock()
+            ex_em.get_wallet_balance_summary = AsyncMock(return_value="")
+            em_posts = []
+
+            async def _em_post(_s, endpoint, payload, _retry_on_exc=True, **_kw):
+                em_posts.append((payload.get("type"), _retry_on_exc))
+                if payload.get("type") == "LIMIT":
+                    return 500, "simulated read timeout after exchange accept"
+                return 200, {"data": {"orderId": "sl_em_1"}}
+
+            ex_em.shark_post = AsyncMock(side_effect=_em_post)
+            ex_em.get_open_orders = AsyncMock(side_effect=[
+                [],
+                [{
+                    "orderId": "tp_landed", "placeType": "POSITION", "type": "LIMIT", "side": "SELL",
+                    "symbol": "SOLUSDT", "reduceOnly": True, "price": 104.0, "quantity": 2.0,
+                }],
+            ])
+            with patch("state.get_latest_symbol_state", return_value={}):
+                await ex_em.execute_fill_protection(
+                    MagicMock(), "SOLUSDT", "BUY", "pos_sol", 2.0, sl=98.0, tp1=104.0, tp2=104.0, fill_price=100.0
+                )
+            tp_em_attempts = [p for p in em_posts if p[0] == "LIMIT"]
+            self.assertEqual(len(tp_em_attempts), 1)
+            self.assertFalse(tp_em_attempts[0][1])
+
+            ex_sync = SharkExchangeExecutor("Anuj Sharma", "key_anuj_123456", "sec_anuj_123456", "http://127.0.0.1")
+            ex_sync.enabled = True
+            ex_sync.leverage = 10
+            ex_sync.send_alert = AsyncMock()
+            ex_sync.sweep_expired_entry_orders = AsyncMock(return_value=set())
+            ex_sync.place_tp_limits = AsyncMock(return_value=True)
+            ex_sync.modify_stop_loss = AsyncMock(return_value=True)
+            ex_sync.shark_delete = AsyncMock(return_value=(200, {"status": "CANCELLED"}))
+            ex_sync._tp_order_count_cache["DOGEUSDT"] = 1
+            ex_sync._known_live_positions["DOGEUSDT"] = {"symbol": "DOGEUSDT", "positionId": "pos_doge"}
+            ex_sync.get_open_positions = AsyncMock(return_value=[{
+                "positionId": "pos_doge", "symbol": "DOGEUSDT", "positionType": "SHORT",
+                "quantity": "4425", "entryPrice": "0.0458", "markPrice": "0.04586", "liquidationPrice": "0.0550",
+            }])
+            ex_sync.get_open_orders = AsyncMock(return_value=[
+                {"symbol": "DOGEUSDT", "orderId": "68017044", "type": "STOP_MARKET", "placeType": "POSITION", "subType": "STOP_LOSS", "side": "BUY", "stopLossPrice": "0.0465", "quantity": "4425"},
+                {"symbol": "DOGEUSDT", "orderId": "68017045", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "4425", "createTime": "2026-12-18T03:01:14.783Z"},
+                {"symbol": "DOGEUSDT", "orderId": "68017047", "type": "LIMIT", "placeType": "POSITION", "subType": "PRIMARY", "reduceOnly": True, "side": "BUY", "price": "0.0445", "quantity": "4425", "createTime": "2026-12-18T03:01:14.927Z"},
+            ])
+            st_doge = {
+                "direction": "SELL", "outcome": "PENDING", "entry": 0.0458,
+                "initial_sl": 0.0465, "cur_sl": 0.0465, "tp1": 0.0445, "target_r": 1.85,
+            }
+            with patch("state.get_latest_symbol_state", return_value=st_doge), \
+                 patch("executor.is_night_maintenance_window", return_value=False), \
+                 patch("config.is_night_maintenance_window", return_value=False), \
+                 patch("web_dashboard.fetch_live_market_price", new=AsyncMock(return_value=0.04586)):
+                await ex_sync.sync_and_manage_live_orders(MagicMock())
+            ex_sync.shark_delete.assert_awaited_once_with(
+                ex_sync.shark_delete.call_args[0][0], "/v1/order/delete-order", {"orderId": "68017047"}
+            )
+            ex_sync.place_tp_limits.assert_not_awaited()
+            self.assertEqual(ex_sync._tp_order_count_cache["DOGEUSDT"], 1)
+        finally:
+            mc.MARKET_CACHE.clear()
+            mc.MARKET_CACHE.update(orig_mc)
+
+
 if __name__ == "__main__":
     unittest.main()
