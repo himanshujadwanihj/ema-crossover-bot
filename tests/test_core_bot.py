@@ -964,12 +964,22 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             with patch("config.is_weekend_analysis_blocked", return_value=False), \
                  patch("fetcher.fetch_futures_microstructure_async", new_callable=AsyncMock, return_value={"session_info": "London"}), \
                  patch("fetcher.get_market_session_info", return_value="London"):
-                # Gold 15M BUY at RSI 64.0 allowed by synced bounds [40, 65]
+                # Unified Commodity 15M+1H rule (no 5M): XAU & NATGAS 15M BUY at RSI 64.0 pass; 5M blocked
                 q_gold_15m = await tb.queue_alert(
                     "XAU/USDT", "15M", "BUY", 3650.0, 3630.0, 3680.0,
                     states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
                 )
                 self.assertTrue(q_gold_15m)
+                q_natgas_15m = await tb.queue_alert(
+                    "NATGAS/USDT", "15M", "BUY", 3.15, 3.10, 3.25,
+                    states_bull, "9/26 EMA Cross", rsi=64.0, adx=25.0,
+                )
+                self.assertTrue(q_natgas_15m)
+                q_gold_5m = await tb.queue_alert(
+                    "XAU/USDT", "5M", "BUY", 3650.0, 3630.0, 3680.0,
+                    states_bull, "9/26 EMA Cross", rsi=55.0, adx=25.0,
+                )
+                self.assertFalse(q_gold_5m)
                 # Crypto 1H BUY at RSI 64.0 rejected when score <= 77
                 with patch("telegram_bot._compute_signal_ai_analysis", return_value={"score": 70, "verdict": "MODERATE", "components": {}}):
                     q_1h_hi = await tb.queue_alert(
@@ -2394,9 +2404,11 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue([x for x in (t5_shock_res or []) if x.get("is_t5_bottom_long")], "T5 must stay active during BTC whipsaw shock")
 
-            # 2. Gold 15M 2-Star BUY (1H+4H Bullish, 1D Bearish) passes; Crypto 15M 2-Star stays blocked
+            # 2. Unified 15M+1H Commodity rule (no 5M): XAU & XAG 15M 2-Star BUY (1H+4H Bullish) pass; 5M & Crypto 15M blocked
             st_2s_bull = {"1H": "bullish", "4H": "bullish", "1D": "bearish", "1W": "bearish"}
             self.assertTrue(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "15M", symbol="XAU/USDT"))
+            self.assertTrue(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "15M", symbol="XAG/USDT"))
+            self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "5M", symbol="XAU/USDT"))
             self.assertFalse(mc.is_2star_1h_4h_bull_long("BUY", st_2s_bull, "15M", symbol="SOL/USDT"))
             check_elig = _extract_eligibility_fn()
             with patch("config.is_night_maintenance_window", return_value=False), \
@@ -2809,6 +2821,12 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             # skips duplicate Telegram alert, and populates canonical AI score using prev_row closed metrics.
             df_pb = _make_retest_df(n=60, tf_minutes=15, age_minutes=8)
             df_1h = _make_retest_df(n=60, tf_minutes=60, age_minutes=10)
+            import numpy as np
+            idx_pb_1h = pd.date_range(end=datetime.now(timezone.utc) - timedelta(minutes=45), periods=40, freq="1h", tz="UTC")
+            df_pb = pd.DataFrame({
+                "open": np.full(40, 100.0), "high": np.full(40, 101.0),
+                "low": np.full(40, 99.0), "close": np.full(40, 100.0), "volume": np.full(40, 1000.0),
+            }, index=idx_pb_1h)
             df_pb["ema_9"] = 100.5
             df_pb["ema_26"] = 99.0
             df_pb["rsi"] = 52.0
@@ -2827,7 +2845,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
             df_pb.iloc[-1, df_pb.columns.get_loc("high")] = 99.35
             df_pb.iloc[-1, df_pb.columns.get_loc("close")] = 99.26
             df_pb.iloc[-1, df_pb.columns.get_loc("volume")] = 1200.0
-            tfs = {"15M": df_pb, "1H": df_1h, "4H": df_1h, "1D": df_1h, "1W": df_1h, "30M": df_1h}
+            tfs = {"15M": df_1h, "1H": df_pb, "4H": df_1h, "1D": df_1h, "1W": df_1h, "30M": df_1h}
             with patch("state._save"), \
                  patch("state.is_trading_paused", return_value=(False, 0, "")), \
                  patch("config.is_weekend_analysis_blocked", return_value=False), \
@@ -2839,7 +2857,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                  patch("pullback_tracker.get_crossover_context", return_value=(4, 96.0, "10:00")), \
                  patch("pullback_tracker.get_trend_state", return_value="bullish"), \
                  patch("pullback_tracker.is_already_sent", return_value=True), \
-                 patch("pullback_tracker.is_coin_on_cooldown", return_value=True), \
+                 patch("pullback_tracker.is_coin_on_cooldown", side_effect=lambda sym, tf=None, max_hours=0.25: bool(tf)), \
                  patch("pullback_tracker.find_liquidity_pool_targets", return_value=(3740.0, (3790.0, 3790.0), (1.5, 1.5), ("1.5R", "1.5R"))), \
                  patch("pullback_tracker.queue_alert", new_callable=AsyncMock, return_value=True) as m_q, \
                  patch("pullback_tracker.mark_sent") as m_ms:
@@ -2862,7 +2880,7 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                         "outcome": "PENDING", "shark_order_placed": True,
                     }
                     self.assertGreaterEqual(m_utp.call_count, 1)
-                self.assertTrue(st.has_executed_recent_signal("XAU/USDT", "15M", max_hours=1.0, signal="BUY"))
+                self.assertTrue(st.has_executed_recent_signal("XAU/USDT", "1H", max_hours=1.0, signal="BUY"))
                 res_suppressed = await pt.check_symbol_pullbacks("XAU/USDT", tfs)
                 self.assertFalse(res_suppressed)
 
@@ -2871,38 +2889,38 @@ class TestEligibilityAndPullbackFilters(unittest.IsolatedAsyncioTestCase):
                 await bot_main.notify_signal_rejection("XAU/USDT", "BUY", "Score too low", cand={"silent_execution_only": True})
                 m_dm.assert_not_awaited()
 
-            # 5. telegram_bot: 5M cooldown is 600s (not 3600s), rejected queue_alert doesn't poison cooldown,
+            # 5. telegram_bot: 15M squeeze/chase cooldown is 1200s (1H is 3600s), rejected queue_alert doesn't poison cooldown,
             #    and release_unfilled_cooldowns clears both persistent & Telegram cooldowns.
-            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_5M_BUY_retest"] = _time.time() - 700
-            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest"))
-            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_15M_BUY_retest"] = _time.time() - 700
-            self.assertTrue(tb._is_telegram_alert_in_cooldown("XAU/USDT", "15M", "BUY", "EMA 26 Support Retest"))
+            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_15M_BUY_squeeze"] = _time.time() - 1300
+            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "15M", "BUY", "15M Squeeze Breakout"))
+            tb._RECENT_ALERT_TIMESTAMPS["XAU/USDT_1H_BUY_retest"] = _time.time() - 700
+            self.assertTrue(tb._is_telegram_alert_in_cooldown("XAU/USDT", "1H", "BUY", "EMA 26 Support Retest"))
 
             tb._RECENT_ALERT_TIMESTAMPS.clear()
             with patch("config.is_weekend_analysis_blocked", return_value=False), \
                  patch("fetcher.fetch_futures_microstructure_async", new=AsyncMock(return_value={})), \
                  patch("telegram_bot.send_text_to_chat", new_callable=AsyncMock):
                 blocked = await tb.queue_alert(
-                    "XAU/USDT", "5M", "BUY", 3760.0, 3740.0, 3790.0,
+                    "XAU/USDT", "1H", "BUY", 3760.0, 3740.0, 3790.0,
                     {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
                     cross_type="EMA 26 Support Retest", rsi=72.0, adx=15.0,
                 )
                 self.assertFalse(blocked)
                 self.assertEqual(tb._RECENT_ALERT_TIMESTAMPS, {})  # Never poisoned by rejected alert!
                 ok_q = await tb.queue_alert(
-                    "XAU/USDT", "5M", "BUY", 3760.0, 3740.0, 3790.0,
+                    "XAU/USDT", "1H", "BUY", 3760.0, 3740.0, 3790.0,
                     {"1H": "bullish", "4H": "bullish", "1D": "bullish", "1W": "neutral"},
                     cross_type="EMA 26 Support Retest", rsi=50.0, adx=28.0,
                 )
                 self.assertTrue(ok_q)
-                cd_key = tb._telegram_alert_cooldown_key("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest")
-                self.assertEqual(cd_key, "XAUUSDT_5M_BUY_retest")
+                cd_key = tb._telegram_alert_cooldown_key("XAU/USDT", "1H", "BUY", "EMA 26 Support Retest")
+                self.assertEqual(cd_key, "XAUUSDT_1H_BUY_retest")
                 self.assertIn(cd_key, tb._RECENT_ALERT_TIMESTAMPS)
 
             with patch("state._save"):
                 st.release_unfilled_cooldowns("XAU/USDT")
             self.assertNotIn(cd_key, tb._RECENT_ALERT_TIMESTAMPS)
-            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "5M", "BUY", "EMA 26 Support Retest"))
+            self.assertFalse(tb._is_telegram_alert_in_cooldown("XAU/USDT", "1H", "BUY", "EMA 26 Support Retest"))
             self.assertNotIn("COOLDOWN|XAU/USDT|15M", st_data)
         finally:
             st._state_cache = old_cache

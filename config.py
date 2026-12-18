@@ -121,14 +121,14 @@ US_STOCK_TOKENS: list = [
 ]
 
 # ── 15-Minute Allowed Coins ───────────────────────────────────────────────────
-# User Directive: 5M and 15M standard scalps are strictly reserved for Gold only!
-# All other coins on 15M are exclusively reserved for Squeeze Breakouts.
+# All commodities (XAU, XAG, NATGAS, CL, BZ) share the exact same 1H + 15M rules (no 5M).
+# Crypto coins on 15M are reserved exclusively for Squeeze Breakouts and Runaway Chases.
 ALLOWED_15M_COINS: set = {
     "XAU/USDT", "XAUUSDT", "XAUT/USDT", "XAUTUSDT",
     "NATGAS/USDT", "NATGASUSDT",
     "CL/USDT", "CLUSDT",
     "XAG/USDT", "XAGUSDT",
-    "BZ/USDT", "BZUSDT"
+    "BZ/USDT", "BZUSDT",
 }
 
 # ── EMA Settings ──────────────────────────────────────────────────────────────

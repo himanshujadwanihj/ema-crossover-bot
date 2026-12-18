@@ -453,8 +453,8 @@ def is_2star_1h_4h_bull_long(signal: str, tf_states: dict = None, tf_label: str 
         return False
     tf_u = str(tf_label or (cand or {}).get("tf_label", "")).upper().replace("MIN", "M")
     sym_eff = str(symbol or (cand or {}).get("symbol", "")).upper()
-    is_gold_scalp = bool(sym_eff and ("XAU" in sym_eff) and tf_u in ("5M", "15M"))
-    if tf_u != "1H" and not is_gold_scalp:
+    is_comm_15m = bool(sym_eff and is_commodity_symbol(sym_eff) and tf_u == "15M")
+    if tf_u != "1H" and not is_comm_15m:
         return False
     states = tf_states or ((cand or {}).get("tf_states") if cand else None) or {}
     if states:
