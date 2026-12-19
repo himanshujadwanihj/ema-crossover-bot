@@ -2242,8 +2242,52 @@ async def build_all_accounts_summary_card(session) -> str:
             lines.append(f"  {bal_str}")
         lines.append("──────────────────────────")
 
+    saas_users = await _fetch_aws_saas_sync(session)
+    if saas_users:
+        lines.append("🌐 <b>AWS SAAS PORTAL ACCOUNTS</b>")
+        lines.append("──────────────────────────")
+        for u in saas_users:
+            uname = u.get("full_name") or u.get("email") or f"User #{u.get('id')}"
+            plan = u.get("plan_code") or "unpaid"
+            pstatus = u.get("plan_status") or "inactive"
+            tg_cid = u.get("telegram_chat_id") or "Not linked"
+            accs_list = u.get("accounts") or []
+            if not accs_list and plan == "unpaid":
+                continue
+            lines.append(f"👤 <b>{uname}</b> (<code>{plan}</code> • {pstatus})")
+            lines.append(f"  • Telegram ID: <code>{tg_cid}</code>")
+            for a in accs_list:
+                st = "🟢 Active" if (a.get("is_active") and a.get("bot_enabled")) else "🔴 Paused"
+                lines.append(f"  • Shark: <b>{a.get('label') or 'Shark Main'}</b> ({st})")
+        lines.append("──────────────────────────")
+
     lines.append("<i>Use buttons below to inspect individual account trades &amp; positions.</i>")
     return "\n".join(lines)
+
+
+async def _fetch_aws_saas_sync(session) -> list:
+    """Fetches connected SaaS users & accounts from AWS Portal (/api/internal/saas-sync)."""
+    import os
+    secret = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not secret:
+        return []
+    fanout_url = (os.getenv("SAAS_FANOUT_WEBHOOK_URL") or "https://alphasniper.online/api/internal/saas-fanout").strip()
+    base = fanout_url.split("/api/internal/")[0].rstrip("/")
+    if not base:
+        return []
+    try:
+        import aiohttp
+        async with session.get(
+            f"{base}/api/internal/saas-sync",
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=aiohttp.ClientTimeout(total=5),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                return data.get("users") or []
+    except Exception:
+        pass
+    return []
 
 
 async def on_account_filter_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
