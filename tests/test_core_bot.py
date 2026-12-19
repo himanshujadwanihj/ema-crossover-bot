@@ -7792,7 +7792,9 @@ class TestStreamlinedMicroFeatures(unittest.TestCase):
         self.assertEqual(cfg.canon_tf_label("60m"), "1H")
         self.assertEqual(cfg.extract_base_asset("1000PEPEUSDT", strip_multiplier=True), "PEPE")
         self.assertIsInstance(cfg.is_weekend_trading_blocked(), bool)
-        self.assertFalse(cfg.is_weekend_trading_blocked("BTCUSDT"))
+        from unittest.mock import patch as _patch_wk
+        with _patch_wk("config._is_sat_or_sun_utc_or_ist", return_value=False):
+            self.assertFalse(cfg.is_weekend_trading_blocked("BTCUSDT"))
         self.assertFalse(cfg.is_allowed_trading_asset("AAPL/USDT"))
         self.assertFalse(cfg.is_allowed_trading_asset("PAXG/USDT"))
         self.assertTrue(cfg.is_allowed_trading_asset("XAU/USDT"))
