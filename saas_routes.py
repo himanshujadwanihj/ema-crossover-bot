@@ -340,6 +340,12 @@ async def api_auth_signup(request: web.Request) -> web.Response:
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
     _schedule_login_email(request, user, event_label="Welcome Signup")
+    _schedule_admin_tg_alert(
+        f"🆕 <b>NEW PORTAL SIGNUP</b>\n"
+        f"👤 <b>Name:</b> {user.get('full_name') or '-'}\n"
+        f"📧 <b>Email:</b> <code>{user.get('email') or '-'}</code>\n"
+        f"💬 <b>Telegram ID:</b> <code>{user.get('telegram_chat_id') or 'Not linked'}</code>"
+    )
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, status=201, request=request)
     resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
@@ -370,6 +376,12 @@ async def api_auth_login(request: web.Request) -> web.Response:
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
     _schedule_login_email(request, user, event_label="Login")
+    _schedule_admin_tg_alert(
+        f"🔐 <b>PORTAL LOGIN</b>\n"
+        f"👤 <b>Name:</b> {user.get('full_name') or '-'}\n"
+        f"📧 <b>Email:</b> <code>{user.get('email') or '-'}</code>\n"
+        f"💬 <b>Telegram ID:</b> <code>{user.get('telegram_chat_id') or 'Not linked'}</code>"
+    )
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, request=request)
     resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
@@ -743,6 +755,11 @@ async def api_my_profile_update(request: web.Request) -> web.Response:
         shark_uid=body.get("shark_uid"),
     )
     if body.get("telegram_chat_id") is not None:
+        _schedule_admin_tg_alert(
+            f"🔗 <b>TELEGRAM LINKED ON PORTAL</b>\n"
+            f"👤 <b>User:</b> {user.get('full_name') or user.get('email') or '-'}\n"
+            f"💬 <b>Chat ID:</b> <code>{tg_id or 'unlinked'}</code>"
+        )
         db.log_audit(
             user["id"],
             "telegram",
@@ -875,6 +892,12 @@ async def api_my_accounts_create(request: web.Request) -> web.Response:
         auto_close_opposite_flips=bool(body.get("auto_close_opposite_flips", True)),
     )
     db.log_audit(user["id"], "account", "created", f"Connected {exchange} account ({acc['api_key_masked']})", account_id=acc["id"])
+    _schedule_admin_tg_alert(
+        f"🏦 <b>SHARK API CONNECTED ON PORTAL</b>\n"
+        f"👤 <b>User:</b> {user.get('full_name') or user.get('email') or '-'}\n"
+        f"🏷️ <b>Label:</b> {acc.get('label') or 'Shark Main'} (<code>{acc.get('api_key_masked')}</code>)\n"
+        f"💬 <b>Telegram ID:</b> <code>{user.get('telegram_chat_id') or 'Not linked'}</code>"
+    )
     from executor import executor
     executor.reload_accounts()
     return json_ok({"account": acc}, status=201)
@@ -1601,6 +1624,66 @@ async def api_internal_saas_fanout(request: web.Request) -> web.Response:
         queued = await signal_worker.enqueue_batch(clean_cands, shock_ctx=shock_ctx)
         logger.info(f"⚡ Internal SaaS signal bridge queued {len(clean_cands)} candidate(s) for multi-tenant execution.")
     return json_ok({"ok": True, "queued": queued, "count": len(clean_cands), "metrics": signal_worker.get_metrics()})
+
+
+def _schedule_admin_tg_alert(text: str) -> None:
+    """Fire-and-forget admin Telegram alert for portal login/signup/account sync events."""
+    bot_tok = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    admin_cid = (os.getenv("TELEGRAM_CHAT_ID") or "771305593").strip()
+    if not bot_tok or not admin_cid:
+        return
+
+    async def _send():
+        try:
+            import aiohttp
+            url = f"https://api.telegram.org/bot{bot_tok}/sendMessage"
+            async with aiohttp.ClientSession() as sess:
+                await sess.post(url, json={"chat_id": admin_cid, "text": text, "parse_mode": "HTML"}, timeout=aiohttp.ClientTimeout(total=6))
+        except Exception:
+            pass
+
+    try:
+        asyncio.create_task(_send())
+    except Exception:
+        pass
+
+
+async def api_internal_saas_sync(request: web.Request) -> web.Response:
+    """Internal Worker <- SaaS Web sync endpoint returning users, plans, and connected exchange accounts."""
+    expected = (os.getenv("ADMIN_API_SECRET") or "").strip()
+    if not expected:
+        return json_err("ADMIN_API_SECRET is not configured.", status=503)
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+    if not token or not hmac.compare_digest(token, expected):
+        return json_err("Unauthorized", status=401)
+    overview = get_saas_db().get_admin_overview_stats()
+    users_out = []
+    for u in overview.get("users") or []:
+        ent = u.get("entitlements") or {}
+        accs = [
+            {
+                "id": a.get("id"),
+                "label": a.get("label"),
+                "exchange": a.get("exchange"),
+                "bot_enabled": bool(a.get("bot_enabled", 1)),
+                "is_active": bool(a.get("is_active", 1)),
+                "auto_trade_enabled": bool(a.get("auto_trade_enabled", 1)),
+            }
+            for a in (u.get("accounts") or [])
+        ]
+        users_out.append({
+            "id": u.get("id"),
+            "full_name": u.get("full_name"),
+            "email": u.get("email"),
+            "role": u.get("role"),
+            "telegram_chat_id": str(u.get("telegram_chat_id") or "").strip(),
+            "plan_code": ent.get("plan_code") or "unpaid",
+            "plan_status": ent.get("status") or "inactive",
+            "is_active": bool(u.get("is_active", 1)),
+            "accounts": accs,
+        })
+    return json_ok({"ok": True, "users": users_out, "total_users": len(users_out)})
 
 
 async def api_admin_affiliate_update(request: web.Request) -> web.Response:
@@ -2342,3 +2425,4 @@ def register_saas_routes(app: web.Application) -> None:
 
     # Internal Worker -> SaaS Web Signal Bridge
     app.router.add_post("/api/internal/saas-fanout", api_internal_saas_fanout)
+    app.router.add_get("/api/internal/saas-sync", api_internal_saas_sync)
