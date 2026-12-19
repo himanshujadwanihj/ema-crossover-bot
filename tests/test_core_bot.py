@@ -9372,7 +9372,9 @@ class TestStreamlinedMicroFeatures(unittest.TestCase):
         self.assertEqual(cfg.canon_tf_label("60m"), "1H")
         self.assertEqual(cfg.extract_base_asset("1000PEPEUSDT", strip_multiplier=True), "PEPE")
         self.assertIsInstance(cfg.is_weekend_trading_blocked(), bool)
-        self.assertFalse(cfg.is_weekend_trading_blocked("BTCUSDT"))
+        from unittest.mock import patch as _patch_wk
+        with _patch_wk("config._is_sat_or_sun_utc_or_ist", return_value=False):
+            self.assertFalse(cfg.is_weekend_trading_blocked("BTCUSDT"))
         self.assertFalse(cfg.is_allowed_trading_asset("AAPL/USDT"))
         self.assertFalse(cfg.is_allowed_trading_asset("PAXG/USDT"))
         self.assertTrue(cfg.is_allowed_trading_asset("XAU/USDT"))
@@ -9550,6 +9552,27 @@ class TestStreamlinedMicroFeatures(unittest.TestCase):
             cm.CHANNEL_BANNED_FILE = old_banned_file
             cm._banned_cache = old_banned_cache
             up.BANNED_FILE = old_alpha_banned
+
+    def test_login_email_notification_dispatched_when_configured(self):
+        import asyncio
+        import saas_routes as sr
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        async def _run():
+            req = MagicMock()
+            req.headers = {"CF-Connecting-IP": "1.2.3.4"}
+            req.remote = "127.0.0.1"
+            with patch("saas_routes.is_email_delivery_configured", return_value=True), \
+                 patch("saas_routes.send_transactional_email", new_callable=AsyncMock, return_value=True) as m_mail:
+                sr._schedule_login_email(req, {"email": "trader@example.com", "full_name": "Test Trader"}, "Login")
+                await asyncio.sleep(0.05)
+                m_mail.assert_awaited_once()
+                kw = m_mail.call_args.kwargs
+                self.assertEqual(kw["to_email"], "trader@example.com")
+                self.assertIn("Login Alert", kw["subject"])
+                self.assertIn("1.2.3.4", kw["text_body"])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

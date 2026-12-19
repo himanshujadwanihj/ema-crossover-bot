@@ -244,6 +244,54 @@ def _normalize_telegram_chat_id(raw: Any) -> Tuple[Optional[str], Optional[str]]
 
 
 # ── Auth Handlers ──────────────────────────────────────────────────────────────
+def _schedule_login_email(request: web.Request, user: dict, event_label: str = "Sign In") -> None:
+    """Fires a non-blocking login/signup email when SMTP or Resend delivery is configured."""
+    try:
+        to_email = str((user or {}).get("email") or "").strip()
+        if not to_email or "@" not in to_email or not is_email_delivery_configured():
+            return
+        biz_name = (os.getenv("BUSINESS_NAME") or "AlphaSniper").strip()
+        base_url = (os.getenv("PUBLIC_BASE_URL") or "https://alphasniper.online").strip().rstrip("/")
+        static_ip = _get_static_egress_ip()
+        client_ip = (
+            (request.headers.get("CF-Connecting-IP") or "").strip()
+            or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            or (request.remote or "Unknown")
+        )
+        full_name = str((user or {}).get("full_name") or "Trader").strip()
+        from datetime import datetime
+        import zoneinfo
+        when_ist = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+        subject = f"[{biz_name}] {event_label} Alert — Your Account Was Accessed"
+        ip_note = f"\nShark Exchange Static Whitelist IP: {static_ip}" if static_ip else ""
+        text_body = (
+            f"Hi {full_name},\n\n"
+            f"Your {biz_name} account had a successful {event_label.lower()}.\n\n"
+            f"Time (IST): {when_ist}\n"
+            f"IP Address: {client_ip}\n"
+            f"Portal: {base_url}/portal"
+            f"{ip_note}\n\n"
+            f"If this was not you, please reset your password immediately at {base_url}/login.\n\n"
+            f"Regards,\nTeam {biz_name}"
+        )
+
+        async def _send_bg():
+            try:
+                await send_transactional_email(
+                    to_email=to_email,
+                    subject=subject,
+                    text_body=text_body,
+                    log_label="login_alert",
+                )
+            except Exception as e_mail:
+                logger.warning(f"Login alert email failed for {to_email}: {e_mail}")
+
+        return asyncio.create_task(_send_bg())
+    except Exception as e_sched:
+        logger.debug(f"Could not schedule login alert email: {e_sched}")
+        return None
+
+
 async def api_auth_signup(request: web.Request) -> web.Response:
     rl = _check_rate_limit(request)
     if rl is not None:
@@ -291,6 +339,7 @@ async def api_auth_signup(request: web.Request) -> web.Response:
         db.log_audit(user["id"], "admin", "promoted", "Created as Admin via ADMIN_EMAIL / ADMIN_EMAILS configuration")
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
+    _schedule_login_email(request, user, event_label="Welcome Signup")
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, status=201, request=request)
     resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
@@ -320,6 +369,7 @@ async def api_auth_login(request: web.Request) -> web.Response:
 
     token = create_access_token(user["id"], role=user["role"], email=user.get("email", ""))
     ent = db.get_entitlements(user["id"])
+    _schedule_login_email(request, user, event_label="Login")
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, request=request)
     resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
@@ -362,6 +412,7 @@ async def api_auth_telegram(request: web.Request) -> web.Response:
 
     token = create_access_token(user["id"], role=user["role"], email=user.get("email") or "")
     ent = db.get_entitlements(user["id"])
+    _schedule_login_email(request, user, event_label="Telegram Login")
     resp = json_ok({"token": token, "user": _sanitize_user(user), "entitlements": ent}, request=request)
     resp.set_cookie(AUTH_COOKIE_NAME, token, httponly=True, secure=_is_https_request(request), samesite="Lax", max_age=72 * 3600)
     return resp
